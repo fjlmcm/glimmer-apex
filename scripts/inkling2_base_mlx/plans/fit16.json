@@ -1,0 +1,7 @@
+{
+  "experts": {"default": {"gate_up_proj": [3, 128, "gptq"], "down_proj": [3, 128, "rtn"]}},
+  "prior_frac": 4.0,
+  "damp": 1.0,
+  "non_expert": {"default": 8, "lm_head": 6, "embed_tokens": 6, "vision_tower": 8},
+  "drop_cache": true
+}

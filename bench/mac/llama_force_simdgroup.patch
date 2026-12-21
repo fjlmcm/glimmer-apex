@@ -1,0 +1,18 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index d6a293bd2..0296ed379 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1177,6 +1177,13 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                     dev->props.has_bfloat = false;
+                 }
+ 
++                // loopy: the macOS VM paravirtual GPU reports only MTLGPUFamilyApple5, but simdgroup
++                // reductions, simdgroup matrices and bfloat compile and run on it. Opt in explicitly.
++                if (getenv("GGML_METAL_FORCE_SIMDGROUP") != NULL) {
++                    dev->props.has_simdgroup_reduction = true;
++                    dev->props.has_simdgroup_mm = true;
++                    dev->props.has_bfloat = true;
++                }
+                 dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device);
+ 
+                 // double-check that the tensor API compiles

@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a bug in inference correctness, API serving, build, or Web UI
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction command
+      description: Exact `loopy` command, API payload, or Cargo test that triggers the issue.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and OS
+      placeholder: "e.g. RTX 5090 / Ubuntu 24.04 CUDA 12.8, or Apple M1 Max / macOS 15"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file and quantization
+      placeholder: "e.g. Qwen4-35B-A3B-Q4_K_M.gguf or gemma-4-26B_q4_0-it.gguf"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or test output
+      render: text

@@ -1,0 +1,31 @@
+[package]
+name = "loopy-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Single-stream MTP speculative decoding and continuous batching engines for CUDA and Metal."
+
+[dependencies]
+loopy-gguf.workspace = true
+loopy-core.workspace = true
+half.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+image.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+loopy-metal.workspace = true
+memmap2.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+loopy-cuda = { workspace = true, features = ["cuda"] }
+
+[dev-dependencies]
+loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

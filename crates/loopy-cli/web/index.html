@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>loopy</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-mark" src="/assets/favicon.svg" alt="">
+        <span class="brand-name">loopy</span>
+        <span class="model-pill" title="Active loaded model">
+          <span id="health-dot" class="status-dot"></span>
+          <span id="model-pill-name">loading...</span>
+        </span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Main navigation">
+        <button type="button" class="nav-tab active" data-view="chat">Chat</button>
+        <button type="button" class="nav-tab" data-view="connect">API</button>
+        <button type="button" class="nav-tab" data-view="status">Status</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" id="toggle-sidebar" aria-controls="history-panel" aria-expanded="true" class="icon-btn">History</button>
+        <button type="button" id="toggle-params" aria-controls="settings-panel" aria-expanded="false" class="icon-btn">Settings</button>
+        <button type="button" id="theme-toggle" title="Switch theme" class="icon-btn">Light theme</button>
+      </div>
+    </header>
+
+    <main class="views">
+      <section id="view-chat" class="view active">
+        <div id="chat-layout" class="chat-layout">
+          <aside class="sidebar" id="history-panel" aria-label="Chat history">
+            <div class="panel-header">
+              <span>Conversations</span>
+              <button type="button" id="new-chat-btn" class="btn-primary">New chat</button>
+            </div>
+            <div id="thread-list" class="thread-list"></div>
+          </aside>
+
+          <div class="chat-main">
+            <div id="messages-scroll" class="messages-scroll">
+              <div id="messages-inner" class="messages-inner"></div>
+            </div>
+
+            <div class="composer-wrap">
+              <div class="composer-inner">
+                <div id="chat-error" role="alert" class="error-banner" style="display:none"></div>
+                <div class="composer-box">
+                  <textarea id="chat-input" rows="1" aria-label="Message" placeholder="Message the model"></textarea>
+                  <button type="button" id="send-btn" class="btn-primary">Send</button>
+                  <button type="button" id="stop-btn" class="btn-danger" style="display:none">Stop</button>
+                </div>
+                <div class="composer-footer">
+                  <div class="composer-controls">
+                    <label for="reasoning-effort">Thinking</label>
+                    <select id="reasoning-effort" class="select-sm">
+                      <option value="off">Off (fastest)</option>
+                      <option value="low">Low</option>
+                      <option value="high">High</option>
+                      <option value="xhigh">Max</option>
+                    </select>
+                    <button type="button" id="export-md-btn" title="Download this chat as Markdown" class="icon-btn">Export</button>
+                  </div>
+                  <span>Enter to send · Shift+Enter for a new line</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="params-panel" id="settings-panel" aria-label="Settings" hidden>
+            <div class="panel-header">
+              <span>Settings</span>
+              <button type="button" class="icon-btn" id="close-settings">Done</button>
+            </div>
+            <div class="params-scroll">
+              <div class="field">
+                <label class="field-row" for="param-api-key"><span>API key · This tab only</span></label>
+                <input id="param-api-key" type="password" class="input-text" placeholder="Only if required by the server">
+              </div>
+
+              <div class="field">
+                <label class="field-row" for="param-system"><span>System prompt</span></label>
+                <textarea id="param-system" class="input-textarea" placeholder="Optional instructions for the model"></textarea>
+              </div>
+
+              <div id="sampling-note" class="muted" hidden>
+                Gemma batch mode uses greedy decoding. Start the server with <code>--parallel 1</code> to adjust sampling.
+              </div>
+              <div class="field">
+                <label class="field-row" for="param-temp"><span>Temperature</span><span id="val-temp" class="field-val">0.00</span></label>
+                <input id="param-temp" type="range" min="0" max="2" step="0.05">
+              </div>
+
+              <div class="field">
+                <label class="field-row" for="param-top-p"><span>Top-p</span><span id="val-top-p" class="field-val">0.95</span></label>
+                <input id="param-top-p" type="range" min="0.05" max="1" step="0.05">
+              </div>
+
+              <div class="field">
+                <label class="field-row" for="param-top-k"><span>Top-k</span><span id="val-top-k" class="field-val">64</span></label>
+                <input id="param-top-k" type="range" min="0" max="200" step="1">
+              </div>
+
+              <div class="field">
+                <label class="field-row" for="param-max-tokens"><span>Max tokens</span><span id="val-max-tokens" class="field-val">1024</span></label>
+                <input id="param-max-tokens" type="range" min="32" max="8192" step="32">
+              </div>
+
+              <div class="field">
+                <label class="field-row" for="param-presence"><span>Presence penalty</span><span id="val-presence" class="field-val">0.00</span></label>
+                <input id="param-presence" type="range" min="0" max="2" step="0.1">
+              </div>
+
+              <div class="field">
+                <label class="field-row" for="param-frequency"><span>Frequency penalty</span><span id="val-frequency" class="field-val">0.00</span></label>
+                <input id="param-frequency" type="range" min="0" max="2" step="0.1">
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-connect" class="view">
+        <div class="page-scroll">
+          <div class="page-container">
+            <div class="card">
+              <h2>Connect a client</h2>
+              <p class="muted">
+                Base URL <code id="connect-base-url">/v1</code> · Model
+                <code id="connect-model-id">Loading</code>.
+              </p>
+
+              <div class="snippet-tabs">
+                <button type="button" class="snippet-tab active" data-snippet="curl">curl</button>
+                <button type="button" class="snippet-tab" data-snippet="python">Python (OpenAI SDK)</button>
+                <button type="button" class="snippet-tab" data-snippet="typescript">TypeScript (OpenAI SDK)</button>
+                <button type="button" class="snippet-tab" data-snippet="anthropic">Anthropic SDK</button>
+                <button type="button" class="snippet-tab" data-snippet="cursor">Cursor / Continue</button>
+              </div>
+
+              <div class="row-between" style="margin-bottom:8px;">
+                <span class="muted" id="snippet-hint"></span>
+                <button type="button" id="copy-snippet-btn" class="icon-btn">Copy snippet</button>
+              </div>
+              <pre id="connect-code" class="snippet-pre"></pre>
+            </div>
+
+            <div class="card">
+              <div class="row-between">
+                <div>
+                  <h3>Test the connection</h3>
+                  <p class="muted" style="margin:0;">Sends a short request to <code>/v1/chat/completions</code>.</p>
+                </div>
+                <button type="button" id="test-api-btn" class="btn-primary">Test API</button>
+              </div>
+              <pre id="test-api-result" class="snippet-pre" style="margin-top:12px;">Click "Test API" to verify your endpoint.</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-status" class="view">
+        <div class="page-scroll">
+          <div class="page-container">
+            <div class="card">
+              <div class="row-between">
+                <div>
+                  <h2>Server status</h2>
+                  <p class="muted" style="margin:0;">Updates every 2.5 seconds.</p>
+                </div>
+                <a href="/metrics" target="_blank" rel="noopener noreferrer" class="icon-btn" style="text-decoration:none;">Open /metrics</a>
+              </div>
+              <div id="status-metrics-grid" class="kv-grid"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/markdown.js"></script>
+  <script src="/assets/examples.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

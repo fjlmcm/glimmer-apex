@@ -1,0 +1,33 @@
+# Rust & CUDA build artifacts
+/target/
+/dist/
+
+# Prebuilt large binaries (>100 MB — distributed via GitHub Releases)
+/bin/*
+!/bin/.gitkeep
+
+# Local downloaded model weights
+/models/
+*.gguf
+*.safetensors
+
+# Private keys, tokens & runtime logs
+*.pem
+*.key
+.env
+.env.*
+.hf_token
+*.pid
+*.log
+__pycache__/
+*.py[cod]
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Upstream multi-model raw JSON eval dumps
+bench/results/

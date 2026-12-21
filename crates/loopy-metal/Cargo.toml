@@ -1,0 +1,47 @@
+[package]
+name = "loopy-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Apple Silicon Metal compute kernels and residency management for quantized LLM inference."
+
+[dependencies]
+loopy-gguf.workspace = true
+loopy-core.workspace = true
+half.workspace = true
+thiserror.workspace = true
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLAllocation",
+    "MTLArgument",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLCounters",
+    "MTLDataType",
+    "MTLDevice",
+    "MTLFunctionConstantValues",
+    "MTLFunctionDescriptor",
+    "MTLLibrary",
+    "MTLResidencySet",
+    "MTLResource",
+    "MTLTypes",
+    "block2",
+    "objc2-core-foundation",
+] }
+block2 = "0.6"
+
+[dev-dependencies]
+memmap2.workspace = true

@@ -1,0 +1,30 @@
+THIRD-PARTY NOTICES AND ATTRIBUTIONS
+====================================
+
+Glimmer-Apex is dual-licensed under MIT OR Apache-2.0 (at your option).
+See LICENSE-MIT and LICENSE-APACHE for full license texts.
+
+1. Upstream Inference Engine Base — `loopy`
+   - Repository: https://github.com/itsthecsguy/loopy (base commit `3aa4200`)
+   - License: MIT OR Apache-2.0
+   - Copyright (c) 2026 Loopy Contributors
+   - Major additions in `glimmer-apex`:
+     * 1M (`1,048,576`) context support via 39+5 SWA circular ring buffers and 13-layer
+       256-token dynamic Paged FP8 (`E4M3`) KV pool with automatic `cudaMemGetInfo` VRAM fitting;
+     * Native BF16 Tensor Core 50-layer ViT multimodal pipeline (`glimmer_vision.cu`,
+       `glimmer_mm.rs`, `glimmer_vision.rs`) supporting `--mmproj` and OpenAI `image_url`;
+     * `GlimmerHybrid` scheduler combining single-stream DFlash-2 64-node Draft Tree +
+       Copy-Lookup with zero-re-prefill mid-stream handoff into 96-slot continuous batching;
+     * CUDA-graph-fused L2-resident parallel stochastic sampling (`temperature`, `top_k`,
+       `top_p`, `min_p`);
+     * Kernel-fused 51-layer orthogonal vector projection (`--cvec` / `--cvec-scale`) in
+       `glm_vec_kernel`.
+
+2. Model Architecture & Control Vectors (Not Distributed in This Repository)
+   - Meta Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`, `-NVFP4`, `-GGUF`) — Apache-2.0
+     (subject to the Muse Glimmer 1.5 Usage Policy).
+   - Orthogonal Refusal-Direction Control Vectors (`alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction`
+     and `alesha-pro/Strata`) — Apache-2.0.
+
+   Note: This repository distributes engine source code, benchmarks, and build scripts only.
+   No model weights are bundled.

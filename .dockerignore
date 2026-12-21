@@ -1,0 +1,36 @@
+# Keep secrets, model weights, and build output out of the image build context.
+# Patterns here are anchored at the repo root, so "**/" is used to match at any depth.
+
+# Version control and local tool state
+.git
+.github
+.loopy
+**/.loopy
+.claude
+**/.DS_Store
+
+# Secrets
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Build output
+target
+**/target
+
+# Model weights and partial downloads
+models
+**/*.gguf
+**/*.lpack
+**/*.loopy-pack
+**/*.bin
+**/*.part
+
+# Python caches
+**/__pycache__
+**/*.pyc
+
+# Benchmark output and images. The build embeds neither.
+bench/results
+docs/*.png

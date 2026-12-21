@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/loopy-gguf",
+    "crates/loopy-core",
+    "crates/loopy-metal",
+    "crates/loopy-cuda",
+    "crates/loopy-engine",
+    "crates/loopy-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fjlmcm/glimmer-apex"
+authors = ["Loopy Contributors", "Glimmer-Apex Contributors"]
+readme = "README.md"
+keywords = ["llm", "inference", "cuda", "metal", "gguf"]
+categories = ["command-line-utilities", "science"]
+
+[workspace.dependencies]
+loopy-gguf = { path = "crates/loopy-gguf" }
+loopy-core = { path = "crates/loopy-core" }
+loopy-metal = { path = "crates/loopy-metal" }
+loopy-cuda = { path = "crates/loopy-cuda" }
+loopy-engine = { path = "crates/loopy-engine" }
+memmap2 = "0.9"
+half = "2.7"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

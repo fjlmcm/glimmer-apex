@@ -1,0 +1,22 @@
+[package]
+name = "loopy-gguf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-copy GGUF v3 parser, LoopyPack builder, dequantizers, tokenizers, and chat templates."
+
+[features]
+default = []
+test-utils = []
+
+[dependencies]
+memmap2.workspace = true
+half.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true

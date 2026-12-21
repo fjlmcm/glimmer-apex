@@ -1,0 +1,21 @@
+[package]
+name = "loopy-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core model geometry, CPU reference kernels, sampling with history penalties, and speculative draft helpers."
+
+[dependencies]
+loopy-gguf.workspace = true
+half.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

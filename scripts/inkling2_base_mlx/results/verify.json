@@ -1,0 +1,44 @@
+{
+  "wired_idle_gib": 1.24,
+  "load_s": 5.4,
+  "weights_gb": 11.836,
+  "wired_loaded_gib": 1.24,
+  "generate": {
+    "short": {
+      "prompt_tokens": 5,
+      "prefill_step": 256,
+      "prompt_tps": 21.2,
+      "generation_tps": 20.55,
+      "mlx_peak_gb": 12.11,
+      "wired_peak_gib": 12.24
+    },
+    "pp512_step256": {
+      "prompt_tokens": 512,
+      "prefill_step": 256,
+      "prompt_tps": 285.0,
+      "generation_tps": 20.33,
+      "mlx_peak_gb": 12.84,
+      "wired_peak_gib": 12.89
+    },
+    "pp2048_step256": {
+      "prompt_tokens": 2048,
+      "prefill_step": 256,
+      "prompt_tps": 297.7,
+      "generation_tps": 19.81,
+      "mlx_peak_gb": 13.03,
+      "wired_peak_gib": 12.84
+    },
+    "pp2048_step512": {
+      "prompt_tokens": 2048,
+      "prefill_step": 512,
+      "prompt_tps": 261.0,
+      "generation_tps": 19.95,
+      "mlx_peak_gb": 13.51,
+      "wired_peak_gib": 13.25
+    }
+  },
+  "short_text": "Paris. It is the largest city in France and the most populous city in the European Union. It is the most visited city in the world. It is the most visited city in Europe. It is the most visited city in the world. It is the most visited city in Europe. It is the most visited city in the world. It is the most visited city in Europe. It is the most visited city in the world. It is the most visited city in Europe. It is the most visited city in the world. It is the most visited city in Europe. It is the most visited city in the world. It is the",
+  "eval_s": 54.2,
+  "wired_peak_eval_gib": 12.87,
+  "disk_gb": 11.859
+}

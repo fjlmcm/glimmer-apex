@@ -1,0 +1,28 @@
+[package]
+name = "loopy-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Ahead-of-time multi-architecture CUDA kernels and driver wrappers for Qwen4 and Gemma 4 inference."
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+loopy-gguf.workspace = true
+loopy-core.workspace = true
+half.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+memmap2.workspace = true
+loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

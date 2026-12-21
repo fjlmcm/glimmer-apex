@@ -1,0 +1,32 @@
+{
+  "quantized_matrices": 141,
+  "bits": [
+    8
+  ],
+  "images": {
+    "bars": {
+      "tokens": 192,
+      "rel_sq_error": 0.006221,
+      "cos_mean": 0.99633,
+      "cos_min": 0.93914
+    },
+    "checker": {
+      "tokens": 192,
+      "rel_sq_error": 0.001668,
+      "cos_mean": 0.99917,
+      "cos_min": 0.99328
+    },
+    "blobs": {
+      "tokens": 192,
+      "rel_sq_error": 0.002704,
+      "cos_mean": 0.99838,
+      "cos_min": 0.95803
+    },
+    "noise": {
+      "tokens": 192,
+      "rel_sq_error": 0.000105,
+      "cos_mean": 0.99995,
+      "cos_min": 0.99992
+    }
+  }
+}

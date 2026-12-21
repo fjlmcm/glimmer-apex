@@ -1,0 +1,44 @@
+services:
+  loopy:
+    build:
+      context: .
+      args:
+        LOOPY_CUDA_ARCHS: ${LOOPY_CUDA_ARCHS:-80,86,89,90,120a}
+    image: loopy:latest
+    # The port is published on the host loopback only, so other machines cannot
+    # reach it. Set LOOPY_PUBLISH_ADDR=0.0.0.0 to expose it on the network, and
+    # set LOOPY_API_KEY when you do. An empty key means no authentication.
+    ports:
+      - "${LOOPY_PUBLISH_ADDR:-127.0.0.1}:${LOOPY_PORT:-8080}:8080"
+    volumes:
+      - ${LOOPY_HOST_MODELS_DIR:-./models}:/models
+    environment:
+      LOOPY_MODELS_DIR: /models
+      LOOPY_API_KEY: ${LOOPY_API_KEY:-}
+      # HF_TOKEN is only needed to download gated models.
+      HF_TOKEN: ${HF_TOKEN:-}
+    command:
+      - serve
+      - ${LOOPY_MODEL:-qwen4-35b}
+      # Bind all interfaces inside the container. Port publishing needs this.
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --parallel
+      - ${LOOPY_PARALLEL:-8}
+      - --ctx-size
+      - ${LOOPY_CTX_SIZE:-16384}
+    # The server runs as a non-root user and needs no Linux capabilities.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

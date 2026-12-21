@@ -1,0 +1,21 @@
+name: Model support request
+description: Request support for a GGUF architecture, quantization, or chat template
+labels: ["enhancement"]
+body:
+  - type: input
+    id: model_id
+    attributes:
+      label: Model name or Hugging Face repository
+      placeholder: "e.g. owner/model-name-GGUF"
+    validations:
+      required: true
+  - type: textarea
+    id: metadata
+    attributes:
+      label: Output of `loopy inspect <model.gguf> --json`
+      render: json
+  - type: textarea
+    id: notes
+    attributes:
+      label: Architecture or tokenizer notes
+      description: Attention type, MoE layout, special tokens, or target hardware.
