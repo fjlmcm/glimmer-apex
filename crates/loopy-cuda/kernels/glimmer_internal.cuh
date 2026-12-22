@@ -6,6 +6,15 @@
 
 #include <stdint.h>
 
+struct GlmFa2Tile {
+    uint32_t slot;
+    uint32_t tok_off;
+    uint32_t tile_pos0;
+    uint32_t n_valid;
+};
+
+constexpr uint32_t GLM_MAX_FA2_TILES = GLM_MAX_SLOTS + (GLM_MAX_TOK / 16u);
+
 struct GlmStep {
     uint32_t pos0;                 // position of pass token 0 (batch_mode == 0)
     uint32_t n_tok;
@@ -13,6 +22,7 @@ struct GlmStep {
     uint32_t batch_mode;           // 0 = single-slot pass, 1 = multi-slot batched pass
     uint32_t has_embd_override;    // 1 = override masked token rows from embd_override
     uint32_t has_sampling;         // 1 = per-head-token GPU stochastic sampling enabled
+    uint32_t n_fa2_tiles;          // >0 = ragged multi-slot 16-query FlashAttention-2 tile count
     uint32_t tok_slot[GLM_MAX_TOK];
     uint32_t tok_pos[GLM_MAX_TOK];
     uint32_t tok_end_pos[GLM_MAX_TOK]; // inclusive last key position for non-causal batched drafter blocks
@@ -24,6 +34,7 @@ struct GlmStep {
     uint32_t sample_top_k[GLM_MAX_TOK];
     float sample_u[GLM_MAX_TOK];
     uint32_t tok[GLM_MAX_TOK];
+    GlmFa2Tile fa2_tiles[GLM_MAX_FA2_TILES];
     uint32_t out_tok[GLM_MAX_TOK];
     float out_val[GLM_MAX_TOK];
 };
@@ -176,6 +187,8 @@ struct GlmFastPrefillAttnArgs {
     const uint32_t* page_table;
     uint32_t max_pages;
     uint32_t ring_tiles;
+    const GlmFa2Tile* fa2_tiles;
+    uint32_t n_fa2_tiles;
     float* out;
     uint64_t y_seg_stride;
     uint32_t y_seg;

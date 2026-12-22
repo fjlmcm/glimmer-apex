@@ -308,6 +308,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(protocol::chat_completions))
         .route("/v1/completions", post(protocol::completions))
         .route("/v1/messages", post(protocol::anthropic_messages))
+        .route("/v1/decide", post(protocol::decide_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             request_middleware,
@@ -646,6 +647,9 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     }
                     if let Some(fp4) = args.runtime_opts.nvfp4 {
                         gopts.nvfp4 = fp4;
+                    }
+                    if args.runtime_opts.mega_pool {
+                        gopts.mega_pool = true;
                     }
                     gopts.mmproj_path = mmproj;
                     let engine = match drafter.as_deref().filter(|_| use_drafter) {
@@ -1051,6 +1055,7 @@ mod tests {
                 sampling: loopy_core::SamplingParams::greedy(),
                 stop_sequences: vec![],
                 preserve_special_tags: false,
+                decision: None,
                 tx,
             };
             engine_pool::dispatch_job(&state.backend, &state.metrics, job, 1).map(|_| rx)
@@ -1406,6 +1411,35 @@ mod tests {
         let followup = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"alpha"},{"role":"assistant","content":"hi"},{"role":"user","content":"again"}],"max_tokens":4,"temperature":0.0,"stream":false}"#;
         let rf = send_http(addr, "POST", "/v1/chat/completions", Some(followup)).await;
         assert!(rf.contains("200 OK") && rf.contains("chat.completion"), "{rf}");
+
+        let decide_body = r#"{"model":"gemma-4-mini-batch","input":"hello","labels":["PASS","REJECT"]}"#;
+        let rd = send_http(addr, "POST", "/v1/decide", Some(decide_body)).await;
+        assert!(rd.contains("400 Bad Request") && rd.contains("unsupported_architecture"), "{rd}");
+
+        for (bad_decide, param) in [
+            (r#"{"input":"hi","labels":["ONLY_ONE"]}"#, "labels"),
+            (r#"{"input":"hi","labels":["PASS",""]}"#, "labels"),
+            (r#"{"input":"hi","labels":["PASS","pass"]}"#, "labels"),
+            (
+                r#"{"input":"hi","labels":["PASS","REJECT"],"label_descriptions":["only one"]}"#,
+                "label_descriptions",
+            ),
+            (
+                r#"{"input":"hi","labels":["PASS","REJECT"],"temperature":9.0}"#,
+                "temperature",
+            ),
+            (
+                r#"{"input":"hi","labels":["PASS","REJECT"],"cascade_threshold":1.5}"#,
+                "cascade_threshold",
+            ),
+        ] {
+            let bad_resp = send_http(addr, "POST", "/v1/decide", Some(bad_decide)).await;
+            assert!(
+                bad_resp.contains("400 Bad Request")
+                    && bad_resp.contains(&format!(r#""param":"{param}""#)),
+                "{bad_decide}: {bad_resp}"
+            );
+        }
 
         server.abort();
     }

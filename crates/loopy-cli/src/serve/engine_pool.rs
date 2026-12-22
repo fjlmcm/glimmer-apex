@@ -17,7 +17,7 @@ use loopy_engine::{
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
     BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaGlimmerEngine, CudaInkling2Engine,
-    CudaQwen4Engine, DSparkRunStats, GenerateConfig, GlimmerImageSpan,
+    CudaQwen4Engine, DSparkRunStats, GenerateConfig, GlimmerDecideSlotInput, GlimmerImageSpan,
 };
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
@@ -56,6 +56,51 @@ pub enum StreamEvent {
     Error(String),
 }
 
+pub const DECIDE_MAX_LABELS: usize = 16;
+pub const DECIDE_MAX_LABEL_VARS: usize = 4;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug)]
+pub struct DecisionJobSpec {
+    pub labels: Vec<String>,
+    pub cand_counts: [u32; DECIDE_MAX_LABELS],
+    pub cand_ids: [u32; DECIDE_MAX_LABELS * DECIDE_MAX_LABEL_VARS],
+    pub temperature: f32,
+    pub radix_anchor: usize,
+    pub rollback_tokens: usize,
+    pub open_self_msg_token: u32,
+    pub cascade_threshold: f32,
+    pub cascade_max_entropy: f32,
+    pub cascade_min_label_mass: f32,
+    pub cascade_max_tokens: usize,
+    pub reply_tx: tokio::sync::oneshot::Sender<Result<DecisionResultPayload, String>>,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug, Clone)]
+pub struct DecisionResultPayload {
+    pub decision_index: usize,
+    pub confidence: f32,
+    pub norm_probs: Vec<f32>,
+    pub raw_probs: Vec<f32>,
+    pub label_mass: f32,
+    pub vocab_entropy: f32,
+    pub label_entropy: f32,
+    pub top_vocab_token: u32,
+    pub top_vocab_prob: f32,
+    pub system1_index: usize,
+    pub system1_confidence: f32,
+    pub system2_parsed: bool,
+    pub tier: &'static str,
+    pub system2_reasoning: Option<String>,
+    pub system2_rationale: Option<String>,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub latency_ms: f64,
+    pub system1_latency_ms: f64,
+}
+
 pub struct InferenceJob {
     pub prompt_tokens: Vec<u32>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -64,6 +109,8 @@ pub struct InferenceJob {
     pub sampling: SamplingParams,
     pub stop_sequences: Vec<String>,
     pub preserve_special_tags: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub decision: Option<DecisionJobSpec>,
     pub tx: UnboundedSender<StreamEvent>,
 }
 
@@ -1791,6 +1838,109 @@ enum GlimmerSlotState<'a> {
         decode_start: Instant,
         _guard: ActiveMetricGuard,
     },
+    Deciding {
+        tx: UnboundedSender<StreamEvent>,
+        prompt_tokens: Vec<u32>,
+        images: Vec<GlimmerImageSpan>,
+        cursor: usize,
+        radix_matched_tokens: usize,
+        spec: DecisionJobSpec,
+        start_time: Instant,
+        _guard: ActiveMetricGuard,
+    },
+    CascadeDecoding {
+        tx: UnboundedSender<StreamEvent>,
+        prompt_tokens_len: usize,
+        radix_matched_tokens: usize,
+        max_tokens: usize,
+        next_tok: u32,
+        emitted: usize,
+        raw_tokens: Vec<u32>,
+        spec: DecisionJobSpec,
+        s1_result: loopy_cuda::glimmer::GlmDecideResult,
+        s1_latency_ms: f64,
+        start_time: Instant,
+        _guard: ActiveMetricGuard,
+    },
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn parse_system2_cascade_text(
+    full: &str,
+    labels: &[String],
+    fallback_idx: usize,
+) -> (usize, bool, Option<String>, Option<String>) {
+    let (reasoning_raw, content_raw) = loopy_gguf::split_glimmer_response(full);
+    let reasoning = {
+        let r = reasoning_raw.trim();
+        (!r.is_empty()).then(|| r.to_string())
+    };
+    let trimmed = content_raw.trim();
+    if trimmed.is_empty() {
+        return (fallback_idx, false, reasoning, None);
+    }
+
+    let clean = trimmed.trim_start_matches(['*', '[', '(', '"', '\'', '`', ' ', '\t', '\n']);
+    let mut chars = clean.chars();
+    if let Some(first_ch) = chars.next() {
+        if first_ch.is_ascii_uppercase() {
+            let idx = (first_ch as usize) - ('A' as usize);
+            let next_ch = chars.next();
+            let boundary_ok = match next_ch {
+                None => true,
+                Some(c) => !c.is_ascii_alphanumeric() && c != '_',
+            };
+            if idx < labels.len() && boundary_ok {
+                let after = &clean[first_ch.len_utf8()..];
+                let rat = after
+                    .trim_start_matches([')', ']', '*', '"', '\'', '`', ' '])
+                    .trim_start_matches(['|', ':', '-', '—', '.', ','])
+                    .trim();
+                let rationale = (!rat.is_empty()).then(|| rat.to_string());
+                return (idx, true, reasoning, rationale);
+            }
+        }
+    }
+
+    // Secondary match: exact label prefix or substring (longest label first, case-insensitive).
+    let lower = clean.to_lowercase();
+    let mut order: Vec<usize> = (0..labels.len()).collect();
+    order.sort_by(|&a, &b| labels[b].len().cmp(&labels[a].len()));
+    for &idx in &order {
+        let lab_low = labels[idx].to_lowercase();
+        if !lab_low.is_empty() && lower.starts_with(&lab_low) {
+            let after = &clean[labels[idx].len().min(clean.len())..];
+            let rat = after
+                .trim_start_matches(['|', ':', '-', '—', '.', ',', ' '])
+                .trim();
+            let rationale = (!rat.is_empty()).then(|| rat.to_string());
+            return (idx, true, reasoning, rationale);
+        }
+    }
+    for &idx in &order {
+        let lab_low = labels[idx].to_lowercase();
+        if !lab_low.is_empty() && lower.contains(&lab_low) {
+            return (idx, true, reasoning, Some(trimmed.to_string()));
+        }
+    }
+
+    (fallback_idx, false, reasoning, Some(trimmed.to_string()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_system2_cascade_output(
+    tokenizer: &Tokenizer,
+    raw_tokens: &[u32],
+    labels: &[String],
+    fallback_idx: usize,
+) -> (usize, bool, Option<String>, Option<String>) {
+    let mut dec = tokenizer.stream_decoder(false);
+    let mut full = String::from("<|start|>assistant to=self<|message|>");
+    for &t in raw_tokens {
+        full.push_str(&dec.push(t));
+    }
+    full.push_str(&dec.finish());
+    parse_system2_cascade_text(&full, labels, fallback_idx)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1885,7 +2035,8 @@ pub fn spawn_glimmer_worker(
                     }
                 }
 
-                if max_slots <= 1 || pending.len() == 1 {
+                let front_is_decision = pending.front().is_some_and(|j| j.decision.is_some());
+                if !front_is_decision && (max_slots <= 1 || pending.len() == 1) {
                     let job = pending.pop_front().expect("checked non-empty");
                     let guard = ActiveMetricGuard::acquire_from_queue(&metrics);
                     let handoff = run_glimmer_single_or_handoff(
@@ -2118,8 +2269,10 @@ fn run_glimmer_batch_drain<'a>(
         // Drop disconnected active slots immediately to reclaim KV pages.
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
             let closed = match slot_opt {
-                Some(GlimmerSlotState::Prefilling { tx, .. }) => tx.is_closed(),
-                Some(GlimmerSlotState::Decoding { tx, .. }) => tx.is_closed(),
+                Some(GlimmerSlotState::Prefilling { tx, .. })
+                | Some(GlimmerSlotState::Decoding { tx, .. })
+                | Some(GlimmerSlotState::Deciding { tx, .. })
+                | Some(GlimmerSlotState::CascadeDecoding { tx, .. }) => tx.is_closed(),
                 None => false,
             };
             if closed {
@@ -2146,9 +2299,12 @@ fn run_glimmer_batch_drain<'a>(
                 let bad = pending.pop_front().expect("checked front");
                 let _g = ActiveMetricGuard::acquire_from_queue(metrics);
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                let _ = bad.tx.send(StreamEvent::Error(format!(
-                    "prompt ({prompt_len} tokens) does not fit Glimmer context ({max_ctx})"
-                )));
+                let msg = format!("prompt ({prompt_len} tokens) does not fit Glimmer context ({max_ctx})");
+                if let Some(dspec) = bad.decision {
+                    let _ = dspec.reply_tx.send(Err(msg));
+                } else {
+                    let _ = bad.tx.send(StreamEvent::Error(msg));
+                }
                 continue;
             }
 
@@ -2158,9 +2314,14 @@ fn run_glimmer_batch_drain<'a>(
                     let bad = pending.pop_front().expect("checked front");
                     let _g = ActiveMetricGuard::acquire_from_queue(metrics);
                     metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = bad.tx.send(StreamEvent::Error(format!(
+                    let msg = format!(
                         "prompt requires {needed_pages} KV pages, exceeding GPU KV pool ({total_pages} pages)"
-                    )));
+                    );
+                    if let Some(dspec) = bad.decision {
+                        let _ = dspec.reply_tx.send(Err(msg));
+                    } else {
+                        let _ = bad.tx.send(StreamEvent::Error(msg));
+                    }
                     continue;
                 }
                 let reserved_prefill_pages: usize = slots
@@ -2171,8 +2332,14 @@ fn run_glimmer_batch_drain<'a>(
                             prompt_tokens,
                             cursor,
                             ..
+                        }
+                        | GlimmerSlotState::Deciding {
+                            prompt_tokens,
+                            cursor,
+                            ..
                         } => prompt_tokens.len().saturating_sub(*cursor).div_ceil(256) + 1,
-                        GlimmerSlotState::Decoding { .. } => 1,
+                        GlimmerSlotState::Decoding { .. }
+                        | GlimmerSlotState::CascadeDecoding { .. } => 1,
                     })
                     .sum();
                 let free_pages = engine.free_pages().unwrap_or(0) as usize;
@@ -2188,44 +2355,450 @@ fn run_glimmer_batch_drain<'a>(
             let start_time = Instant::now();
             if let Err(err) = engine.reset_slot(slot_idx as u32) {
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                let msg = err.to_string();
+                if let Some(dspec) = job.decision {
+                    let _ = dspec.reply_tx.send(Err(msg));
+                } else {
+                    let _ = job.tx.send(StreamEvent::Error(msg));
+                }
                 continue;
             }
             let images = match encode_glimmer_images(engine, &job.glimmer_images) {
                 Ok(v) => v,
                 Err(msg) => {
                     metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = job.tx.send(StreamEvent::Error(msg));
+                    if let Some(dspec) = job.decision {
+                        let _ = dspec.reply_tx.send(Err(msg));
+                    } else {
+                        let _ = job.tx.send(StreamEvent::Error(msg));
+                    }
                     continue;
                 }
             };
-            let eff_max_tokens = job
-                .max_tokens
-                .max(1)
-                .min(max_ctx.saturating_sub(prompt_len + 1));
-            let matched_prefix = engine
-                .match_slot_radix_prefix(slot_idx as u32, &job.prompt_tokens, &images)
-                .unwrap_or(0);
-            slots[slot_idx] = Some(GlimmerSlotState::Prefilling {
-                tx: job.tx,
-                prompt_tokens: job.prompt_tokens,
-                images,
-                cursor: matched_prefix,
-                max_tokens: eff_max_tokens,
-                sampling: job.sampling,
-                sampler: Sampler::new(job.sampling),
-                preserve_special_tags: job.preserve_special_tags,
-                stop_sequences: job.stop_sequences,
-                start_time,
-                _guard: guard,
-            });
+            if let Some(dspec) = job.decision {
+                let matched_prefix = engine
+                    .match_slot_radix_prefix_no_dfl(slot_idx as u32, &job.prompt_tokens, &images)
+                    .unwrap_or(0);
+                slots[slot_idx] = Some(GlimmerSlotState::Deciding {
+                    tx: job.tx,
+                    prompt_tokens: job.prompt_tokens,
+                    images,
+                    cursor: matched_prefix,
+                    radix_matched_tokens: matched_prefix,
+                    spec: dspec,
+                    start_time,
+                    _guard: guard,
+                });
+            } else {
+                let eff_max_tokens = job
+                    .max_tokens
+                    .max(1)
+                    .min(max_ctx.saturating_sub(prompt_len + 1));
+                let matched_prefix = engine
+                    .match_slot_radix_prefix(slot_idx as u32, &job.prompt_tokens, &images)
+                    .unwrap_or(0);
+                slots[slot_idx] = Some(GlimmerSlotState::Prefilling {
+                    tx: job.tx,
+                    prompt_tokens: job.prompt_tokens,
+                    images,
+                    cursor: matched_prefix,
+                    max_tokens: eff_max_tokens,
+                    sampling: job.sampling,
+                    sampler: Sampler::new(job.sampling),
+                    preserve_special_tags: job.preserve_special_tags,
+                    stop_sequences: job.stop_sequences,
+                    start_time,
+                    _guard: guard,
+                });
+            }
+        }
+
+        // ---- Decision Engine Phase A: Cold-start Radix Coalescing + Interior Chunks (`GlmHead::None`, `0` Drafter) ----
+        // If multiple concurrent decision slots arrive on a cold cache sharing a >=256-token system policy,
+        // advance one leader slot to `radix_anchor` first so all sibling slots immediately bind the shared
+        // Copy-on-Write KV pages without redundant rulebook prefill.
+        let max_pass_tok = engine.options().max_tok;
+        let cold_leader = slots.iter().position(|s| match s {
+            Some(GlimmerSlotState::Deciding {
+                prompt_tokens,
+                cursor,
+                spec,
+                ..
+            }) => *cursor == 0 && spec.radix_anchor >= 16 && spec.radix_anchor < prompt_tokens.len(),
+            _ => false,
+        });
+        if let Some(leader_idx) = cold_leader {
+            let mut failed_msg: Option<String> = None;
+            loop {
+                let (cur, anchor, plen) = match slots[leader_idx].as_ref() {
+                    Some(GlimmerSlotState::Deciding {
+                        prompt_tokens,
+                        cursor,
+                        spec,
+                        ..
+                    }) => (*cursor, (spec.radix_anchor / 16) * 16, prompt_tokens.len()),
+                    _ => break,
+                };
+                if cur >= anchor || anchor < 16 || cur >= plen.saturating_sub(1) {
+                    break;
+                }
+                let step_res = match slots[leader_idx].as_ref() {
+                    Some(GlimmerSlotState::Deciding {
+                        prompt_tokens,
+                        images,
+                        cursor,
+                        spec,
+                        ..
+                    }) => engine.prefill_slot_chunk_no_head_no_dfl(
+                        leader_idx as u32,
+                        prompt_tokens,
+                        *cursor,
+                        images,
+                        spec.radix_anchor,
+                    ),
+                    _ => break,
+                };
+                match step_res {
+                    Ok(new_cur) => {
+                        if let Some(GlimmerSlotState::Deciding { cursor, .. }) =
+                            slots[leader_idx].as_mut()
+                        {
+                            *cursor = new_cur;
+                        }
+                        if new_cur >= anchor {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        failed_msg = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(msg) = failed_msg {
+                if let Some(GlimmerSlotState::Deciding { spec, .. }) = slots[leader_idx].take() {
+                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = spec.reply_tx.send(Err(msg));
+                }
+                let _ = engine.reset_slot(leader_idx as u32);
+            } else {
+                // Fast-forward all other cold `cursor == 0` decision slots onto the newly cached CoW pages!
+                for sl_idx in 0..max_slots {
+                    if sl_idx == leader_idx {
+                        continue;
+                    }
+                    let try_match = match slots[sl_idx].as_ref() {
+                        Some(GlimmerSlotState::Deciding {
+                            prompt_tokens,
+                            images,
+                            cursor,
+                            spec,
+                            ..
+                        }) if *cursor == 0 && spec.radix_anchor >= 16 => Some(
+                            engine
+                                .match_slot_radix_prefix_no_dfl(
+                                    sl_idx as u32,
+                                    prompt_tokens,
+                                    images,
+                                )
+                                .unwrap_or(0),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(matched) = try_match {
+                        if matched > 0 {
+                            if let Some(GlimmerSlotState::Deciding {
+                                cursor,
+                                radix_matched_tokens,
+                                ..
+                            }) = slots[sl_idx].as_mut()
+                            {
+                                *cursor = matched;
+                                *radix_matched_tokens = matched;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Advance interior chunks for any `Deciding` slots whose remaining suffix still exceeds `max_pass_tok`
+        // (or hasn't crossed `radix_anchor` yet).
+        let currently_decoding_any = slots.iter().any(|s| {
+            matches!(
+                s,
+                Some(GlimmerSlotState::Decoding { .. } | GlimmerSlotState::CascadeDecoding { .. })
+            )
+        });
+        let decide_interior_budget = if currently_decoding_any { 8usize } else { 64usize };
+        let mut decide_interior_ran = 0usize;
+        let mut any_deciding_active = false;
+        for slot_idx in 0..max_slots {
+            loop {
+                let need_interior = match slots[slot_idx].as_ref() {
+                    Some(GlimmerSlotState::Deciding {
+                        prompt_tokens,
+                        images,
+                        cursor,
+                        spec,
+                        ..
+                    }) => {
+                        let rem = prompt_tokens.len().saturating_sub(*cursor);
+                        let first_img = images
+                            .iter()
+                            .map(|s| s.token_offset)
+                            .min()
+                            .unwrap_or(usize::MAX);
+                        let eff_anchor =
+                            ((spec.radix_anchor.min(prompt_tokens.len().saturating_sub(1)).min(first_img))
+                                / 16)
+                                * 16;
+                        rem > max_pass_tok || (eff_anchor >= 16 && *cursor < eff_anchor)
+                    }
+                    _ => false,
+                };
+                if !need_interior {
+                    break;
+                }
+                if decide_interior_ran >= decide_interior_budget {
+                    any_deciding_active = true;
+                    break;
+                }
+                decide_interior_ran += 1;
+                let step_res = match slots[slot_idx].as_ref() {
+                    Some(GlimmerSlotState::Deciding {
+                        prompt_tokens,
+                        images,
+                        cursor,
+                        spec,
+                        ..
+                    }) => engine.prefill_slot_chunk_no_head_no_dfl(
+                        slot_idx as u32,
+                        prompt_tokens,
+                        *cursor,
+                        images,
+                        spec.radix_anchor,
+                    ),
+                    _ => break,
+                };
+                match step_res {
+                    Ok(new_cur) => {
+                        if let Some(GlimmerSlotState::Deciding { cursor, .. }) =
+                            slots[slot_idx].as_mut()
+                        {
+                            *cursor = new_cur;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(GlimmerSlotState::Deciding { spec, .. }) =
+                            slots[slot_idx].take()
+                        {
+                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            let _ = spec.reply_tx.send(Err(err.to_string()));
+                        }
+                        let _ = engine.reset_slot(slot_idx as u32);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ---- Decision Engine Phase B: Multi-Slot Packed Decision Pass (`loopy_glm_decide_batch`) ----
+        let max_decide_packs_per_tick = if currently_decoding_any { 2usize } else { 96usize };
+        let mut decide_packs_ran = 0usize;
+        let mut decide_results: Vec<loopy_cuda::glimmer::GlmDecideResult> = Vec::new();
+        while decide_packs_ran < max_decide_packs_per_tick {
+            let mut packed_slots: Vec<usize> = Vec::new();
+            let mut packed_toks = 0usize;
+            for (slot_idx, slot_opt) in slots.iter().enumerate() {
+                if let Some(GlimmerSlotState::Deciding {
+                    prompt_tokens,
+                    images,
+                    cursor,
+                    spec,
+                    ..
+                }) = slot_opt
+                {
+                    let rem = prompt_tokens.len().saturating_sub(*cursor);
+                    let first_img = images
+                        .iter()
+                        .map(|s| s.token_offset)
+                        .min()
+                        .unwrap_or(usize::MAX);
+                    let eff_anchor =
+                        ((spec.radix_anchor.min(prompt_tokens.len().saturating_sub(1)).min(first_img))
+                            / 16)
+                            * 16;
+                    if rem == 0 || rem > max_pass_tok || (eff_anchor >= 16 && *cursor < eff_anchor)
+                    {
+                        any_deciding_active = true;
+                        continue;
+                    }
+                    if packed_toks + rem <= max_pass_tok {
+                        packed_slots.push(slot_idx);
+                        packed_toks += rem;
+                        if packed_toks == max_pass_tok {
+                            break;
+                        }
+                    } else {
+                        any_deciding_active = true;
+                    }
+                }
+            }
+            if packed_slots.is_empty() {
+                break;
+            }
+            decide_packs_ran += 1;
+
+            let batch_res = {
+                let mut inputs: Vec<GlimmerDecideSlotInput<'_>> =
+                    Vec::with_capacity(packed_slots.len());
+                for &sl_idx in &packed_slots {
+                    if let Some(GlimmerSlotState::Deciding {
+                        prompt_tokens,
+                        images,
+                        cursor,
+                        spec,
+                        ..
+                    }) = slots[sl_idx].as_ref()
+                    {
+                        inputs.push(GlimmerDecideSlotInput {
+                            slot: sl_idx as u32,
+                            prompt: prompt_tokens.as_slice(),
+                            offset: *cursor,
+                            images: images.as_slice(),
+                            radix_anchor: spec.radix_anchor,
+                            spec: loopy_cuda::glimmer::GlmDecideSpec {
+                                n_labels: spec.labels.len() as u32,
+                                temperature: spec.temperature,
+                                cand_counts: spec.cand_counts,
+                                cand_ids: spec.cand_ids,
+                            },
+                        });
+                    }
+                }
+                engine.decide_slots_batch(&inputs, &mut decide_results)
+            };
+
+            match batch_res {
+                Ok(()) => {
+                    for (bi, &sl_idx) in packed_slots.iter().enumerate() {
+                        let Some(GlimmerSlotState::Deciding {
+                            tx,
+                            prompt_tokens,
+                            images: _,
+                            cursor: _,
+                            radix_matched_tokens,
+                            spec,
+                            start_time,
+                            _guard,
+                        }) = slots[sl_idx].take()
+                        else {
+                            continue;
+                        };
+                        let res = decide_results[bi];
+                        let n_lab = spec.labels.len();
+                        let s1_idx = (res.best_label as usize).min(n_lab.saturating_sub(1));
+                        let s1_conf = res.norm_probs[s1_idx];
+                        let s1_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+                        let prompt_len = prompt_tokens.len();
+
+                        let need_cascade = spec.cascade_max_tokens > 0
+                            && spec.rollback_tokens > 0
+                            && spec.rollback_tokens < prompt_len
+                            && ((spec.cascade_threshold > 0.0 && s1_conf < spec.cascade_threshold)
+                                || (spec.cascade_max_entropy > 0.0
+                                    && res.label_entropy > spec.cascade_max_entropy)
+                                || (spec.cascade_min_label_mass > 0.0
+                                    && res.label_mass < spec.cascade_min_label_mass));
+
+                        if !need_cascade {
+                            metrics.record_completion(prompt_len, 0, s1_ms, 0.0);
+                            let _ = spec.reply_tx.send(Ok(DecisionResultPayload {
+                                decision_index: s1_idx,
+                                confidence: s1_conf,
+                                norm_probs: res.norm_probs[..n_lab].to_vec(),
+                                raw_probs: res.raw_probs[..n_lab].to_vec(),
+                                label_mass: res.label_mass,
+                                vocab_entropy: res.vocab_entropy,
+                                label_entropy: res.label_entropy,
+                                top_vocab_token: res.top_vocab_token,
+                                top_vocab_prob: res.top_vocab_prob,
+                                system1_index: s1_idx,
+                                system1_confidence: s1_conf,
+                                system2_parsed: false,
+                                tier: "system1_0decode",
+                                system2_reasoning: None,
+                                system2_rationale: None,
+                                prompt_tokens: prompt_len,
+                                cached_tokens: radix_matched_tokens,
+                                completion_tokens: 0,
+                                latency_ms: s1_ms,
+                                system1_latency_ms: s1_ms,
+                            }));
+                            let _ = engine.reset_slot(sl_idx as u32);
+                        } else {
+                            let rollback_len = prompt_len - spec.rollback_tokens;
+                            match engine.truncate_slot_no_dfl(sl_idx as u32, rollback_len) {
+                                Ok(()) => {
+                                    let eff_max = spec
+                                        .cascade_max_tokens
+                                        .min(max_ctx.saturating_sub(rollback_len + 2))
+                                        .max(1);
+                                    slots[sl_idx] = Some(GlimmerSlotState::CascadeDecoding {
+                                        tx,
+                                        prompt_tokens_len: prompt_len,
+                                        radix_matched_tokens,
+                                        max_tokens: eff_max,
+                                        next_tok: spec.open_self_msg_token,
+                                        emitted: 0,
+                                        raw_tokens: Vec::with_capacity(eff_max.min(256)),
+                                        spec,
+                                        s1_result: res,
+                                        s1_latency_ms: s1_ms,
+                                        start_time,
+                                        _guard,
+                                    });
+                                }
+                                Err(err) => {
+                                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                    let _ = spec.reply_tx.send(Err(err.to_string()));
+                                    let _ = engine.reset_slot(sl_idx as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for &sl_idx in &packed_slots {
+                        if let Some(GlimmerSlotState::Deciding { spec, .. }) = slots[sl_idx].take() {
+                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            let _ = spec.reply_tx.send(Err(msg.clone()));
+                        }
+                        let _ = engine.reset_slot(sl_idx as u32);
+                    }
+                    break;
+                }
+            }
+        }
+        if slots
+            .iter()
+            .any(|s| matches!(s, Some(GlimmerSlotState::Deciding { .. })))
+        {
+            any_deciding_active = true;
         }
 
         // Interleaved chunked prefill: bound prefill chunks per decode tick when slots are already
         // decoding so large arrival bursts do not stall active streams, while still admitting rapidly.
         let currently_decoding = slots
             .iter()
-            .filter(|s| matches!(s, Some(GlimmerSlotState::Decoding { .. })))
+            .filter(|s| {
+                matches!(
+                    s,
+                    Some(GlimmerSlotState::Decoding { .. } | GlimmerSlotState::CascadeDecoding { .. })
+                )
+            })
             .count();
         let prefill_budget = if currently_decoding == 0 { 16usize } else { 4usize };
         let mut prefill_ran = 0usize;
@@ -2393,38 +2966,51 @@ fn run_glimmer_batch_drain<'a>(
         let mut any_gpu_sample = false;
         let mut any_has_penalties = false;
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
-            if let Some(GlimmerSlotState::Decoding {
-                next_tok,
-                sampling,
-                sampler,
-                emitted,
-                max_tokens,
-                ..
-            }) = slot_opt
-            {
-                batch_slots.push(slot_idx as u32);
-                batch_in_toks.push(*next_tok);
-                batch_rooms.push(max_tokens.saturating_sub(*emitted).max(1));
-                if sampling.has_penalties() {
-                    any_has_penalties = true;
+            match slot_opt {
+                Some(GlimmerSlotState::Decoding {
+                    next_tok,
+                    sampling,
+                    sampler,
+                    emitted,
+                    max_tokens,
+                    ..
+                }) => {
+                    batch_slots.push(slot_idx as u32);
+                    batch_in_toks.push(*next_tok);
+                    batch_rooms.push(max_tokens.saturating_sub(*emitted).max(1));
+                    if sampling.has_penalties() {
+                        any_has_penalties = true;
+                    }
+                    if !sampling.is_greedy() && !sampling.has_penalties() {
+                        any_gpu_sample = true;
+                        batch_sample_params.push(loopy_cuda::glimmer::GlmSampleParam {
+                            temp: sampling.temperature,
+                            top_p: sampling.top_p,
+                            min_p: sampling.min_p,
+                            top_k: sampling.top_k as u32,
+                            rng_u: sampler.next_uniform_f32(),
+                        });
+                    } else {
+                        batch_sample_params.push(loopy_cuda::glimmer::GlmSampleParam::default());
+                    }
                 }
-                if !sampling.is_greedy() && !sampling.has_penalties() {
-                    any_gpu_sample = true;
-                    batch_sample_params.push(loopy_cuda::glimmer::GlmSampleParam {
-                        temp: sampling.temperature,
-                        top_p: sampling.top_p,
-                        min_p: sampling.min_p,
-                        top_k: sampling.top_k as u32,
-                        rng_u: sampler.next_uniform_f32(),
-                    });
-                } else {
+                Some(GlimmerSlotState::CascadeDecoding {
+                    next_tok,
+                    emitted,
+                    max_tokens,
+                    ..
+                }) => {
+                    batch_slots.push(slot_idx as u32);
+                    batch_in_toks.push(*next_tok);
+                    batch_rooms.push(max_tokens.saturating_sub(*emitted).max(1));
                     batch_sample_params.push(loopy_cuda::glimmer::GlmSampleParam::default());
                 }
+                _ => {}
             }
         }
 
         if batch_slots.is_empty() {
-            if any_prefilling || !pending.is_empty() {
+            if any_prefilling || any_deciding_active || !pending.is_empty() {
                 continue;
             }
             break;
@@ -2467,118 +3053,235 @@ fn run_glimmer_batch_drain<'a>(
             Ok(()) => {
                 for (bi, &slot_u32) in batch_slots.iter().enumerate() {
                     let slot_idx = slot_u32 as usize;
-                    let Some(GlimmerSlotState::Decoding {
-                        tx,
-                        prompt_tokens_len,
-                        max_tokens,
-                        sampling,
-                        mut sampler,
-                        mut history,
-                        next_tok: _,
-                        mut emitted,
-                        mut decoder,
-                        mut stop_buf,
-                        ttft_ms,
-                        decode_start,
-                        _guard,
-                    }) = slots[slot_idx].take()
-                    else {
-                        continue;
-                    };
-
-                    let single_fallback: [u32; 1];
-                    let emitted_seq: &[u32] = if use_batch_spec {
-                        batch_spec_out[bi].as_slice()
-                    } else if !sampling.has_penalties() {
-                        single_fallback = [batch_out_toks[bi]];
-                        &single_fallback
-                    } else {
-                        match engine.read_last_logits_into(bi as u32, &mut logits_scratch) {
-                            Ok(()) => {
-                                single_fallback = [sampler.sample_with_history(&logits_scratch, &history)];
-                                &single_fallback
+                    match slots[slot_idx].take() {
+                        Some(GlimmerSlotState::CascadeDecoding {
+                            tx,
+                            prompt_tokens_len,
+                            radix_matched_tokens,
+                            max_tokens,
+                            next_tok: _,
+                            mut emitted,
+                            mut raw_tokens,
+                            spec,
+                            s1_result,
+                            s1_latency_ms,
+                            start_time,
+                            _guard,
+                        }) => {
+                            let single_fb: [u32; 1];
+                            let emitted_seq: &[u32] = if use_batch_spec {
+                                batch_spec_out[bi].as_slice()
+                            } else {
+                                single_fb = [batch_out_toks[bi]];
+                                &single_fb
+                            };
+                            let mut last_tok = 0u32;
+                            let mut done = false;
+                            for &tok in emitted_seq {
+                                if stop_ids.contains(&tok) {
+                                    done = true;
+                                    break;
+                                }
+                                emitted += 1;
+                                raw_tokens.push(tok);
+                                last_tok = tok;
+                                if emitted >= max_tokens || tx.is_closed() {
+                                    done = true;
+                                    break;
+                                }
                             }
-                            Err(err) => {
-                                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                                let _ = tx.send(StreamEvent::Error(err.to_string()));
+                            if done {
+                                let total_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+                                let decode_secs = ((total_ms - s1_latency_ms) / 1000.0).max(0.0);
+                                let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
+                                    ((emitted - 1) as f64) / decode_secs
+                                } else {
+                                    0.0
+                                };
+                                metrics.record_completion(
+                                    prompt_tokens_len,
+                                    emitted,
+                                    s1_latency_ms,
+                                    decode_tok_s,
+                                );
+                                let n_lab = spec.labels.len();
+                                let s1_idx =
+                                    (s1_result.best_label as usize).min(n_lab.saturating_sub(1));
+                                let s1_conf = s1_result.norm_probs[s1_idx];
+                                let (final_idx, parsed_ok, reasoning, rationale) =
+                                    parse_system2_cascade_output(
+                                        tokenizer,
+                                        &raw_tokens,
+                                        &spec.labels,
+                                        s1_idx,
+                                    );
+                                let _ = spec.reply_tx.send(Ok(DecisionResultPayload {
+                                    decision_index: final_idx,
+                                    confidence: s1_result.norm_probs[final_idx],
+                                    norm_probs: s1_result.norm_probs[..n_lab].to_vec(),
+                                    raw_probs: s1_result.raw_probs[..n_lab].to_vec(),
+                                    label_mass: s1_result.label_mass,
+                                    vocab_entropy: s1_result.vocab_entropy,
+                                    label_entropy: s1_result.label_entropy,
+                                    top_vocab_token: s1_result.top_vocab_token,
+                                    top_vocab_prob: s1_result.top_vocab_prob,
+                                    system1_index: s1_idx,
+                                    system1_confidence: s1_conf,
+                                    system2_parsed: parsed_ok,
+                                    tier: "system2_cascade",
+                                    system2_reasoning: reasoning,
+                                    system2_rationale: rationale,
+                                    prompt_tokens: prompt_tokens_len,
+                                    cached_tokens: radix_matched_tokens,
+                                    completion_tokens: emitted,
+                                    latency_ms: total_ms,
+                                    system1_latency_ms: s1_latency_ms,
+                                }));
                                 let _ = engine.reset_slot(slot_u32);
-                                continue;
-                            }
-                        }
-                    };
-
-                    let mut last_tok = 0u32;
-                    let mut finished_reason: Option<(StopReason, Option<String>)> = None;
-                    for &tok in emitted_seq {
-                        if stop_ids.contains(&tok) {
-                            let stopped = flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, None);
-                            let reason = if stopped.is_some() {
-                                StopReason::Stop
                             } else {
-                                StopReason::Eos
-                            };
-                            finished_reason = Some((reason, stopped));
-                            break;
-                        }
-
-                        emitted += 1;
-                        history.push(tok);
-                        last_tok = tok;
-                        let piece = decoder.push(tok);
-                        let mut stopped: Option<String> = None;
-                        if !piece.is_empty() {
-                            let (emit, hit) = stop_buf.push(&piece);
-                            if !emit.is_empty() {
-                                let _ = tx.send(StreamEvent::Delta(emit));
+                                slots[slot_idx] = Some(GlimmerSlotState::CascadeDecoding {
+                                    tx,
+                                    prompt_tokens_len,
+                                    radix_matched_tokens,
+                                    max_tokens,
+                                    next_tok: last_tok,
+                                    emitted,
+                                    raw_tokens,
+                                    spec,
+                                    s1_result,
+                                    s1_latency_ms,
+                                    start_time,
+                                    _guard,
+                                });
                             }
-                            stopped = hit;
+                            continue;
                         }
-
-                        if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
-                            let stopped = flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, stopped);
-                            let reason = if stopped.is_some() {
-                                StopReason::Stop
-                            } else {
-                                StopReason::Length
-                            };
-                            finished_reason = Some((reason, stopped));
-                            break;
-                        }
-                    }
-
-                    if let Some((reason, stopped)) = finished_reason {
-                        let decode_secs = decode_start.elapsed().as_secs_f64();
-                        let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
-                            ((emitted - 1) as f64) / decode_secs
-                        } else {
-                            0.0
-                        };
-                        metrics.record_completion(prompt_tokens_len, emitted, ttft_ms, decode_tok_s);
-                        let _ = tx.send(StreamEvent::Done {
-                            finish_reason: reason,
-                            prompt_tokens: prompt_tokens_len,
-                            completion_tokens: emitted,
-                            ttft_ms,
-                            decode_tok_s,
-                            stop_sequence: stopped,
-                        });
-                        let _ = engine.reset_slot(slot_u32);
-                    } else {
-                        slots[slot_idx] = Some(GlimmerSlotState::Decoding {
+                        Some(GlimmerSlotState::Decoding {
                             tx,
                             prompt_tokens_len,
                             max_tokens,
                             sampling,
-                            sampler,
-                            history,
-                            next_tok: last_tok,
-                            emitted,
-                            decoder,
-                            stop_buf,
+                            mut sampler,
+                            mut history,
+                            next_tok: _,
+                            mut emitted,
+                            mut decoder,
+                            mut stop_buf,
                             ttft_ms,
                             decode_start,
                             _guard,
-                        });
+                        }) => {
+                            let single_fallback: [u32; 1];
+                            let emitted_seq: &[u32] = if use_batch_spec {
+                                batch_spec_out[bi].as_slice()
+                            } else if !sampling.has_penalties() {
+                                single_fallback = [batch_out_toks[bi]];
+                                &single_fallback
+                            } else {
+                                match engine.read_last_logits_into(bi as u32, &mut logits_scratch) {
+                                    Ok(()) => {
+                                        single_fallback = [
+                                            sampler.sample_with_history(&logits_scratch, &history),
+                                        ];
+                                        &single_fallback
+                                    }
+                                    Err(err) => {
+                                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                        let _ = tx.send(StreamEvent::Error(err.to_string()));
+                                        let _ = engine.reset_slot(slot_u32);
+                                        continue;
+                                    }
+                                }
+                            };
+
+                            let mut last_tok = 0u32;
+                            let mut finished_reason: Option<(StopReason, Option<String>)> = None;
+                            for &tok in emitted_seq {
+                                if stop_ids.contains(&tok) {
+                                    let stopped =
+                                        flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, None);
+                                    let reason = if stopped.is_some() {
+                                        StopReason::Stop
+                                    } else {
+                                        StopReason::Eos
+                                    };
+                                    finished_reason = Some((reason, stopped));
+                                    break;
+                                }
+
+                                emitted += 1;
+                                history.push(tok);
+                                last_tok = tok;
+                                let piece = decoder.push(tok);
+                                let mut stopped: Option<String> = None;
+                                if !piece.is_empty() {
+                                    let (emit, hit) = stop_buf.push(&piece);
+                                    if !emit.is_empty() {
+                                        let _ = tx.send(StreamEvent::Delta(emit));
+                                    }
+                                    stopped = hit;
+                                }
+
+                                if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
+                                    let stopped = flush_glimmer_stream(
+                                        &tx,
+                                        &mut decoder,
+                                        &mut stop_buf,
+                                        stopped,
+                                    );
+                                    let reason = if stopped.is_some() {
+                                        StopReason::Stop
+                                    } else {
+                                        StopReason::Length
+                                    };
+                                    finished_reason = Some((reason, stopped));
+                                    break;
+                                }
+                            }
+
+                            if let Some((reason, stopped)) = finished_reason {
+                                let decode_secs = decode_start.elapsed().as_secs_f64();
+                                let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
+                                    ((emitted - 1) as f64) / decode_secs
+                                } else {
+                                    0.0
+                                };
+                                metrics.record_completion(
+                                    prompt_tokens_len,
+                                    emitted,
+                                    ttft_ms,
+                                    decode_tok_s,
+                                );
+                                let _ = tx.send(StreamEvent::Done {
+                                    finish_reason: reason,
+                                    prompt_tokens: prompt_tokens_len,
+                                    completion_tokens: emitted,
+                                    ttft_ms,
+                                    decode_tok_s,
+                                    stop_sequence: stopped,
+                                });
+                                let _ = engine.reset_slot(slot_u32);
+                            } else {
+                                slots[slot_idx] = Some(GlimmerSlotState::Decoding {
+                                    tx,
+                                    prompt_tokens_len,
+                                    max_tokens,
+                                    sampling,
+                                    sampler,
+                                    history,
+                                    next_tok: last_tok,
+                                    emitted,
+                                    decoder,
+                                    stop_buf,
+                                    ttft_ms,
+                                    decode_start,
+                                    _guard,
+                                });
+                            }
+                        }
+                        other => {
+                            slots[slot_idx] = other;
+                        }
                     }
                 }
             }
@@ -2592,11 +3295,60 @@ fn run_glimmer_batch_drain<'a>(
                             | GlimmerSlotState::Decoding { tx, .. } => {
                                 let _ = tx.send(StreamEvent::Error(msg.clone()));
                             }
+                            GlimmerSlotState::Deciding { spec, .. }
+                            | GlimmerSlotState::CascadeDecoding { spec, .. } => {
+                                let _ = spec.reply_tx.send(Err(msg.clone()));
+                            }
                         }
                         let _ = engine.reset_slot(slot_idx as u32);
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_system2_cascade_text;
+
+    #[test]
+    fn parses_system2_codebook_and_longest_label_fallbacks() {
+        let labels = vec![
+            "PASS".to_string(),
+            "REJECT".to_string(),
+            "REJECT_FRAUD".to_string(),
+            "GRAY_REVIEW".to_string(),
+        ];
+
+        // 1. Standard codebook output with self-reasoning + rationale (`C | ...`)
+        let raw_c = "<|start|>assistant to=self<|message|>Image 3 embeds a casino WeChat banner.<|eom|><|start|>assistant to=user<|message|>C | Unlicensed gambling banner in image 3";
+        let (idx, ok, reasoning, rationale) = parse_system2_cascade_text(raw_c, &labels, 0);
+        assert_eq!(idx, 2);
+        assert!(ok);
+        assert_eq!(
+            reasoning.as_deref(),
+            Some("Image 3 embeds a casino WeChat banner.")
+        );
+        assert_eq!(
+            rationale.as_deref(),
+            Some("Unlicensed gambling banner in image 3")
+        );
+
+        // 2. Word starting with 'A' ("After reviewing...") must NOT falsely match option A;
+        //    longest label `REJECT_FRAUD` must win over `REJECT`.
+        let raw_word = "<|start|>assistant to=self<|message|>Check policy 2.1.<|eom|><|start|>assistant to=user<|message|>After reviewing the claim, verdict is REJECT_FRAUD.";
+        let (idx2, ok2, _, rat2) = parse_system2_cascade_text(raw_word, &labels, 0);
+        assert_eq!(idx2, 2);
+        assert!(ok2);
+        assert!(rat2.unwrap().contains("REJECT_FRAUD"));
+
+        // 3. Truncated cascade before `to=user` falls back cleanly to System-1 index while preserving partial reasoning.
+        let raw_trunc = "<|start|>assistant to=self<|message|>Still analyzing clause 4...";
+        let (idx3, ok3, reasoning3, rat3) = parse_system2_cascade_text(raw_trunc, &labels, 3);
+        assert_eq!(idx3, 3);
+        assert!(!ok3);
+        assert_eq!(reasoning3.as_deref(), Some("Still analyzing clause 4..."));
+        assert!(rat3.is_none());
     }
 }

@@ -15,6 +15,41 @@ pub const GLM_MAX_TOPK: usize = 16;
 pub const GLM_MAX_BLOCK: usize = 16;
 pub const GLM_PAGE_TOKENS: usize = 256;
 pub const GLM_MAX_SLOTS: usize = 96;
+pub const GLM_MAX_DECIDE_LABELS: usize = 16;
+pub const GLM_MAX_LABEL_VARS: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlmDecideSpec {
+    pub n_labels: u32,
+    pub temperature: f32,
+    pub cand_counts: [u32; GLM_MAX_DECIDE_LABELS],
+    pub cand_ids: [u32; GLM_MAX_DECIDE_LABELS * GLM_MAX_LABEL_VARS],
+}
+
+impl Default for GlmDecideSpec {
+    fn default() -> Self {
+        Self {
+            n_labels: 0,
+            temperature: 1.0,
+            cand_counts: [0; GLM_MAX_DECIDE_LABELS],
+            cand_ids: [0; GLM_MAX_DECIDE_LABELS * GLM_MAX_LABEL_VARS],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmDecideResult {
+    pub best_label: u32,
+    pub top_vocab_token: u32,
+    pub top_vocab_prob: f32,
+    pub label_mass: f32,
+    pub vocab_entropy: f32,
+    pub label_entropy: f32,
+    pub norm_probs: [f32; GLM_MAX_DECIDE_LABELS],
+    pub raw_probs: [f32; GLM_MAX_DECIDE_LABELS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,6 +83,7 @@ pub const GLM_FLAG_PAGED_SWA: u32 = 8;
 pub const GLM_FLAG_Q4_KV: u32 = 16;
 pub const GLM_FLAG_FAST_PREFILL: u32 = 32;
 pub const GLM_FLAG_NVFP4: u32 = 64;
+pub const GLM_FLAG_MEGA_POOL: u32 = 128;
 
 pub const GLM_DFL_MAT_FC: u32 = 0;
 pub const GLM_DFL_MAT_KV_ALL: u32 = 1;
@@ -290,6 +326,18 @@ extern "C" {
         out_emitted: *mut u32,
         out_counts: *mut u32,
     ) -> i32;
+    fn loopy_glm_decide_batch(
+        handle: u64,
+        n_req: u32,
+        slots: *const u32,
+        tokens: *const u32,
+        offsets: *const u32,
+        counts: *const u32,
+        embd_override: *const f32,
+        embd_mask: *const u8,
+        specs: *const GlmDecideSpec,
+        out_results: *mut GlmDecideResult,
+    ) -> i32;
     fn loopy_glm_forward_tree(
         handle: u64,
         tokens: *const u32,
@@ -500,7 +548,7 @@ impl GlmContext {
         max_match_tokens: u32,
     ) -> Result<u32> {
         let cap = (tokens.len() as u32).min(max_match_tokens);
-        if cap < GLM_PAGE_TOKENS as u32 {
+        if cap < 16 {
             return Ok(0);
         }
         let dfl_h = dfl.map_or(0u64, |d| d.handle);
@@ -527,7 +575,7 @@ impl GlmContext {
         n_valid_tokens: u32,
     ) -> Result<()> {
         let valid = (tokens.len() as u32).min(n_valid_tokens);
-        if valid < GLM_PAGE_TOKENS as u32 {
+        if valid < 16 {
             return Ok(());
         }
         let dfl_h = dfl.map_or(0u64, |d| d.handle);
@@ -698,6 +746,65 @@ impl GlmContext {
                 sp_ptr,
                 out_emitted.as_mut_ptr(),
                 out_counts.as_mut_ptr(),
+            )
+        })
+    }
+
+    /// Runs `slots.len()` ragged suffix passes in a single 52-layer forward pass, executes a sparse
+    /// `slots.len()`-row LM Head GEMM, and computes exact 202K-vocab Softmax, Shannon entropy,
+    /// and calibrated codebook probabilities in GPU L2 cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_batch(
+        &mut self,
+        slots: &[u32],
+        tokens: &[u32],
+        offsets: &[u32],
+        counts: &[u32],
+        embd_override: Option<(&[f32], &[u8])>,
+        specs: &[GlmDecideSpec],
+        out_results: &mut [GlmDecideResult],
+    ) -> Result<()> {
+        let n = slots.len();
+        if n == 0
+            || n > GLM_MAX_SLOTS
+            || offsets.len() < n
+            || counts.len() < n
+            || specs.len() < n
+            || out_results.len() < n
+            || tokens.is_empty()
+            || tokens.len() > self.desc.max_tok as usize
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer decide_batch invalid buffers (n_req={n}, total_tok={})",
+                tokens.len()
+            )));
+        }
+        let (ovr_ptr, mask_ptr) = if let Some((ovr, mask)) = embd_override {
+            let need = tokens.len() * self.desc.d as usize;
+            if ovr.len() != need || mask.len() != tokens.len() {
+                return Err(CudaError::InvalidArgument(format!(
+                    "glimmer decide_batch embd_override mismatch: got ({}, {}), expected ({need}, {})",
+                    ovr.len(),
+                    mask.len(),
+                    tokens.len()
+                )));
+            }
+            (ovr.as_ptr(), mask.as_ptr())
+        } else {
+            (std::ptr::null(), std::ptr::null())
+        };
+        check("glimmer decide_batch", unsafe {
+            loopy_glm_decide_batch(
+                self.handle,
+                n as u32,
+                slots.as_ptr(),
+                tokens.as_ptr(),
+                offsets.as_ptr(),
+                counts.as_ptr(),
+                ovr_ptr,
+                mask_ptr,
+                specs.as_ptr(),
+                out_results.as_mut_ptr(),
             )
         })
     }

@@ -205,6 +205,9 @@ mod cuda {
         if let Some(fp4) = ropts.nvfp4 {
             opts.nvfp4 = fp4;
         }
+        if ropts.mega_pool {
+            opts.mega_pool = true;
+        }
         if let Some(m) = mmproj {
             anyhow::ensure!(m.exists(), "Vision mmproj GGUF not found: {}", m.display());
             opts.mmproj_path = Some(m.to_path_buf());

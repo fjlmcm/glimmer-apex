@@ -2,6 +2,17 @@
 
 All notable changes to **`glimmer-apex`** are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Added & Verified on Real Hardware (`RTX 4090 48G` — `47,626 / 49,140 MiB`, `416.6 W` Peak)
+- **Native 30B Multimodal Decision Engine (`POST /v1/decide`) — One Engine, Dual Scenarios (General Generation + Dedicated Decision)**:
+  - **`0-Decode` Fast-Forward Channel Jump + Orthogonal `A..P` Single-Token Codebook (`protocol.rs`)**: Bypasses autoregressive JSON/CoT generation by fast-forwarding Glimmer's empty `to=self` block directly into `to=user` (`0` completion tokens) across `2..=16` arbitrary business labels, cutting single-request `4.6K`-policy moderation latency from `816.2 ms` to **`53.4 ms` (`15.3×` faster)** with **`9/9 = 100.0%`** accuracy (including **`218.1 ms`** 3-image hidden spam-banner detection).
+  - **Sparse Gathered LM Head + L2 `202,048`-Vocab Exact Calibration (`glimmer.cu`)**: Added `glm_gather_rows_f32_kernel` (up to `50×` less LM Head compute on packed passes) and `glm_decide_probs_kernel` (computes exact `202,048`-vocab `LogSumExp`, Shannon entropy $H_{\text{vocab}}$, `label_mass`, and calibrated probabilities inside GPU L2 cache, transferring only `152 B/req`).
+  - **Ragged Multi-Slot Packed Causal FlashAttention-2 (`glimmer_fast.cu` + `engine_pool.rs`)**: Added `GlmFa2Tile` descriptors so `1..96` ragged suffix requests bin-packed into a single pass execute `16-query × 8-GQA-head` Tensor Core FlashAttention-2 (`16×` lower Global KV DRAM reads), driving single **RTX 4090 48G** rapid policy audit throughput to **`57.49 decisions/s` (`206,971 / hour` · `~4.97M / day` · `263,851 effective tok/s`, `9.5×–13.4×` over `/v1/chat`)**.
+  - **16-Token Sub-Page Copy-on-Write Radix Prefix Cache + System-Pinned Rubric (`glimmer.cu` + `protocol.rs`)**: Refined CoW Radix page matching from `256` tokens down to **`16`-token physical tiles** (benefiting both `/v1/decide` and `/v1/chat/completions`!) and pinned the decision rubric inside the `System` block (`4,544 / 4,589 = 99.0%` zero-copy hit; `10.0×` higher throughput at `C=96` on `420`-token submissions with zero prefix-eviction collapse).
+  - **`1-µs` Zero-Re-Prefill System-1 $\to$ System-2 Rollback Cascade (`engine_pool.rs`)**: Uncertain or high-entropy gray-zone submissions automatically roll back `7` suffix tokens in-place (`truncate_slot_no_dfl` in `<1 µs`, zero prompt or ViT re-prefill) and transition seamlessly into batched `to=self` reasoning + verdict generation (`32,316 decisions/hour` @ `C=64`).
+  - **Dedicated Decision Mega-Pool CLI Flag (`--mega-pool` / `DECISION_MODE=1`)**: Expands shared Paged KV across all remaining VRAM (`--spec off --mega-pool` unlocks **`7,059,712` (`7.06M`) NF4 KV tokens** or **`3,750,400` (`3.75M`) FP8 KV tokens** alongside 96 slots + 50-layer ViT on a single 48 GB GPU, with bounded CUDA Graph capture for ragged chunks).
+
 ## [0.2.0] - 2026-12-22
 
 ### Added & Verified on Real Hardware (`RTX 5090 32G`, `RTX 4090 24G`, `2× RTX 4090 48G TP=2`)

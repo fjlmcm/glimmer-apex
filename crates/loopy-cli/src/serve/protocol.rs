@@ -1,6 +1,6 @@
 //! OpenAI, Anthropic, operational health/readiness, status, and Prometheus handlers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,7 +27,12 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::sys::peak_rss_bytes;
 
-use super::engine_pool::{dispatch_job, DispatchError, InferenceJob, StreamEvent};
+#[cfg(not(target_os = "macos"))]
+use super::engine_pool::ServeBackend;
+use super::engine_pool::{
+    dispatch_job, DecisionJobSpec, DispatchError, InferenceJob, StreamEvent,
+    DECIDE_MAX_LABELS, DECIDE_MAX_LABEL_VARS,
+};
 use super::parser::{check_stop_sequences, AssistantOutputParser, ParsedEvent, ParsedToolCall};
 use super::{AppState, RequestId};
 
@@ -311,6 +316,106 @@ fn img_sentinel(idx: usize) -> String {
     format!("{IMG_SENTINEL_PREFIX}{idx}{IMG_SENTINEL_SUFFIX}")
 }
 
+fn tokenize_prompt_with_glimmer_images(
+    state: &AppState,
+    prompt: &str,
+    images: Vec<Vec<u8>>,
+    prefix_split_byte: Option<usize>,
+) -> Result<(Vec<u32>, Vec<GlimmerRawImage>, usize), Problem> {
+    if prompt_cannot_fit(state, prompt) {
+        return Err(Problem::new(
+            StatusCode::BAD_REQUEST,
+            "context_length_exceeded",
+            prompt_bytes_error_message(state, prompt),
+        ));
+    }
+    let first_marker_byte = prompt.find(IMG_SENTINEL_PREFIX).unwrap_or(prompt.len());
+    let split_at = prefix_split_byte
+        .filter(|&b| b > 0 && b <= prompt.len() && b <= first_marker_byte && prompt.is_char_boundary(b))
+        .unwrap_or(0);
+
+    let mut toks = Vec::new();
+    let mut first_seg = true;
+    if split_at > 0 {
+        let add_bos = state.tokenizer.add_bos_token();
+        first_seg = false;
+        let pre_toks = state
+            .tokenizer
+            .encode(&prompt[..split_at], add_bos)
+            .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
+        toks.extend_from_slice(&pre_toks);
+    }
+    let prefix_tok_len = toks.len();
+    let tail_prompt = &prompt[split_at..];
+
+    if images.is_empty() {
+        if !tail_prompt.is_empty() || first_seg {
+            let add_bos = first_seg && state.tokenizer.add_bos_token();
+            let tail_toks = state
+                .tokenizer
+                .encode(tail_prompt, add_bos)
+                .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
+            toks.extend_from_slice(&tail_toks);
+        }
+        return Ok((toks, Vec::new(), prefix_tok_len));
+    }
+
+    if !state.has_vision {
+        return Err(Problem::field(
+            "messages",
+            "vision_not_loaded",
+            "Multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf).",
+        ));
+    }
+    let image_start_id = state.tokenizer.token_to_id("<|image_start|>").unwrap_or(200094);
+    let patch_id = state.tokenizer.token_to_id("<|patch|>").unwrap_or(200092);
+    let image_end_id = state.tokenizer.token_to_id("<|image_end|>").unwrap_or(200095);
+    let max_img_toks = default_glimmer_max_image_tokens();
+
+    let mut spans = Vec::with_capacity(images.len());
+    let mut rest = tail_prompt;
+    for (idx, raw_bytes) in images.into_iter().enumerate() {
+        let marker = img_sentinel(idx);
+        let (before, after) = rest.split_once(&marker).ok_or_else(|| {
+            Problem::new(
+                StatusCode::BAD_REQUEST,
+                "tokenize_error",
+                "Internal image placeholder mismatch while formatting chat prompt.",
+            )
+        })?;
+        let add_bos = first_seg && state.tokenizer.add_bos_token();
+        first_seg = false;
+        if !before.is_empty() || add_bos {
+            let seg_toks = state
+                .tokenizer
+                .encode(before, add_bos)
+                .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
+            toks.extend_from_slice(&seg_toks);
+        }
+        let (_, _, _, _, n_merged) = inspect_glimmer_image_tokens(&raw_bytes, max_img_toks)
+            .map_err(|e| Problem::field("messages", "invalid_image", e.to_string()))?;
+        toks.push(image_start_id);
+        let token_offset = toks.len();
+        toks.resize(token_offset + n_merged, patch_id);
+        toks.push(image_end_id);
+        spans.push(GlimmerRawImage {
+            token_offset,
+            n_merged,
+            bytes: std::sync::Arc::new(raw_bytes),
+        });
+        rest = after;
+    }
+    if !rest.is_empty() || first_seg {
+        let add_bos = first_seg && state.tokenizer.add_bos_token();
+        let seg_toks = state
+            .tokenizer
+            .encode(rest, add_bos)
+            .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
+        toks.extend_from_slice(&seg_toks);
+    }
+    Ok((toks, spans, prefix_tok_len))
+}
+
 fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
     let Generation { prompt, images, limit, sampling, stops, chat } = request;
     if state.greedy_only() && !sampling.is_greedy() {
@@ -320,74 +425,8 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
     if limit == Some(0) {
         return Err(Problem::field("max_tokens", "invalid_value", "max_tokens must be positive."));
     }
-    if prompt_cannot_fit(state, &prompt) {
-        return Err(Problem::new(StatusCode::BAD_REQUEST, "context_length_exceeded",
-            prompt_bytes_error_message(state, &prompt)));
-    }
-    let (prompt_tokens, glimmer_images) = if images.is_empty() {
-        let toks = state
-            .tokenizer
-            .encode(&prompt, state.tokenizer.add_bos_token())
-            .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
-        (toks, Vec::new())
-    } else {
-        if !state.has_vision {
-            return Err(Problem::field(
-                "messages",
-                "vision_not_loaded",
-                "Multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf).",
-            ));
-        }
-        let image_start_id = state.tokenizer.token_to_id("<|image_start|>").unwrap_or(200094);
-        let patch_id = state.tokenizer.token_to_id("<|patch|>").unwrap_or(200092);
-        let image_end_id = state.tokenizer.token_to_id("<|image_end|>").unwrap_or(200095);
-        let max_img_toks = default_glimmer_max_image_tokens();
-
-        let mut toks = Vec::new();
-        let mut spans = Vec::with_capacity(images.len());
-        let mut rest = prompt.as_str();
-        let mut first_seg = true;
-        for (idx, raw_bytes) in images.into_iter().enumerate() {
-            let marker = img_sentinel(idx);
-            let (before, after) = rest.split_once(&marker).ok_or_else(|| {
-                Problem::new(
-                    StatusCode::BAD_REQUEST,
-                    "tokenize_error",
-                    "Internal image placeholder mismatch while formatting chat prompt.",
-                )
-            })?;
-            let add_bos = first_seg && state.tokenizer.add_bos_token();
-            first_seg = false;
-            if !before.is_empty() || add_bos {
-                let seg_toks = state
-                    .tokenizer
-                    .encode(before, add_bos)
-                    .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
-                toks.extend_from_slice(&seg_toks);
-            }
-            let (_, _, _, _, n_merged) = inspect_glimmer_image_tokens(&raw_bytes, max_img_toks)
-                .map_err(|e| Problem::field("messages", "invalid_image", e.to_string()))?;
-            toks.push(image_start_id);
-            let token_offset = toks.len();
-            toks.resize(token_offset + n_merged, patch_id);
-            toks.push(image_end_id);
-            spans.push(GlimmerRawImage {
-                token_offset,
-                n_merged,
-                bytes: std::sync::Arc::new(raw_bytes),
-            });
-            rest = after;
-        }
-        if !rest.is_empty() || first_seg {
-            let add_bos = first_seg && state.tokenizer.add_bos_token();
-            let seg_toks = state
-                .tokenizer
-                .encode(rest, add_bos)
-                .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
-            toks.extend_from_slice(&seg_toks);
-        }
-        (toks, spans)
-    };
+    let (prompt_tokens, glimmer_images, _) =
+        tokenize_prompt_with_glimmer_images(state, &prompt, images, None)?;
     let prompt_len = prompt_tokens.len();
     if prompt_len == 0 {
         return Err(Problem::new(StatusCode::BAD_REQUEST, "empty_prompt", "The prompt produced no tokens."));
@@ -405,6 +444,7 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
         sampling,
         stop_sequences: stops,
         preserve_special_tags: chat,
+        decision: None,
         tx,
     }, state.max_queue).map_err(|err| match err {
         DispatchError::Full => Problem::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded",
@@ -2183,6 +2223,455 @@ fn stream_anthropic_sse(
     Sse::new(UnboundedReceiverStream::new(sse_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/decide (Native 0-Decode + Zero-Re-Prefill System-2 Cascade Decision Engine)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DecideRequest {
+    pub model: Option<String>,
+    /// Optional shared policy / moderation rulebook (automatically pinned in CoW Paged Radix Cache).
+    pub system_policy: Option<String>,
+    /// OpenAI-style chat messages (supports text and `image_url` multimodal arrays).
+    pub messages: Vec<OpenAiMessageInput>,
+    /// Shorthand single-turn input (string or multimodal content array) when `messages` is omitted.
+    pub input: Option<Value>,
+    /// Candidate decision labels (`2..=16` unique non-empty strings).
+    pub labels: Vec<String>,
+    /// Optional one-line criteria descriptions aligned 1:1 with `labels`.
+    pub label_descriptions: Option<Vec<String>>,
+    /// Softmax calibration temperature (default `1.0` = un-distorted model probabilities).
+    pub temperature: Option<f32>,
+    /// When `0.0 < cascade_threshold <= 1.0` (e.g. `0.85`), decisions with System-1 confidence below
+    /// this threshold roll back 7 tail tokens (`0` re-prefill!) and run System-2 verification reasoning.
+    pub cascade_threshold: Option<f32>,
+    /// Optional label-distribution entropy threshold (in nats) that triggers System-2 cascade.
+    pub cascade_max_entropy: Option<f32>,
+    /// Optional minimum codebook probability mass (`0.0..=1.0`) below which System-2 cascade triggers.
+    pub cascade_min_label_mass: Option<f32>,
+    /// Maximum tokens generated during System-2 reasoning + verdict when cascade triggers (default `192`).
+    pub cascade_max_tokens: Option<usize>,
+}
+
+pub async fn decide_endpoint(
+    State(state): State<AppState>,
+    body: Result<Json<DecideRequest>, JsonRejection>,
+) -> Response {
+    let api = Api::OpenAi;
+    let Json(req) = match body {
+        Ok(req) => req,
+        Err(rejection) => return api.rejected(rejection),
+    };
+    if let Some(ref id) = req.model {
+        if let Err(problem) = validation::model(&state, id) {
+            return api.error(problem);
+        }
+    }
+    if req.labels.len() < 2 || req.labels.len() > DECIDE_MAX_LABELS {
+        return api.error(Problem::field(
+            "labels",
+            "invalid_labels",
+            format!("labels must contain between 2 and {DECIDE_MAX_LABELS} options."),
+        ));
+    }
+    let mut clean_labels: Vec<String> = Vec::with_capacity(req.labels.len());
+    let mut seen_labels: HashSet<String> = HashSet::with_capacity(req.labels.len());
+    for raw_l in &req.labels {
+        let trimmed = raw_l.trim();
+        if trimmed.is_empty() {
+            return api.error(Problem::field(
+                "labels",
+                "invalid_labels",
+                "labels cannot contain empty strings.",
+            ));
+        }
+        if !seen_labels.insert(trimmed.to_lowercase()) {
+            return api.error(Problem::field(
+                "labels",
+                "duplicate_labels",
+                format!("duplicate label '{trimmed}' in labels."),
+            ));
+        }
+        clean_labels.push(trimmed.to_string());
+    }
+    if let Some(ref descs) = req.label_descriptions {
+        if descs.len() != clean_labels.len() {
+            return api.error(Problem::field(
+                "label_descriptions",
+                "length_mismatch",
+                "label_descriptions length must match labels length.",
+            ));
+        }
+    }
+
+    let temperature = req.temperature.unwrap_or(1.0);
+    if !temperature.is_finite() || !(0.0..=5.0).contains(&temperature) {
+        return api.error(Problem::field(
+            "temperature",
+            "invalid_value",
+            "temperature must be between 0.0 and 5.0.",
+        ));
+    }
+    let cascade_threshold = req.cascade_threshold.unwrap_or(0.0);
+    if !cascade_threshold.is_finite() || !(0.0..=1.0).contains(&cascade_threshold) {
+        return api.error(Problem::field(
+            "cascade_threshold",
+            "invalid_value",
+            "cascade_threshold must be between 0.0 and 1.0.",
+        ));
+    }
+    let cascade_max_entropy = req.cascade_max_entropy.unwrap_or(0.0);
+    if !cascade_max_entropy.is_finite() || !(0.0..=20.0).contains(&cascade_max_entropy) {
+        return api.error(Problem::field(
+            "cascade_max_entropy",
+            "invalid_value",
+            "cascade_max_entropy must be between 0.0 and 20.0.",
+        ));
+    }
+    let cascade_min_label_mass = req.cascade_min_label_mass.unwrap_or(0.0);
+    if !cascade_min_label_mass.is_finite() || !(0.0..=1.0).contains(&cascade_min_label_mass) {
+        return api.error(Problem::field(
+            "cascade_min_label_mass",
+            "invalid_value",
+            "cascade_min_label_mass must be between 0.0 and 1.0.",
+        ));
+    }
+    let cascade_max_tokens = req.cascade_max_tokens.unwrap_or(192);
+
+    let is_glimmer_backend = {
+        #[cfg(not(target_os = "macos"))]
+        {
+            state.arch == ModelArch::Glimmer && matches!(state.backend, ServeBackend::Glimmer { .. })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+    };
+    if !is_glimmer_backend {
+        return api.error(Problem::new(
+            StatusCode::BAD_REQUEST,
+            "unsupported_architecture",
+            "/v1/decide requires the Muse Glimmer CUDA decision runtime.",
+        ));
+    }
+
+    // Build pairwise-disjoint single-token codebook candidates (`A`..`P` variants: `"A"`, `" A"`, `"\nA"`).
+    let mut cand_counts = [0u32; DECIDE_MAX_LABELS];
+    let mut cand_ids = [0u32; DECIDE_MAX_LABELS * DECIDE_MAX_LABEL_VARS];
+    let mut used_tids: HashSet<u32> = HashSet::new();
+    for k in 0..clean_labels.len() {
+        let code_ch = (b'A' + k as u8) as char;
+        let probes = [
+            format!("{code_ch}"),
+            format!(" {code_ch}"),
+            format!("\n{code_ch}"),
+        ];
+        let mut cnt = 0usize;
+        for probe in &probes {
+            if cnt >= DECIDE_MAX_LABEL_VARS {
+                break;
+            }
+            if let Ok(toks) = state.tokenizer.encode(probe, false) {
+                if toks.len() == 1 && used_tids.insert(toks[0]) {
+                    cand_ids[k * DECIDE_MAX_LABEL_VARS + cnt] = toks[0];
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt == 0 {
+            return api.error(Problem::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tokenizer_codebook_error",
+                format!("Failed to resolve single-token codebook ID for option '{code_ch}'."),
+            ));
+        }
+        cand_counts[k] = cnt as u32;
+    }
+
+    let mut raw_images: Vec<Vec<u8>> = Vec::new();
+    let mut simple_msgs: Vec<ChatMessage> = Vec::new();
+    if let Some(ref pol) = req.system_policy {
+        let p = pol.trim();
+        if !p.is_empty() {
+            simple_msgs.push(ChatMessage::new(ChatRole::System, p.to_string()));
+        }
+    }
+    if !req.messages.is_empty() {
+        for m in req.messages {
+            let role = ChatRole::from_str_lossy(&m.role);
+            let content = match extract_text_and_glimmer_images(
+                m.content.as_ref(),
+                role == ChatRole::User,
+                &mut raw_images,
+            ) {
+                Ok(c) => c,
+                Err(problem) => return api.error(problem),
+            };
+            if matches!(role, ChatRole::System | ChatRole::Developer)
+                && simple_msgs
+                    .first()
+                    .is_some_and(|first| first.role == ChatRole::System)
+            {
+                if !content.trim().is_empty() {
+                    simple_msgs[0].content.push_str("\n\n");
+                    simple_msgs[0].content.push_str(content.trim());
+                }
+            } else {
+                simple_msgs.push(ChatMessage::new(role, content));
+            }
+        }
+    } else if let Some(ref inp) = req.input {
+        let content = match extract_text_and_glimmer_images(Some(inp), true, &mut raw_images) {
+            Ok(c) => c,
+            Err(problem) => return api.error(problem),
+        };
+        simple_msgs.push(ChatMessage::new(ChatRole::User, content));
+    } else {
+        return api.error(Problem::field(
+            "messages",
+            "empty_messages",
+            "Provide either `messages` or `input`.",
+        ));
+    }
+
+    if !simple_msgs.iter().any(|m| m.role == ChatRole::User) {
+        return api.error(Problem::field(
+            "messages",
+            "missing_user_message",
+            "At least one `user` message (or `input`) is required for /v1/decide.",
+        ));
+    }
+
+    // Pin the orthogonal A..P codebook rubric inside the System block so BOTH the policy rulebook
+    // AND the decision rubric (~95 tokens) are cached once in the 16-token Sub-Page CoW Radix Cache
+    // and never re-prefilled across user requests!
+    let max_code = (b'A' + (clean_labels.len() as u8 - 1)) as char;
+    let mut rubric = String::from(
+        "[Decision Rubric]\nClassify each user submission into exactly one of the following options:\n",
+    );
+    for (i, lab) in clean_labels.iter().enumerate() {
+        let code = (b'A' + i as u8) as char;
+        if let Some(desc) = req
+            .label_descriptions
+            .as_ref()
+            .and_then(|d| d.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            rubric.push_str(&format!("{code}: {lab} — {desc}\n"));
+        } else {
+            rubric.push_str(&format!("{code}: {lab}\n"));
+        }
+    }
+    rubric.push_str(&format!(
+        "\nIn your final `to=user` response, start the very first character with ONLY the single capital letter code (A-{max_code}) of the chosen option, optionally followed by ` | ` and a concise audit reason if explanation is needed."
+    ));
+    if simple_msgs
+        .first()
+        .is_some_and(|m| matches!(m.role, ChatRole::System | ChatRole::Developer))
+    {
+        if !simple_msgs[0].content.is_empty() {
+            simple_msgs[0].content.push_str("\n\n");
+        }
+        simple_msgs[0].content.push_str(&rubric);
+    } else {
+        simple_msgs.insert(0, ChatMessage::new(ChatRole::System, rubric));
+    }
+
+    let base_prompt = loopy_gguf::format_glimmer_chat_with(
+        &simple_msgs,
+        loopy_gguf::ChatFormatOptions::default(),
+        8,
+        Some(&crate::glimmer::utc_date_today()),
+    );
+    let sys_end_byte = base_prompt
+        .find("<|eot|>")
+        .map(|pos| pos + "<|eot|>".len());
+
+    let (mut prompt_tokens, glimmer_images, shared_sys_tokens) = match tokenize_prompt_with_glimmer_images(
+        &state,
+        &base_prompt,
+        raw_images,
+        sys_end_byte,
+    ) {
+        Ok(v) => v,
+        Err(problem) => return api.error(problem),
+    };
+
+    let open_self_toks = match state.tokenizer.encode(" to=self<|message|>", false) {
+        Ok(t) if !t.is_empty() => t,
+        _ => {
+            return api.error(Problem::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tokenize_error",
+                "Failed to encode Glimmer self-channel opener.",
+            ));
+        }
+    };
+    let close_user_toks = match state
+        .tokenizer
+        .encode("<|eom|><|start|>assistant to=user<|message|>", false)
+    {
+        Ok(t) if !t.is_empty() => t,
+        _ => {
+            return api.error(Problem::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tokenize_error",
+                "Failed to encode Glimmer decision fast-forward suffix.",
+            ));
+        }
+    };
+    let open_self_msg_token = *open_self_toks.last().expect("checked non-empty");
+    let rollback_tokens = 1 + close_user_toks.len();
+    prompt_tokens.extend_from_slice(&open_self_toks);
+    prompt_tokens.extend_from_slice(&close_user_toks);
+
+    let prompt_len = prompt_tokens.len();
+    if prompt_len + 4 >= state.ctx_size {
+        return api.error(Problem::new(
+            StatusCode::BAD_REQUEST,
+            "context_length_exceeded",
+            format!(
+                "Decision prompt has {prompt_len} tokens, exceeding --ctx-size={}.",
+                state.ctx_size
+            ),
+        ));
+    }
+
+    let radix_anchor = (shared_sys_tokens / 16) * 16;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let (stream_tx, _stream_rx_keepalive) = unbounded_channel();
+
+    let job = InferenceJob {
+        prompt_tokens,
+        glimmer_images,
+        max_tokens: cascade_max_tokens.max(1),
+        sampling: SamplingParams::default(),
+        stop_sequences: Vec::new(),
+        preserve_special_tags: true,
+        decision: Some(DecisionJobSpec {
+            labels: clean_labels.clone(),
+            cand_counts,
+            cand_ids,
+            temperature,
+            radix_anchor,
+            rollback_tokens,
+            open_self_msg_token,
+            cascade_threshold,
+            cascade_max_entropy,
+            cascade_min_label_mass,
+            cascade_max_tokens,
+            reply_tx,
+        }),
+        tx: stream_tx,
+    };
+
+    if let Err(err) = dispatch_job(&state.backend, &state.metrics, job, state.max_queue) {
+        let problem = match err {
+            DispatchError::Full => Problem::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                format!("Server queue full (--max-queue={}).", state.max_queue),
+            ),
+            DispatchError::Unavailable(msg) => {
+                Problem::new(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", msg)
+            }
+        };
+        return api.error(problem);
+    }
+
+    let timeout = Duration::from_secs(state.timeout_secs);
+    let result = match tokio::time::timeout(timeout, reply_rx).await {
+        Ok(Ok(Ok(payload))) => payload,
+        Ok(Ok(Err(engine_err))) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "engine_error",
+                engine_err,
+            );
+        }
+        Ok(Err(_)) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "engine_error",
+                WORKER_CLOSED,
+            );
+        }
+        Err(_) => {
+            return openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout_error",
+                "request_timeout",
+                "Decision request timed out.",
+            );
+        }
+    };
+    drop(_stream_rx_keepalive);
+
+    let req_model = req.model.unwrap_or_else(|| state.model_id.clone());
+    let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
+    let dec_id = format!("dec-loopy-{req_seq}");
+    let created = unix_timestamp();
+
+    let mut prob_map = serde_json::Map::with_capacity(clean_labels.len());
+    let mut raw_prob_map = serde_json::Map::with_capacity(clean_labels.len());
+    for (i, lab) in clean_labels.iter().enumerate() {
+        let np = result.norm_probs.get(i).copied().unwrap_or(0.0);
+        let rp = result.raw_probs.get(i).copied().unwrap_or(0.0);
+        prob_map.insert(lab.clone(), json!((np as f64 * 1e6).round() / 1e6));
+        raw_prob_map.insert(lab.clone(), json!((rp as f64 * 1e6).round() / 1e6));
+    }
+    let chosen_idx = result.decision_index.min(clean_labels.len() - 1);
+    let chosen_code = ((b'A' + chosen_idx as u8) as char).to_string();
+    let s1_idx = result.system1_index.min(clean_labels.len() - 1);
+    let prefilled_tokens = result.prompt_tokens.saturating_sub(result.cached_tokens);
+
+    let payload = json!({
+        "id": dec_id,
+        "object": "decision",
+        "created": created,
+        "model": req_model,
+        "decision": clean_labels[chosen_idx],
+        "decision_index": chosen_idx,
+        "decision_code": chosen_code,
+        "confidence": (result.confidence as f64 * 1e6).round() / 1e6,
+        "probabilities": Value::Object(prob_map),
+        "raw_probabilities": Value::Object(raw_prob_map),
+        "calibration": {
+            "label_mass": (result.label_mass as f64 * 1e6).round() / 1e6,
+            "label_entropy": (result.label_entropy as f64 * 1e6).round() / 1e6,
+            "vocab_entropy": (result.vocab_entropy as f64 * 1e6).round() / 1e6,
+            "top_vocab_token": result.top_vocab_token,
+            "top_vocab_prob": (result.top_vocab_prob as f64 * 1e6).round() / 1e6,
+            "system1_decision": clean_labels[s1_idx],
+            "system1_confidence": (result.system1_confidence as f64 * 1e6).round() / 1e6,
+            "system2_parsed": result.system2_parsed,
+        },
+        "tier": result.tier,
+        "system2_reasoning": result.system2_reasoning,
+        "system2_rationale": result.system2_rationale,
+        "latency_ms": (result.latency_ms * 100.0).round() / 100.0,
+        "system1_latency_ms": (result.system1_latency_ms * 100.0).round() / 100.0,
+        "usage": {
+            "prompt_tokens": result.prompt_tokens,
+            "cached_tokens": result.cached_tokens,
+            "prefilled_tokens": prefilled_tokens,
+            "completion_tokens": result.completion_tokens,
+            "total_tokens": result.prompt_tokens + result.completion_tokens,
+        }
+    });
+
+    with_telemetry_headers(
+        (StatusCode::OK, Json(payload)).into_response(),
+        result.system1_latency_ms,
+        0.0,
+    )
 }
 
 #[cfg(test)]

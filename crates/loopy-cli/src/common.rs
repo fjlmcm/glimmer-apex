@@ -91,6 +91,10 @@ pub struct RuntimeOpts {
     /// Blackwell `sm_120a` native `mxf4nvf4` Tensor Core GEMM mode (`0` = off/INT8, `1` = 1W×2A, `2` = exact 2W×2A, `3` = 1W×1A; falls back to `LOOPY_GLIMMER_NVFP4`).
     #[arg(long)]
     pub nvfp4: Option<u8>,
+
+    /// Expand Muse Glimmer's shared Paged KV pool across all remaining GPU VRAM beyond a single sequence's `--ctx-size` (up to `3.75M` FP8 or `7.06M` NF4 tokens on 48GB GPUs; falls back to `LOOPY_GLIMMER_MEGA_POOL=1`).
+    #[arg(long)]
+    pub mega_pool: bool,
 }
 
 impl RuntimeOpts {
@@ -121,6 +125,7 @@ impl Default for RuntimeOpts {
             kv_bits: None,
             tp: None,
             nvfp4: None,
+            mega_pool: false,
         }
     }
 }

@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 558" width="960" height="558" role="img" aria-label="Glimmer-Apex v0.3.0 Native Decision Engine Benchmarks on Single RTX 4090 48GB">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1019"/>
+      <stop offset="100%" stop-color="#111927"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 19px; font-weight: 700; fill: #f8fafc; }
+    .subtitle { font-size: 11.6px; fill: #94a3b8; }
+    .panel-title { font-size: 13.6px; font-weight: 700; fill: #e2e8f0; }
+    .panel-sub { font-size: 10.8px; fill: #94a3b8; }
+    .lbl { font-size: 11.5px; font-weight: 600; fill: #cbd5e1; }
+    .lbl-dim { font-size: 11.2px; fill: #94a3b8; }
+    .val { font-size: 11.6px; font-weight: 700; fill: #cbd5e1; }
+    .val-hi { font-size: 11.9px; font-weight: 700; fill: #34d399; }
+    .val-cy { font-size: 11.9px; font-weight: 700; fill: #38bdf8; }
+    .val-pu { font-size: 11.9px; font-weight: 700; fill: #c084fc; }
+    .val-am { font-size: 11.9px; font-weight: 700; fill: #fbbf24; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="956" height="554" rx="14" fill="url(#bgGrad)" stroke="#263244" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="35" class="font title">Glimmer-Apex v0.3.0 · Native 30B Multimodal Decision Engine (POST /v1/decide)</text>
+  <text x="32" y="54" class="font subtitle">Measured on Single NVIDIA RTX 4090 48 GB (ViT-50 ON · 96 Slots · 4.6K Enterprise Policy · 9/9 = 100% Accuracy · 416.6W Peak)</text>
+
+  <!-- ==================== PANEL 1: Rapid Policy Audit Throughput ==================== -->
+  <rect x="24" y="70" width="912" height="154" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="93" class="font panel-title">1. Rapid Policy Audit Throughput (4.6K Policy + ~70 tok · Decisions / Hour · Higher is Better)</text>
+  <text x="918" y="93" text-anchor="end" class="font panel-sub">0-Decode Channel Jump + 16-tok CoW Radix (99.0% Hit) + Ragged Multi-Slot FA2</text>
+
+  <!-- Scale: 0..220,000 /h -> 330px (0.0015 px per decision/h), x0 = 336 -->
+  <text x="42" y="120" class="font lbl">POST /v1/decide · C=96 Peak Batch</text>
+  <rect x="336" y="107" width="310" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="655" y="120" class="mono val-hi">206,971 /h (57.49/s · ~4.97M/day · 9.52x!)</text>
+
+  <text x="42" y="144" class="font lbl">POST /v1/decide · C=32 Sweet Spot</text>
+  <rect x="336" y="131" width="289" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="634" y="144" class="mono val-cy">192,704 /h (53.53/s · p50 486ms · 11.95x!)</text>
+
+  <text x="42" y="168" class="font lbl">POST /v1/decide · C=1 Low-Latency</text>
+  <rect x="336" y="155" width="91" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="436" y="168" class="mono val-hi">60,374 /h (16.77/s · 53.4ms min · 13.42x!)</text>
+
+  <text x="42" y="192" class="font lbl-dim">POST /v1/chat JSON · C=96 Baseline</text>
+  <rect x="336" y="179" width="33" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="378" y="192" class="mono val">21,750 /h (6.04/s · p50 15,336ms · C=1: 4,485/h, 816ms)</text>
+
+  <!-- ==================== PANEL 2: Content & Multimodal Moderation Resilience ==================== -->
+  <rect x="24" y="236" width="912" height="156" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="259" class="font panel-title">2. Standard Content, Hybrid Cascade &amp; Multimodal Audit (4.6K Policy + Text / 3–9 Images)</text>
+  <text x="918" y="259" text-anchor="end" class="font panel-sub">Immune to 96-Slot Prefix Eviction · 1-µs Zero-Re-Prefill System-2 Rollback</text>
+
+  <!-- Scale: 0..36,000 /h -> 300px, x0 = 336 -->
+  <text x="42" y="286" class="font lbl">POST /v1/decide · C=64 Hybrid Cascade</text>
+  <rect x="336" y="273" width="269" height="16" rx="4" fill="url(#amberGrad)"/>
+  <text x="614" y="286" class="mono val-am">32,316 /h (8.98/s · 43.9K eff tok/s · 1-µs S2 rollback)</text>
+
+  <text x="42" y="310" class="font lbl">POST /v1/decide · C=96 Standard (420 tok)</text>
+  <rect x="336" y="297" width="236" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="581" y="310" class="mono val-cy">28,361 /h (7.88/s · 10.0x throughput · C=1 p50 136ms!)</text>
+
+  <text x="42" y="334" class="font lbl-dim">POST /v1/chat JSON · C=96 Standard (420 tok)</text>
+  <rect x="336" y="321" width="24" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="369" y="334" class="mono val">2,837 /h (0.79/s · p50 117,692ms cache-eviction collapse)</text>
+
+  <text x="42" y="358" class="font lbl">POST /v1/decide · 3-Image + 1.8K tok ViT</text>
+  <rect x="336" y="345" width="91" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="436" y="358" class="mono val-hi">5,468 /h (1.96x vs Chat · 3-img hidden spam caught in 218ms!)</text>
+
+  <!-- ==================== PANEL 3: 48 GB Mega-Pool Physical KV Capacity ==================== -->
+  <rect x="24" y="404" width="912" height="134" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="427" class="font panel-title">3. Single RTX 4090 48 GB Physical KV Pool Capacity (--parallel 96 + 50-Layer ViT ON)</text>
+  <text x="918" y="427" text-anchor="end" class="font panel-sub">Sparse Gathered LM Head + L2 202K-Vocab LogSumExp &amp; Entropy Calibration</text>
+
+  <!-- Scale: 0..7.5M tokens -> 310px, x0 = 336 -->
+  <text x="42" y="454" class="font lbl">Decision Mega-Pool (--spec off --kv-bits 4)</text>
+  <rect x="336" y="441" width="292" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="637" y="454" class="mono val-pu">7,059,712 tokens (7.06M · 27,577 pages · 46.6 GiB)</text>
+
+  <text x="42" y="478" class="font lbl">Decision Mega-Pool (--spec off FP8 KV)</text>
+  <rect x="336" y="465" width="155" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="500" y="478" class="mono val-cy">3,750,400 tokens (3.75M · 14,650 pages · 46.6 GiB)</text>
+
+  <text x="42" y="502" class="font lbl">Hybrid Gen + Cascade Pool (DFlash-2 + FP8)</text>
+  <rect x="336" y="489" width="141" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="486" y="502" class="mono val-hi">3,399,424 tokens (3.40M · 13,279 pages · Chat + /v1/decide)</text>
+</svg>

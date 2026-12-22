@@ -54,6 +54,7 @@ extern "C" {
 #define GLM_FLAG_Q4_KV 16u        // 4-bit non-linear NF4_64 block-scaled paged global KV (~4x capacity)
 #define GLM_FLAG_FAST_PREFILL 32u // multi-query causal FlashAttention-2 prefill + FMA tiled prefill GEMM
 #define GLM_FLAG_NVFP4 64u        // Blackwell sm_120a native mxf4nvf4 block-scaled FP4 Tensor Core GEMM
+#define GLM_FLAG_MEGA_POOL 128u   // expand shared paged KV pool across all remaining GPU VRAM beyond kv_cap
 
 typedef struct {
     uint32_t n_layers;
@@ -159,6 +160,39 @@ int32_t loopy_glm_forward_tree(
 int32_t loopy_glm_tree_commit(uint64_t handle, const uint32_t* keep, uint32_t n_keep);
 int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_device_bytes(uint64_t handle, uint64_t* out);
+
+// ---- Native Calibrated Decision Engine (0-Decode Multi-Slot Packed Classification) ----
+
+#define GLM_MAX_DECIDE_LABELS 16u
+#define GLM_MAX_LABEL_VARS 4u
+
+typedef struct {
+    uint32_t n_labels;
+    float temperature;
+    uint32_t cand_counts[GLM_MAX_DECIDE_LABELS];
+    uint32_t cand_ids[GLM_MAX_DECIDE_LABELS * GLM_MAX_LABEL_VARS];
+} GlmDecideSpec;
+
+typedef struct {
+    uint32_t best_label;
+    uint32_t top_vocab_token;
+    float top_vocab_prob;
+    float label_mass;
+    float vocab_entropy;
+    float label_entropy;
+    float norm_probs[GLM_MAX_DECIDE_LABELS];
+    float raw_probs[GLM_MAX_DECIDE_LABELS];
+} GlmDecideResult;
+
+// Runs `n_req` (`1 <= n_req <= max_slots`) ragged suffix segments (`sum(counts) <= max_tok`) in one
+// 52-layer target pass, gathers only the `n_req` final hidden states for a sparse `n_req`-row LM Head
+// GEMM, and computes exact 202K-vocab LogSumExp, Shannon predictive entropy, and calibrated codebook
+// probabilities in GPU L2 cache. Advances `slot_len[slots[i]]` by `counts[i]`.
+int32_t loopy_glm_decide_batch(
+    uint64_t handle, uint32_t n_req, const uint32_t* slots,
+    const uint32_t* tokens, const uint32_t* offsets, const uint32_t* counts,
+    const float* embd_override, const uint8_t* embd_mask,
+    const GlmDecideSpec* specs, GlmDecideResult* out_results);
 
 // ---- DFlash-2 drafter ----
 

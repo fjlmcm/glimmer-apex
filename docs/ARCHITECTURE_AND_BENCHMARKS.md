@@ -1,6 +1,10 @@
-# Glimmer-Apex (`v0.2.0`) · Architecture, Roofline Analysis & 7-Configuration Empirical Benchmarks
+# Glimmer-Apex (`v0.3.0`) · Architecture, Roofline Analysis & Cross-Architecture Empirical Benchmarks
 
-> **Summary**: **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference engine (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)) engineered specifically for **Meta Muse Glimmer 1.5 (30B)** (`52`-layer hybrid `[3 × SWA-2048 + 1 × Global NoPE]` GQA `32:2` target backbone + `5`-layer `DFlash-2` block-diffusion drafter + `50`-layer `1.95B` multimodal ViT).
+> **Summary**: **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference & native decision engine (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)) engineered specifically for **Meta Muse Glimmer 1.5 (30B)** (`52`-layer hybrid `[3 × SWA-2048 + 1 × Global NoPE]` GQA `32:2` target backbone + `5`-layer `DFlash-2` block-diffusion drafter + `50`-layer `1.95B` multimodal ViT).
+>
+> One binary natively serves **two distinct production scenarios** (or both simultaneously in a single process):
+> 1. **General Generation & Prompt Rewriting (`POST /v1/chat/completions`)**: `1M` physical context on single 24 GB / 32 GB consumer GPUs, `6,394.9 tok/s` Blackwell `sm_120a` `NVFP4` prefill, `2,073.4 tok/s` 64-way batching on RTX 5090, `4.19×` 16-slot batched speculative decoding, `<1 s` 9-image batched ViT-50, and Zero-NCCL `TP=2` across dual 24 GB GPUs.
+> 2. **Dedicated Multimodal Decision Engine (`POST /v1/decide` · `v0.3.0`)**: `0-Decode` fast-forward channel jump + orthogonal `A..P` single-token codebook + sparse gathered LM head + L2 `202,048`-vocab exact `LogSumExp`/entropy calibration + ragged multi-slot FlashAttention-2 + 16-token sub-page CoW Radix cache + `1-µs` zero-re-prefill System-2 rollback cascade — reaching **`57.49 decisions/s` (`206,971 / hour` · `~4.97M / day`)**, **`53.4 ms` latency (`15.3×` faster)**, **`218.1 ms` 3-image hidden-banner detection (`100%` accuracy)**, and **`7,059,712` (`7.06M`) physical KV tokens** on a single **RTX 4090 48 GB**.
 >
 > Across **7 empirically verified physical GPU configurations spanning Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120a`)**, `glimmer-apex v0.2.0` delivers:
 > - **Blackwell `sm_120a` Native Hardware `NVFP4` (`mxf4nvf4`, `1,676 TFLOPS`) + `2,073.4 tok/s` Continuous Batching on a Single Consumer `RTX 5090 (32 GB)`**: `6,394.9 tok/s` `pp512` prefill (`+9.0%` over INT8), **`2,073.4 tok/s` (`t=0.0`) / `1,869.4 tok/s` (`t=0.7`)** 64-way batching (`+16.1%` over `v0.1.0`), **`512.2 tok/s`** single-stream Copy-Lookup (`298.9 tok/s` coding @ `16.5 ms` TTFT), and **all `64` slots + 50-layer ViT + 16-slot DFlash-2 + full `1,048,576` (`1M`) FP8 KV in `29.26 GiB` engine VRAM (`30.20 GiB` total `nvidia-smi`)**;
@@ -107,19 +111,53 @@ flowchart LR
 
 ---
 
-## 3. Reproducing `v0.2.0` Benchmarks on Any Linux GPU
+## 3. `v0.3.0` Native 30B Multimodal Decision Engine (`POST /v1/decide`) on Single `RTX 4090 48 GB`
+
+Raw empirical JSON record: [`benchmarks/results_4090_48g_decision.json`](../benchmarks/results_4090_48g_decision.json) (`47,626 / 49,140 MiB` peak VRAM, `416.59 W / 450 W` @ `2,700 MHz`, `9/9 = 100.0%` multimodal & gray-zone accuracy).
+
+### 3.1 Six CUDA + Rust Decision Engine Optimizations
+1. **`0-Decode` Fast-Forward Channel Jump + Orthogonal `A..P` Single-Token Codebook (`protocol.rs`)**: Appends ` to=self<|message|><|eom|><|start|>assistant to=user<|message|>` and maps `2..=16` labels onto pairwise-disjoint single-token variants (`"A"`, `" A"`, `"\nA"`), eliminating 95–128 autoregressive JSON decode steps (`completion_tokens = 0`).
+2. **Sparse Gathered LM Head + L2 `202,048`-Vocab Exact Calibration (`glimmer.cu`)**: `glm_gather_rows_f32_kernel` gathers only `n_req` final hidden states from packed `512`-token passes (`up to 50×` less LM Head GEMM), and `glm_decide_probs_kernel` computes exact full-vocab `LogSumExp`, exact `202,048`-vocab Shannon entropy $H_{\text{vocab}}$, `label_mass`, and normalized confidence inside L2 cache (`152 B/req` D2H).
+3. **Ragged Multi-Slot Packed FlashAttention-2 (`glimmer_fast.cu`)**: `GlmFa2Tile` descriptors allow `1..96` bin-packed ragged suffixes (`sum(rem) <= 512`) to execute `16-query × 8-GQA-head` Tensor-Core FlashAttention-2 in a single launch (`16×` lower Global KV DRAM traffic).
+4. **16-Token Sub-Page Copy-on-Write Radix Prefix Cache + System-Pinned Rubric (`glimmer.cu` + `protocol.rs`)**: Pins both the `4.6K` enterprise policy and the decision rubric inside `System`, matching CoW KV pages down to `16`-token physical tiles (`4,544 / 4,589 = 99.0%` cached; only `45` fresh tokens prefilled per short audit) with zero `C=96` prefix eviction.
+5. **`1-µs` Zero-Re-Prefill System-1 $\to$ System-2 Rollback Cascade (`engine_pool.rs`)**: When `confidence < cascade_threshold` or `vocab_entropy > cascade_max_entropy`, `truncate_slot_no_dfl` rewinds `7` suffix tokens in `<1 µs` without re-prefilling any prompt or ViT tokens, transitioning directly into batched `to=self` reasoning + rationale decoding.
+6. **Dedicated Decision Mega-Pool (`--spec off --mega-pool` / `DECISION_MODE=1`)**: Reclaims drafter VRAM into the shared Paged KV pool (`7,059,712` NF4 tokens / `27,577` pages or `3,750,400` FP8 tokens / `14,650` pages with 96 slots + 50-layer ViT ON) while bounding `cudaGraphExec_t` instantiation to reusable pass shapes.
+
+### 3.2 Same-Machine Before (`POST /v1/chat/completions`) vs After (`POST /v1/decide`) on Single `RTX 4090 48 GB`
+
+| Audit Workload (`4.6K` Policy + ViT-50 ON) | Concurrency | Before `/v1/chat` (`decisions/s` · `/h`) | After `/v1/decide` (`decisions/s` · `/h`) | Throughput Gain | Before P50 | After P50 | Latency Reduction |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Rapid Audit** (`+70` tok, `~4.6K` total) | `C = 1` | `1.25/s` (`4,485/h`) | **`16.77/s` (`60,374/h`)** | **`13.42×`** | `816.2 ms` | **`59.7 ms`** (`53.4 ms` min) | **`13.7×` – `15.3×`** |
+| **Rapid Audit** (`+70` tok, `~4.6K` total) | `C = 32` | `4.48/s` (`16,126/h`) | **`53.53/s` (`192,704/h`)** | **`11.95×`** | `6,936.5 ms` | **`486.4 ms`** | **`14.3×`** |
+| **Rapid Audit** (`+70` tok, `~4.6K` total) | **`C = 96`** | `6.04/s` (`21,750/h`) | **`57.49/s` (`206,971/h` · `4.97M/d`)** | **`9.52×`** | `15,335.6 ms` | **`1,522.6 ms`** | **`10.1×`** |
+| **Standard Audit** (`+420` tok, `~4.9K` total) | `C = 1` | `1.11/s` (`4,005/h`) | **`7.45/s` (`26,826/h`)** | **`6.70×`** | `1,008.7 ms` | **`136.3 ms`** | **`7.4×`** |
+| **Standard Audit** (`+420` tok, `~4.9K` total) | **`C = 96`** | `0.79/s` (`2,837/h`) | **`7.88/s` (`28,361/h`)** | **`10.00×`** | `117,692.4 ms` | **`11,835.0 ms`** | **`9.9×`** |
+| **Long Audit** (`+4,200` tok, `~8.5K` total) | `C = 16` | `0.39/s` (`1,403/h`) | **`0.87/s` (`3,116/h`)** | **`2.22×`** | `38,994.6 ms` | **`10,766.0 ms`** | **`3.6×`** |
+| **Ultra-Long Audit** (`+12.5K` tok / `~20K` words) | `C = 16` | `0.19/s` (`692/h`) | **`0.27/s` (`971/h`)** | **`1.40×`** | `70,174.2 ms` | **`34,532.5 ms`** | **`2.0×`** |
+| **Multimodal 3 PNGs + `1,800` tok** (`6.4K` total) | `C = 1` | `0.76/s` (`2,752/h`) | **`1.50/s` (`5,401/h`)** | **`1.96×`** | `1,465.5 ms` | **`669.1 ms`** (`218ms` short 3-img) | **`2.2×`** |
+| **Multimodal 9 PNGs + `3,600` tok** (`8.4K` total) | `C = 1` | `0.47/s` (`1,706/h`) | **`0.68/s` (`2,453/h`)** | **`1.44×`** | `2,170.6 ms` | **`1,467.3 ms`** | **`1.5×`** |
+| **Hybrid System-1 + System-2 Cascade** (`t=0.88`) | `C = 64` | — | **`8.98/s` (`32,316/h` · `43.9K eff tok/s`)** | — | — | **`6,299.8 ms`** | — |
+
+---
+
+## 4. Reproducing `v0.3.0` Benchmarks on Any Linux GPU
 
 ```bash
-# 1. Default 1-click launch (auto-detects GPU, slots & sm_120a NVFP4)
+# 1. Scenario A — General Generation & Hybrid Mode (Chat / Rewriting + /v1/decide + System-2 Cascade)
 ./scripts/deploy_local_gpu.sh
 
-# 2. Single 24 GB GPU full 1M (1,048,576) + 50-layer ViT + 16-slot mode (RTX 4090 / 3090):
+# 2. Scenario B — Dedicated Decision Mega-Pool Mode (--spec off --mega-pool -> 3.75M FP8 / 7.06M NF4 KV on 48GB!)
+DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
+KV_BITS=4 DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
+
+# 3. Single 24 GB GPU full 1M (1,048,576) + 50-layer ViT + 16-slot mode (RTX 4090 / 3090):
 KV_BITS=4 ./scripts/deploy_local_gpu.sh
 
-# 3. Dual 24 GB GPU Zero-NCCL CUDA TP=2 mode (2x RTX 4090 / 2x RTX 3090):
+# 4. Dual 24 GB GPU Zero-NCCL CUDA TP=2 mode (2x RTX 4090 / 2x RTX 3090):
 GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh
 
-# 4. Run functional & concurrency stress suites
+# 5. Run functional, decision-engine & concurrency verification suites
 LOOPY_API_BASE="http://127.0.0.1:8000" LOOPY_MODEL="Muse-Glimmer-1.5-30B-Apex" python3 benchmarks/verify_e2e.py
+LOOPY_API_BASE="http://127.0.0.1:8000" LOOPY_MODEL="Muse-Glimmer-1.5-30B-Apex" python3 benchmarks/verify_decide.py
 LOOPY_API_BASE="http://127.0.0.1:8000" LOOPY_MODEL="Muse-Glimmer-1.5-30B-Apex" python3 benchmarks/stress_concurrency.py
 ```

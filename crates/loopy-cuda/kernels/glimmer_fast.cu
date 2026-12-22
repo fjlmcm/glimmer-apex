@@ -143,13 +143,28 @@ __global__ void __launch_bounds__(256, 2) glm_prefill_attn_flash_kernel(GlmFastP
     const bool warp_live = h_local < group;
     const uint32_t h_abs = c * group + h_local;
 
-    const uint32_t slot = loopy_ld_act(&a.st->slot0);
-    const uint32_t pos0 = loopy_ld_act(&a.st->pos0);
-    const uint32_t t0 = tg * 16u;
-    if (t0 >= a.n_tok) {
-        return;
+    uint32_t slot = 0u;
+    uint32_t t0 = 0u;
+    uint32_t tile_pos0 = 0u;
+    uint32_t n_valid = 0u;
+    if (a.fa2_tiles != nullptr) {
+        if (tg >= a.n_fa2_tiles) {
+            return;
+        }
+        const GlmFa2Tile ft = a.fa2_tiles[tg];
+        slot = ft.slot;
+        t0 = ft.tok_off;
+        tile_pos0 = ft.tile_pos0;
+        n_valid = ft.n_valid;
+    } else {
+        t0 = tg * 16u;
+        if (t0 >= a.n_tok) {
+            return;
+        }
+        slot = loopy_ld_act(&a.st->slot0);
+        tile_pos0 = loopy_ld_act(&a.st->pos0) + t0;
+        n_valid = min(16u, a.n_tok - t0);
     }
-    const uint32_t n_valid = min(16u, a.n_tok - t0);
 
     // Zero Q fragment slab for this warp and populate up to 16 query tokens.
     uint32_t* qf = qf_all + warp * kPfQfWords;
@@ -165,7 +180,7 @@ __global__ void __launch_bounds__(256, 2) glm_prefill_attn_flash_kernel(GlmFastP
             for (uint32_t j = 0; j < 4u; ++j) {
                 qv[j] = glm_ld_parts(a.y, a.y_seg_stride, a.y_seg, q_at + j);
             }
-            pf_head_norm_rope_128(qv, lane, a.q_norm, a.eps, a.freq, pos0 + t, a.neox);
+            pf_head_norm_rope_128(qv, lane, a.q_norm, a.eps, a.freq, tile_pos0 + r, a.neox);
             for (uint32_t jj = 0; jj < 4u; jj += 2u) {
                 const uint32_t e = lane * 4u + jj;
                 const uint32_t er = e & 15u;
@@ -179,18 +194,18 @@ __global__ void __launch_bounds__(256, 2) glm_prefill_attn_flash_kernel(GlmFastP
     // Valid key ranges [fa, la] for row grp (token t0 + grp) and [fb, lb] for row grp + 8 (token t0 + grp + 8).
     uint32_t fa = 1u, la = 0u, fb = 1u, lb = 0u;
     if (grp < n_valid) {
-        const uint32_t pa = pos0 + t0 + grp;
+        const uint32_t pa = tile_pos0 + grp;
         fa = (a.window != 0u && pa + 1u > a.window) ? (pa + 1u - a.window) : 0u;
         la = pa;
     }
     if (grp + 8u < n_valid) {
-        const uint32_t pb = pos0 + t0 + grp + 8u;
+        const uint32_t pb = tile_pos0 + grp + 8u;
         fb = (a.window != 0u && pb + 1u > a.window) ? (pb + 1u - a.window) : 0u;
         lb = pb;
     }
 
-    const uint32_t p_lo = pos0 + t0;
-    const uint32_t p_hi = pos0 + t0 + n_valid - 1u;
+    const uint32_t p_lo = tile_pos0;
+    const uint32_t p_hi = tile_pos0 + n_valid - 1u;
     const uint32_t kmin = (a.window != 0u && p_lo + 1u > a.window) ? (p_lo + 1u - a.window) : 0u;
     const uint32_t kmax = p_hi;
     const uint32_t t_first = kmin / 16u;
@@ -1146,7 +1161,11 @@ cudaError_t glm_fast_init_kernels() {
 
 cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const GlmFastPrefillAttnArgs& a) {
     const uint32_t group = a.n_heads / a.n_kv_heads;
-    const dim3 grid(a.n_kv_heads, (a.n_tok + 15u) / 16u, (group + 7u) / 8u);
+    const uint32_t n_tg = a.fa2_tiles != nullptr ? a.n_fa2_tiles : ((a.n_tok + 15u) / 16u);
+    if (n_tg == 0u) {
+        return cudaSuccess;
+    }
+    const dim3 grid(a.n_kv_heads, n_tg, (group + 7u) / 8u);
     return loopy_launch_pdl_if(pdl, glm_prefill_attn_flash_kernel, grid, dim3(256), 0, stream, a);
 }
 

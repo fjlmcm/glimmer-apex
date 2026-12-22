@@ -11,16 +11,16 @@ use std::time::Instant;
 
 use loopy_core::{DFlash2Config, DSparkSpecStats, GlimmerActQuant, GlimmerConfig, Sampler, SamplingParams};
 use loopy_cuda::glimmer::{
-    GLM_MAX_SLOTS, GLM_MAX_TREE, GlmContext, GlmDesc, GlmDflDesc, GlmDrafter, GlmHead,
-    GlmSampleParam,
+    GLM_MAX_DECIDE_LABELS, GLM_MAX_LABEL_VARS, GLM_MAX_SLOTS, GLM_MAX_TREE, GlmContext,
+    GlmDecideResult, GlmDecideSpec, GlmDesc, GlmDflDesc, GlmDrafter, GlmHead, GlmSampleParam,
     GLM_DFL_BF16_ATTN_CONV_PROJ, GLM_DFL_BF16_FFN_CONV_PROJ, GLM_DFL_BF16_SEL_HIDDEN,
     GLM_DFL_BF16_SEL_NEXT, GLM_DFL_BF16_SEL_PREV, GLM_DFL_F32_ATTN_CONV_BASE,
     GLM_DFL_F32_ATTN_NORM, GLM_DFL_F32_ENC_NORM, GLM_DFL_F32_FFN_CONV_BASE,
     GLM_DFL_F32_FFN_NORM, GLM_DFL_F32_K_NORM, GLM_DFL_F32_OUT_NORM, GLM_DFL_F32_Q_NORM,
     GLM_DFL_MAT_DOWN, GLM_DFL_MAT_FC, GLM_DFL_MAT_GU, GLM_DFL_MAT_KV_ALL, GLM_DFL_MAT_O,
-    GLM_DFL_MAT_QKV, GLM_FLAG_FAST_PREFILL, GLM_FLAG_FP8_KV, GLM_FLAG_GRAPH, GLM_FLAG_NVFP4,
-    GLM_FLAG_PAGED_SWA, GLM_FLAG_PDL, GLM_FLAG_Q4_KV, GLM_MAT_DOWN, GLM_MAT_GU, GLM_MAT_HEAD,
-    GLM_MAT_O, GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK,
+    GLM_DFL_MAT_QKV, GLM_FLAG_FAST_PREFILL, GLM_FLAG_FP8_KV, GLM_FLAG_GRAPH, GLM_FLAG_MEGA_POOL,
+    GLM_FLAG_NVFP4, GLM_FLAG_PAGED_SWA, GLM_FLAG_PDL, GLM_FLAG_Q4_KV, GLM_MAT_DOWN, GLM_MAT_GU,
+    GLM_MAT_HEAD, GLM_MAT_O, GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK,
     GLM_PAGE_TOKENS, GLM_VEC_ATTN_NORM, GLM_VEC_CVEC, GLM_VEC_FFN_NORM, GLM_VEC_K_NORM,
     GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
 };
@@ -93,7 +93,9 @@ pub struct GlimmerCudaOptions {
     pub paged_swa: bool,
     /// Concurrent request slots supported by paged KV (`1..=96`).
     pub max_slots: usize,
-    /// Explicit shared global KV page pool size (0 = auto-fit up to `ceil(ctx_len / 256)`).
+    /// Expand the shared global KV page pool across all remaining GPU VRAM beyond a single sequence's `ctx_len`.
+    pub mega_pool: bool,
+    /// Explicit shared global KV page pool size (0 = auto-fit up to `ceil(ctx_len / 256)` or full VRAM when `mega_pool` is set).
     pub total_pages: usize,
 }
 
@@ -145,6 +147,7 @@ impl Default for GlimmerCudaOptions {
             tp: 1,
             paged_swa: true,
             max_slots: 1,
+            mega_pool: false,
             total_pages: 0,
         }
     }
@@ -208,12 +211,23 @@ impl GlimmerCudaOptions {
             tp: num("LOOPY_GLIMMER_TP", d.tp),
             paged_swa: env_flag("LOOPY_GLIMMER_PAGED_SWA", d.paged_swa),
             max_slots: num("LOOPY_GLIMMER_MAX_SLOTS", d.max_slots).clamp(1, GLM_MAX_SLOTS),
+            mega_pool: env_flag("LOOPY_GLIMMER_MEGA_POOL", d.mega_pool),
             total_pages: num("LOOPY_GLIMMER_TOTAL_PAGES", d.total_pages),
         }
     }
 }
 
-/// Timing and speculation counters of one generation.
+/// One slot's final suffix chunk for [`CudaGlimmerEngine::decide_slots_batch`].
+pub struct GlimmerDecideSlotInput<'a> {
+    pub slot: u32,
+    pub prompt: &'a [u32],
+    pub offset: usize,
+    pub images: &'a [GlimmerImageSpan],
+    pub radix_anchor: usize,
+    pub spec: GlmDecideSpec,
+}
+
+///Timing and speculation counters of one generation.
 #[derive(Clone, Debug, Default)]
 pub struct GlimmerRunStats {
     pub prompt_tokens: usize,
@@ -498,7 +512,8 @@ impl CudaGlimmerEngine {
             | kv_flag
             | (if opts.paged_swa { GLM_FLAG_PAGED_SWA } else { 0 })
             | (if opts.fast_prefill { GLM_FLAG_FAST_PREFILL } else { 0 })
-            | (if opts.nvfp4 > 0 { GLM_FLAG_NVFP4 } else { 0 });
+            | (if opts.nvfp4 > 0 { GLM_FLAG_NVFP4 } else { 0 })
+            | (if opts.mega_pool { GLM_FLAG_MEGA_POOL } else { 0 });
 
         // Load multimodal ViT on GPU 0 BEFORE creating/finalizing target shard(s) so `cudaMemGetInfo`
         // inside `ctx.finalize()` sees exact remaining VRAM on GPU 0.
@@ -1980,6 +1995,237 @@ impl CudaGlimmerEngine {
         Ok(matched)
     }
 
+    /// Matches cached 256-token prefix blocks in the Paged Radix Prefix Cache on `slot` without
+    /// requiring or restoring DFlash-2 drafter SWA tail snapshots (used by the 0-Decode Decision Engine).
+    pub fn match_slot_radix_prefix_no_dfl(
+        &mut self,
+        slot: u32,
+        prompt: &[u32],
+        images: &[GlimmerImageSpan],
+    ) -> Result<usize> {
+        if !self.opts.radix_cache || !self.opts.paged_swa || prompt.len() <= 16 {
+            return Ok(0);
+        }
+        let first_img = images
+            .iter()
+            .map(|s| s.token_offset)
+            .min()
+            .unwrap_or(usize::MAX);
+        let cap = prompt.len().saturating_sub(1).min(first_img);
+        if cap < 16 {
+            return Ok(0);
+        }
+        let matched = self
+            .ctx
+            .radix_match_and_load(None, slot, prompt, cap as u32)? as usize;
+        Ok(matched)
+    }
+
+    /// Truncates `slot` back to `len` positions without invalidating other slots (used for 1-µs
+    /// zero-re-prefill System-1 -> System-2 rollback cascade).
+    pub fn truncate_slot_no_dfl(&mut self, slot: u32, len: usize) -> Result<()> {
+        if slot == 0 && !self.tokens.is_empty() {
+            self.detach_single_stream_slot0();
+        }
+        if let Some(d) = &mut self.drafter {
+            if slot < d.dfl.max_slots().unwrap_or(0) {
+                if d.dfl.ctx_len_slot(slot).unwrap_or(0) > len as u32 {
+                    let _ = d.dfl.truncate_slot(slot, 0);
+                }
+            }
+        }
+        self.ctx.truncate_slot(slot, len as u32)?;
+        Ok(())
+    }
+
+    /// Runs one interior prefill chunk (`GlmHead::None`, zero LM Head, zero DFlash-2 drafter injection)
+    /// on `slot` for the Decision Engine, stopping cleanly at `radix_anchor` (to snapshot the shared
+    /// policy rulebook into the CoW Radix Cache) and always leaving at least `1..=max_tok` final suffix
+    /// tokens for [`Self::decide_slots_batch`].
+    pub fn prefill_slot_chunk_no_head_no_dfl(
+        &mut self,
+        slot: u32,
+        prompt: &[u32],
+        offset: usize,
+        images: &[GlimmerImageSpan],
+        radix_anchor: usize,
+    ) -> Result<usize> {
+        if prompt.len() <= 1 || offset >= prompt.len() - 1 {
+            return Err(EngineError::InvalidArgument(
+                "prefill_slot_chunk_no_head_no_dfl requires at least 1 trailing decision token".into(),
+            ));
+        }
+        if slot == 0 && !self.tokens.is_empty() {
+            self.invalidate_single_stream_cache()?;
+        }
+        let first_img = images
+            .iter()
+            .map(|s| s.token_offset)
+            .min()
+            .unwrap_or(usize::MAX);
+        let valid_text = prompt.len().saturating_sub(1).min(first_img);
+        let eff_anchor = ((radix_anchor.min(valid_text)) / 16) * 16;
+        let max_interior_end = prompt.len() - 1;
+        let raw_end = (offset + self.opts.max_tok).min(max_interior_end);
+        let end = if self.opts.radix_cache
+            && self.opts.paged_swa
+            && eff_anchor >= 16
+            && offset < eff_anchor
+            && raw_end >= eff_anchor
+        {
+            eff_anchor
+        } else {
+            raw_end
+        };
+        let chunk = &prompt[offset..end];
+        let d = self.config.hidden_size;
+        let has_ovr = Self::build_chunk_override(
+            d,
+            offset,
+            chunk.len(),
+            images,
+            &mut self.ovr_buf,
+            &mut self.ovr_mask,
+        )?;
+        let ovr = if has_ovr {
+            Some((self.ovr_buf.as_slice(), self.ovr_mask.as_slice()))
+        } else {
+            None
+        };
+        self.ctx.forward_slot_sampled(
+            slot,
+            chunk,
+            ovr,
+            GlmHead::None,
+            None,
+            &mut self.out_tok,
+            &mut self.out_val,
+        )?;
+        if self.opts.radix_cache
+            && self.opts.paged_swa
+            && eff_anchor >= 16
+            && offset < eff_anchor
+            && end >= eff_anchor
+        {
+            let _ = self
+                .ctx
+                .radix_insert(None, slot, prompt, eff_anchor as u32);
+        }
+        Ok(end)
+    }
+
+    /// Executes `1..=max_slots` ready decision suffixes (`sum(suffix_len) <= max_tok`) in a single
+    /// 52-layer forward pass + sparse `items.len()`-row LM Head GEMM + GPU L2 202K-vocab Softmax & Entropy.
+    pub fn decide_slots_batch(
+        &mut self,
+        items: &[GlimmerDecideSlotInput<'_>],
+        out: &mut Vec<GlmDecideResult>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            out.clear();
+            return Ok(());
+        }
+        if items.iter().any(|it| it.slot == 0) && !self.tokens.is_empty() {
+            self.invalidate_single_stream_cache()?;
+        }
+        let n = items.len();
+        let d = self.config.hidden_size;
+        let mut slots = Vec::with_capacity(n);
+        let mut tokens = Vec::with_capacity(self.opts.max_tok);
+        let mut offsets = Vec::with_capacity(n);
+        let mut counts = Vec::with_capacity(n);
+        let mut specs = Vec::with_capacity(n);
+        let any_images = items.iter().any(|it| {
+            let chunk_start = it.offset;
+            let chunk_end = it.prompt.len();
+            it.images.iter().any(|sp| {
+                let sp_end = sp.token_offset + sp.n_tokens;
+                sp.token_offset < chunk_end && sp_end > chunk_start
+            })
+        });
+        let mut batch_ovr_buf: Vec<f32> = Vec::new();
+        let mut batch_ovr_mask: Vec<u8> = Vec::new();
+
+        for it in items {
+            if it.offset >= it.prompt.len() {
+                return Err(EngineError::InvalidArgument(
+                    "decide_slots_batch item has empty suffix".into(),
+                ));
+            }
+            let chunk = &it.prompt[it.offset..];
+            let off = tokens.len();
+            if off + chunk.len() > self.opts.max_tok {
+                return Err(EngineError::InvalidArgument(format!(
+                    "decide_slots_batch packed tokens ({}) exceed max_tok ({})",
+                    off + chunk.len(),
+                    self.opts.max_tok
+                )));
+            }
+            slots.push(it.slot);
+            offsets.push(off as u32);
+            counts.push(chunk.len() as u32);
+            tokens.extend_from_slice(chunk);
+            specs.push(it.spec);
+            if any_images {
+                let has_ovr = Self::build_chunk_override(
+                    d,
+                    it.offset,
+                    chunk.len(),
+                    it.images,
+                    &mut self.ovr_buf,
+                    &mut self.ovr_mask,
+                )?;
+                if batch_ovr_buf.is_empty() && off > 0 {
+                    batch_ovr_buf.resize(off * d, 0.0);
+                    batch_ovr_mask.resize(off, 0);
+                }
+                if has_ovr {
+                    batch_ovr_buf.extend_from_slice(&self.ovr_buf);
+                    batch_ovr_mask.extend_from_slice(&self.ovr_mask);
+                } else {
+                    batch_ovr_buf.resize((off + chunk.len()) * d, 0.0);
+                    batch_ovr_mask.resize(off + chunk.len(), 0);
+                }
+            }
+        }
+
+        let ovr = if any_images && !batch_ovr_mask.is_empty() {
+            Some((batch_ovr_buf.as_slice(), batch_ovr_mask.as_slice()))
+        } else {
+            None
+        };
+        out.resize(n, GlmDecideResult::default());
+        self.ctx.decide_batch(
+            &slots,
+            &tokens,
+            &offsets,
+            &counts,
+            ovr,
+            &specs,
+            out.as_mut_slice(),
+        )?;
+
+        if self.opts.radix_cache && self.opts.paged_swa {
+            for it in items {
+                let first_img = it
+                    .images
+                    .iter()
+                    .map(|s| s.token_offset)
+                    .min()
+                    .unwrap_or(usize::MAX);
+                let valid_text = it.prompt.len().saturating_sub(1).min(first_img);
+                let eff_anchor = ((it.radix_anchor.min(valid_text)) / 16) * 16;
+                if eff_anchor >= 16 && it.offset < eff_anchor && it.prompt.len() >= eff_anchor {
+                    let _ = self
+                        .ctx
+                        .radix_insert(None, it.slot, it.prompt, eff_anchor as u32);
+                }
+            }
+        }
+        let _ = (GLM_MAX_DECIDE_LABELS, GLM_MAX_LABEL_VARS);
+        Ok(())
+    }
+
     pub fn slot_seq_len(&self, slot: u32) -> Result<u32> {
         Ok(self.ctx.seq_len_slot(slot)?)
     }
@@ -2251,6 +2497,22 @@ impl CudaGlimmerEngine {
         }
 
         let total_m = cand_tokens.len();
+        if total_m == n_active && sub_slots.is_empty() {
+            self.out_tok.resize(n_active.max(GLM_MAX_TOK), 0);
+            self.ctx.step_batch_sampled(
+                slots,
+                anchors,
+                sample_params,
+                &mut self.out_tok,
+                &mut self.out_val,
+            )?;
+            out_per_slot.resize_with(n_active, Vec::new);
+            for i in 0..n_active {
+                out_per_slot[i].clear();
+                out_per_slot[i].push(self.out_tok[i]);
+            }
+            return Ok(());
+        }
         self.out_tok.resize(total_m.max(GLM_MAX_TOK), 0);
         let mut out_counts = vec![0u32; n_active];
         self.ctx.step_batch_spec(

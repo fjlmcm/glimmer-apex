@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Glimmer-Apex v0.2.0 · Bare-Metal Linux NVIDIA GPU One-Click Launcher
+# Glimmer-Apex v0.3.0 · Bare-Metal Linux NVIDIA GPU One-Click Launcher (General Generation + Native Decision Engine)
 # Supports: RTX 3090 (24G) | RTX 4090 (24G / 1M+ViT via KV_BITS=4) | 2x RTX 4090 (48G via GLIMMER_TP=2)
-#           RTX 4090/4090D (48G Modded) | RTX 5090 (32G sm_120a NVFP4) | L4 (24G ECC) | A100 | H100 | RTX PRO 6000 (96G)
+#           RTX 4090/4090D (48G Modded -> 206,971 decisions/h & 7.06M KV!) | RTX 5090 (32G sm_120a NVFP4) | L4 | A100 | H100 | PRO 6000 (96G)
 # Works on local Ubuntu/Debian workstations, RunPod, Vast.ai, Lambda, or Docker GPU containers.
 set -euo pipefail
 
@@ -15,7 +15,8 @@ CVEC_SCALE="${CVEC_SCALE:-0.0}"     # Set CVEC_SCALE=1.0 to fuse 51-layer orthog
 ENABLE_VISION="${ENABLE_VISION:-1}" # Keep 1 for 50-layer ViT; set 0 on 24GB GPUs for extra FP8 KV headroom
 KV_BITS="${KV_BITS:-}"              # Optional: 4 (NF4_64 -> unlocks FULL 1,048,576 1M + ViT + 16 slots on 24GB RTX 4090!), 8 (FP8 default), or 16
 GLIMMER_TP="${GLIMMER_TP:-1}"       # Set GLIMMER_TP=2 for Zero-NCCL CUDA P2P / Mapped-Ring Tensor Parallelism across 2 GPUs
-MEGA_KV_POOL="${MEGA_KV_POOL:-0}"   # Set MEGA_KV_POOL=1 on >=48GB GPUs to expand shared KV pool beyond 1M (e.g. 3.05M-3.80M tokens on 48GB!)
+MEGA_KV_POOL="${MEGA_KV_POOL:-0}"   # Set MEGA_KV_POOL=1 to expand shared Paged KV pool across all remaining GPU VRAM (3.4M-7.06M tokens on 48GB!)
+DECISION_MODE="${DECISION_MODE:-0}" # Set DECISION_MODE=1 for dedicated POST /v1/decide Mega-Pool (--spec off --mega-pool, skips DFlash-2 VRAM)
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   echo "[glimmer-apex] Error: nvidia-smi not found. A CUDA-capable NVIDIA GPU (sm_80+) is required." >&2
@@ -58,18 +59,12 @@ else
   PARALLEL=16   # 24GB RTX 4090 / 3090 / L4 -> 16 slots + Q8_32 ViT-50 + 571K FP8 KV (or FULL 1,048,576 1M KV with KV_BITS=4!)
 fi
 
-if [[ "$MEGA_KV_POOL" == "1" ]] && [[ -z "${LOOPY_GLIMMER_TOTAL_PAGES:-}" ]] && (( VRAM_MIB >= 45000 )); then
-  VIS_MIB=2260
-  [[ "$ENABLE_VISION" == "0" ]] && VIS_MIB=0
-  # Base 30B (16.9G) + DFlash-2 (2.25G) + runtime/CUDA-Graph reserve (2.2G) + compact SWA rings (48 MiB/slot)
-  AVAIL_KV_MIB=$(( VRAM_MIB - 21600 - VIS_MIB - PARALLEL * 49 ))
-  if (( AVAIL_KV_MIB > 6656 )); then
-    export LOOPY_GLIMMER_TOTAL_PAGES=$(( AVAIL_KV_MIB * 1000 / 1625 ))
-    echo "[glimmer-apex] MEGA_KV_POOL=1 enabled: expanding shared Paged FP8 KV pool to ${LOOPY_GLIMMER_TOTAL_PAGES} pages ($(( LOOPY_GLIMMER_TOTAL_PAGES * 256 )) physical tokens)"
-  fi
+if [[ "$DECISION_MODE" == "1" ]]; then
+  MEGA_KV_POOL=1
+  echo "[glimmer-apex] DECISION_MODE=1 enabled: Dedicated 0-Decode Decision Mega-Pool (--spec off --mega-pool)"
 fi
 
-echo "[glimmer-apex] Detected GPU: $GPU_NAME (${VRAM_MIB} MiB x ${GLIMMER_TP}, sm_${CC_RAW}) | CTX=$CTX_SIZE | PARALLEL=$PARALLEL | TP=$GLIMMER_TP | KV_BITS=${KV_BITS:-8} | VISION=$ENABLE_VISION | CVEC_SCALE=$CVEC_SCALE"
+echo "[glimmer-apex] Detected GPU: $GPU_NAME (${VRAM_MIB} MiB x ${GLIMMER_TP}, sm_${CC_RAW}) | MODE=$([[ "$DECISION_MODE" == "1" ]] && echo decision || echo general+hybrid) | CTX=$CTX_SIZE | PARALLEL=$PARALLEL | TP=$GLIMMER_TP | KV_BITS=${KV_BITS:-8} | MEGA_POOL=$MEGA_KV_POOL | VISION=$ENABLE_VISION"
 
 resolve_release_url() {
   if [[ -n "${LOOPY_RELEASE_URL:-}" ]]; then
@@ -134,8 +129,11 @@ dl() {
 
 dl Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" &
 PID_M=$!
-dl dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" &
-PID_D=$!
+PID_D=""
+if [[ "$DECISION_MODE" != "1" ]]; then
+  dl dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" &
+  PID_D=$!
+fi
 PID_V=""
 if [[ "$ENABLE_VISION" == "1" ]]; then
   mkdir -p "$MODEL_DIR/mmproj"
@@ -149,11 +147,19 @@ if [[ "$CVEC_SCALE" != "0" && "$CVEC_SCALE" != "0.0" ]]; then
 fi
 
 wait "$PID_M"
-wait "$PID_D"
+[[ -n "$PID_D" ]] && wait "$PID_D"
 [[ -n "$PID_V" ]] && wait "$PID_V"
 [[ -n "$PID_C" ]] && wait "$PID_C"
 
 EXTRA_ARGS=()
+if [[ "$DECISION_MODE" == "1" ]]; then
+  EXTRA_ARGS+=(--spec off --mega-pool)
+else
+  EXTRA_ARGS+=(--assistant "$MODEL_DIR/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+  if [[ "$MEGA_KV_POOL" == "1" ]]; then
+    EXTRA_ARGS+=(--mega-pool)
+  fi
+fi
 if [[ "$ENABLE_VISION" == "1" ]]; then
   EXTRA_ARGS+=(--mmproj "$MODEL_DIR/mmproj/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")
 else
@@ -169,10 +175,9 @@ if [[ "$GLIMMER_TP" != "1" && -n "$GLIMMER_TP" ]]; then
   EXTRA_ARGS+=(--tp "$GLIMMER_TP")
 fi
 
-export LD_LIBRARY_PATH="/usr/local/cuda-13.0/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH:-}"
-echo "[glimmer-apex] Starting OpenAI API & Web UI on http://${HOST}:${PORT} ..."
+export LD_LIBRARY_PATH="/usr/local/cuda-13.0/lib64:/usr/local/cuda-12.8/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH:-}"
+echo "[glimmer-apex] Starting OpenAI Chat + Native /v1/decide API & Web UI on http://${HOST}:${PORT} ..."
 exec "$BIN_PATH" serve "$MODEL_DIR/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" \
-  --assistant "$MODEL_DIR/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" \
   "${EXTRA_ARGS[@]}" \
   --model-alias Muse-Glimmer-1.5-30B-Apex \
   --host "$HOST" \
