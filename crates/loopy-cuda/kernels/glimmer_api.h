@@ -9,6 +9,16 @@ extern "C" {
 #endif
 
 #define GLM_TILE_BYTES 2176u
+#define GLM_NVFP4_TILE_BYTES 2368u
+#define GLM_G64_4B_TILE_BYTES 2304u
+#define GLM_G64_3B_TILE_BYTES 1792u
+#define GLM_G64_2B_TILE_BYTES 1280u
+
+#define GLM_WMODE_G256 0u
+#define GLM_WMODE_NVFP4 1u
+#define GLM_WMODE_G64_4B 2u
+#define GLM_WMODE_G64_3B 3u
+#define GLM_WMODE_G64_2B 4u
 #define GLM_MAX_TOK 512u      // tokens per forward pass
 #define GLM_MAX_TAPS 8u
 #define GLM_MAX_SPLIT 8u
@@ -82,6 +92,7 @@ typedef struct {
     float logit_scale;
     float softcap;        // 0 = none
     float cvec_scale;     // 0 = disabled
+    float host_kv_cache_gb; // >0 = Tier-2 pinned host DRAM Radix KV cache capacity in GiB
 } GlmDesc;
 
 int32_t loopy_glm_create(const GlmDesc* desc, const uint8_t* layer_is_swa, uint64_t* out_handle);
@@ -117,6 +128,10 @@ int32_t loopy_glm_radix_match_and_load(
 int32_t loopy_glm_radix_insert(
     uint64_t handle, uint64_t dfl_handle, uint32_t slot, const uint32_t* tokens,
     uint32_t n_valid_tokens);
+// Queries Tier-2 Pinned Host DRAM Radix KV Cache usage & DMA page migration counters.
+int32_t loopy_glm_host_kv_stats(
+    uint64_t handle, uint32_t* out_used_pages, uint32_t* out_max_pages,
+    uint64_t* out_evicted_pages, uint64_t* out_promoted_pages);
 
 typedef struct {
     float temp;
@@ -124,7 +139,14 @@ typedef struct {
     float min_p;
     uint32_t top_k;
     float rng_u;
+    uint32_t has_mask;
+    uint32_t mask_slot;
 } GlmSampleParam;
+
+// Uploads a `[ceil(vocab / 32)]` GPU token bitmask (`1` = allowed, `0` = masked to `-INF`) into
+// device mask row `mask_slot` (`0 <= mask_slot < GLM_MAX_TOK`) for zero-overhead constrained decoding.
+int32_t loopy_glm_set_logit_mask(
+    uint64_t handle, uint32_t mask_slot, const uint32_t* mask_words, uint32_t n_words);
 
 int32_t loopy_glm_forward(
     uint64_t handle, const uint32_t* tokens, uint32_t n, uint32_t head_mode, uint32_t* out_tok,
@@ -153,6 +175,35 @@ int32_t loopy_glm_step_batch_spec(
     uint64_t handle, uint64_t dfl_handle, uint32_t n_active, const uint32_t* slots,
     const uint32_t* cand_tokens, const uint32_t* cand_offsets, const uint32_t* cand_counts,
     const GlmSampleParam* sample_params, uint32_t* out_emitted, uint32_t* out_counts);
+// Variant of `loopy_glm_step_batch_spec` accepting optional per-candidate mask row indices
+// `cand_mask_slots` (`-1` = unconstrained, `0..GLM_MAX_TOK-1` = row uploaded via `loopy_glm_set_logit_mask`).
+int32_t loopy_glm_step_batch_spec_masked(
+    uint64_t handle, uint64_t dfl_handle, uint32_t n_active, const uint32_t* slots,
+    const uint32_t* cand_tokens, const uint32_t* cand_offsets, const uint32_t* cand_counts,
+    const GlmSampleParam* sample_params, const int32_t* cand_mask_slots,
+    uint32_t* out_emitted, uint32_t* out_counts);
+
+// ---- Sub-Millisecond Per-Request Hot-Swappable Multi-LoRA ----
+
+#define GLM_MAX_LORAS 16u
+#define GLM_MAX_LORA_RANK 128u
+
+#define GLM_LORA_ATTN_Q 0u
+#define GLM_LORA_ATTN_K 1u
+#define GLM_LORA_ATTN_V 2u
+#define GLM_LORA_ATTN_GATE 3u
+#define GLM_LORA_ATTN_O 4u
+#define GLM_LORA_FFN_GATE 5u
+#define GLM_LORA_FFN_UP 6u
+#define GLM_LORA_FFN_DOWN 7u
+#define GLM_LORA_HEAD 8u
+#define GLM_LORA_PROJ_COUNT 9u
+
+int32_t loopy_glm_lora_add(uint64_t handle, float alpha_over_rank, uint32_t* out_lora_id);
+int32_t loopy_glm_lora_set_proj(
+    uint64_t handle, uint32_t lora_id, uint32_t layer, uint32_t proj_slot, uint32_t rank,
+    const uint16_t* a_bf16, uint32_t in_cols, const uint16_t* b_bf16, uint32_t out_rows);
+int32_t loopy_glm_set_slot_lora(uint64_t handle, uint32_t slot, uint32_t lora_id, float scale);
 
 int32_t loopy_glm_forward_tree(
     uint64_t handle, const uint32_t* tokens, const uint8_t* parent, uint32_t n, uint32_t* out_tok,
@@ -286,6 +337,8 @@ int32_t loopy_glm_dfl_device_bytes(uint64_t handle, uint64_t* out);
 #define GLM_VIS_MAT_MM0 5u      // [proj_dim, hidden * merge_sq]
 #define GLM_VIS_MAT_MM1 6u      // [proj_dim, proj_dim]
 #define GLM_VIS_MAT_MM2 7u      // [llm_dim, proj_dim]
+#define GLM_VIS_MAT_PATCH_T0 8u // [hidden, patch_in_padded=640] (video temporal t=0 patch weight)
+#define GLM_VIS_MAT_PATCH_T1 9u // [hidden, patch_in_padded=640] (video temporal t=1 patch weight)
 
 #define GLM_VIS_F32_PRE_LN_W 0u
 #define GLM_VIS_F32_PRE_LN_B 1u
@@ -317,11 +370,13 @@ typedef struct {
 } GlmVisDesc;
 
 typedef struct {
-    const uint8_t* rgb;         // host RGB8 pixels [orig_h * orig_w * 3]
+    const uint8_t* rgb;         // host RGB8 pixels for t=0 [orig_h * orig_w * 3]
+    const uint8_t* rgb_t1;      // optional host RGB8 pixels for t=1 (NULL => static image)
     uint32_t orig_h;
     uint32_t orig_w;
-    uint32_t grid_h;            // target_h / 14 (multiple of merge_size)
-    uint32_t grid_w;            // target_w / 14 (multiple of merge_size)
+    uint32_t grid_h;            // target_h / 14 (multiple of merge_size * max(1, pool_factor))
+    uint32_t grid_w;            // target_w / 14 (multiple of merge_size * max(1, pool_factor))
+    uint32_t pool_factor;       // 0 or 1 = static image, 2 = video 2x2 pre-shuffle spatial avg pool
 } GlmVisRgbItem;
 
 int32_t loopy_glm_vis_create(const GlmVisDesc* desc, const uint8_t* layer_is_full, uint64_t* out_handle);

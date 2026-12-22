@@ -1,23 +1,31 @@
-# Glimmer-Apex (`v0.3.0`)
+# Glimmer-Apex (`v0.4.0`)
 
-**単一 カスタム再構築（リライト）CUDA + Rust エンジンで2つの極限モードを実現（Meta Muse Glimmer 1.5 30B 対応）：24GB/32GB GPU フル `1M` コンテキスト＆`6,395 tok/s` `NVFP4` 汎用生成（`POST /v1/chat/completions`） ＋ 毎時 `206,971` 件（`53 ms`）ネイティブ・マルチモーダル意思決定エンジン（`POST /v1/decide`）**
+**単一 カスタム再構築（リライト）CUDA + Rust エンジンで2つの極限モードを実現（Meta Muse Glimmer 1.5 30B 対応）：24G/32G フル `1M` コンテキスト（16G GPU でも `128K–487K` 解放！）、`7,198 tok/s` 公式 QAT `NVFP4` ＆ネイティブ動画理解（`POST /v1/chat/completions`） ＋ 毎時 `206,971` 件（`53 ms`）画像・テキスト審査＆毎時 `10,288` 本のフラッシュフレーム動画審査（`POST /v1/decide`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-24G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Decision Engine](https://img.shields.io/badge/Decision%20Engine-206%2C971%2Fh%20%C2%B7%2053.4ms%200--Decode-10b981.svg)](#シナリオ2ネイティブ-30b-マルチモーダル意思決定エンジンpost-v1decide--v030-新搭載)
+[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-206%2C971%2Fh%20Text%20%C2%B7%2010%2C288%2Fh%20Video-10b981.svg)](#v040-の5大実機検証アップデート)
 
 [English](README.md) | [简体中文](README_zh.md) | **日本語**
 
-**`glimmer-apex`** は、Python / PyTorch 依存を一切排除し、**Meta Muse Glimmer 1.5 (30B)** の性能をハードウェア限界（Roofline）まで引き出すために設計された **カスタム再構築（リライト）CUDA + Rust ハイパフォーマンス推論＆意思決定エンジン**です（[`loopy`](https://github.com/itsthecsguy/loopy) をベースに大幅リファクタリング・拡張）。
+**`glimmer-apex`** は、Python / PyTorch 依存を一切排除し、**16 GB 普及帯 GPU** からハイエンド・データセンター NVIDIA GPU まで **Meta Muse Glimmer 1.5 (30B)** の性能をハードウェア限界（Roofline）まで引き出すために設計された **カスタム再構築（リライト）CUDA + Rust ハイパフォーマンス推論＆意思決定エンジン**です（[`loopy`](https://github.com/itsthecsguy/loopy) をベースに大幅リファクタリング・拡張）。
+
+### `v0.4.0` の5大実機検証アップデート
+
+1. **ネイティブ動画時系列理解（`video_url` MP4/MOV/WebM/GIF + `video_frames`）＋ BF16 Tensor-Core FlashAttention-2 ViT**：**RTX 5090** で画像 TTFT **`2.30倍` 高速化**（`110.5 ms`）、H.264 MP4 動画 TTFT **`2.25倍` 高速化**（`459.2 ms`）。さらに `POST /v1/decide` による **`0-Decode` 1秒フラッシュフレーム動画審査**で **`8/8 = 100.0%` 検知・`10,288 本/時`（単機 約 `24.7万本/日`、`2.61倍` 高速化）** を達成。
+2. **公式ロスレス QAT `NVFP4.gguf` の Blackwell `sm_120a` `mxf4nvf4` 直結実行**：再量子化劣化ゼロで **RTX 5090** `pp512` **`7,197.6 tok/s`（`+19.0%`）**、`/v1/decide` **`94.0 件/秒`（`33.8万件/時`、`+14.8%`）** を達成。
+3. **動的混合精度 `G64`（`2/3/4-bit`）エンジンによる物理 `16 GB` GPU 解放**：物理 **`16 GB RTX A4000`** にて **`UD-IQ3_M` `487K` コンテキスト（`25.0 tok/s`、GDDR6 帯域効率 `82%`）**、および **`UD-Q2_K_XL` ＋ 50層 ViT ＋ MP4 動画理解（`6/6 = 100%`）＋ `128K` コンテキスト（`15,794 / 16,376 MiB`）** を実機検証。
+4. **ほぼゼロオーバーヘッドの GPU Token-Bitmask `JSON Schema` 制約付き生成 ＆ `< 0.05 ms` ホットスワップ異種混在 Multi-LoRA**：`C=32` バッチで **`1,262.42 tok/s`（`32/32 = 100.0%` 厳密スキーマ準拠 vs 非制約 `15/32 = 46.9%`、速度低下わずか `3.58%`）**；`--lora` は切替オーバーヘッド **`0.0 ms`** および同一 GPU バッチ内 3種混在並列実行（`C=24` **`91.25 件/秒`**）に対応。
+5. **ホストピン留め DRAM Tier-2 Paged Radix KV キャッシュ（`--kv-host-cache-gb <GB>`）**：VRAM 上限の `3.1倍` のマルチテナント負荷において、追い出された `7.6K` トークン接頭辞の PCIe DMA 昇格により TTFT を **`1,544.8 ms → 90.6 ms`（`17.05倍` 高速化、`4/4` ビット完全一致）** に短縮。
 
 ### 1つのバイナリで2つのシナリオに対応（同一プロセスでの併用も可能）
 
 | モードとエンドポイント | 主な用途 | 実機検証済パフォーマンス | ワンコマンド起動 |
 | :--- | :--- | :--- | :--- |
-| **1. 汎用生成＆ハイブリッドモード** *(標準)*<br>`POST /v1/chat/completions` + `POST /v1/decide` | チャット、開発、**プロンプトリライト**、長文読解、および **同一プロセスでの「高速審査 → リライト」・System-2 思考カスケード** | 単一 24G/32G で `1M` コンテキスト · `6,395 tok/s` `NVFP4` · `2,073 tok/s` バッチ · `4.19倍` 16並列投機 · 9枚画像 `<1秒` ViT | `./scripts/deploy_local_gpu.sh` |
-| **2. 専任意思決定 Mega-Pool モード** *(`v0.3.0`)*<br>`POST /v1/decide` (`--spec off --mega-pool`) | 大量並列の **画像＋テキストコンテンツ審査、不正・スパム検知、エージェント意図ルーティング、RAG 再ランキング** | 単一 4090 48G で **`206,971 件/時`（約 `497万件/日`）** · **`53.4 ms`（`15.3倍` 高速）** · 3枚画像の隠しスパム検知 **`218 ms`** · **`706万` 物理 KV トークン** | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
+| **1. 汎用生成・動画理解・JSON Schema モード** *(標準)*<br>`POST /v1/chat/completions` + `POST /v1/decide` | チャット、開発、**画像＆MP4/GIF動画理解**、**100%準拠 `json_schema` リライト**、**リクエスト単位 Multi-LoRA** | 16G `128K–487K` ＆ 24G/32G `1M` · **`7,198 tok/s` QAT `NVFP4`** · **`1,262 tok/s` (`3.6%`損) `json_schema`** · **`17.1倍` Tier-2 KV TTFT** | `./scripts/deploy_local_gpu.sh` |
+| **2. 専任意思決定＆動画審査 Mega-Pool モード** *(`v0.3–v0.4`)*<br>`POST /v1/decide` (`--spec off --mega-pool`) | 大量並列の **画像・テキスト・MP4動画フラッシュフレーム審査、不正検知、Multi-LoRA ルーティング** | 単一 4090 48G **`206,971 件/時`（`53.4 ms`）** · 単一 5090 **`10,288 本/時`（約 `24.7万本/日`、`441 ms`）** · **`706万` 物理 KV トークン** | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
@@ -54,18 +62,19 @@
 
 ---
 
-## 7構成マルチ世代GPU実機ベンチマーク ＆ 用途別かんたんガイド
+## 8構成マルチ世代GPU実機ベンチマーク（16GB〜96GB）＆ 用途別かんたんガイド
 
 詳細は [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) を参照してください。
 
-![Glimmer-Apex 7構成マルチ世代GPU実機ベンチマーク](docs/assets/multi_gpu_matrix.svg)
+![Glimmer-Apex マルチ世代GPU実機ベンチマーク](docs/assets/multi_gpu_matrix.svg)
 
 | あなたの利用シーン | おすすめのGPU | 推奨モードと理由 | 起動コマンド |
 | :--- | :--- | :--- | :--- |
-| **個人メイン機 ／ 1〜15人の小規模チーム（開発・画像QA・超長文読解）** | **`RTX 5090 (32 GB)`** | **汎用生成モード（標準）**：ほぼ待ち時間ゼロで超高速応答し、最初からフル100万トークンの記憶容量が有効。 | `./scripts/deploy_local_gpu.sh` |
-| **大量の画像・テキストコンテンツ審査 ／ 不正検知ゲートウェイ** | **`48 GB 大容量GPU`**<br>*(`48GB RTX 4090/4090D`, `L40S`, `6000 Ada`)* | **専任意思決定モード（`/v1/decide`）**：1枚で1日最大約 **500万件**（1件 `53 ms`）の審査と最大 **706万トークン** のメモリプールを実現。 | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh`<br>*(706万KVは `KV_BITS=4` 追加)* |
-| **「まず審査し、通過分をリライトする」2段階パイプライン（20〜80並列）** | **`48 GB 大容量GPU`** | **ハイブリッド大容量モード**：**1つのプロセス**で `/v1/decide` ミリ秒審査と `/v1/chat/completions` リライトを同時処理（`340万` 共有KVプール）。 | `MEGA_KV_POOL=1 ./scripts/deploy_local_gpu.sh` |
-| **定番の単一 `24 GB` カード（自宅PC・小規模スタジオ） ／ デュアル `24 GB` 機** | **`RTX 4090 / 3090 (24 GB)`** | 単機でも `KV_BITS=4` でフル100万コンテキスト＋画像認識が動作。2枚刺し機は `GLIMMER_TP=2` で 48GB 合体。 | 単機1M：`KV_BITS=4 ./scripts/deploy_local_gpu.sh`<br>2枚合体：`GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh` |
+| **個人メイン機 ／ 1〜15人の小規模チーム（開発・画像/動画QA・超長文読解）** | **`RTX 5090 (32 GB)`** | **汎用生成モード（標準）**：ほぼ待ち時間ゼロで超高速応答し、最初からフル100万トークンの記憶容量と動画理解が有効。 | `./scripts/deploy_local_gpu.sh` |
+| **大量の画像・動画・テキスト審査 ／ 不正検知ゲートウェイ** | **`48 GB 大容量GPU`** または **`RTX 5090`** | **専任意思決定モード（`/v1/decide`）**：1日最大約 **500万件**の短文審査（4090 48G）や約 **24.7万本/日** のMP4動画フラッシュ審査（5090）を実現。 | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
+| **「まず審査し、通過分を JSON Schema でリライトする」2段階パイプライン** | **`48 GB 大容量GPU`** | **ハイブリッド大容量モード**：**1つのプロセス**で `/v1/decide` 審査と `100%` スキーマ準拠 `/v1/chat/completions` リライトを同時処理。 | `MEGA_KV_POOL=1 ./scripts/deploy_local_gpu.sh` |
+| **定番の単一 `24 GB` カード ／ デュアル `24 GB` 機** | **`RTX 4090 / 3090 (24 GB)`** | 単機でも `KV_BITS=4` でフル100万コンテキスト＋画像・動画認識が動作。2枚刺し機は `GLIMMER_TP=2` で 48GB 合体。 | 単機1M：`KV_BITS=4 ./scripts/deploy_local_gpu.sh`<br>2枚合体：`GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh` |
+| **普及帯の `16 GB` カードで 30B 画像＋動画モデルをローカル稼働** | **`16 GB GPU`**<br>*(`RTX 4060 Ti 16G`, `4080 16G`, `5060 Ti 16G`, `A4000`)* | **自動 `16 GB` 混合精度モード（`v0.4.0`）**：16GB VRAM に 30B 本体＋画像・MP4動画理解＋`128K` 記憶（テキストのみなら `487K`）を完全収容。 | 画像・動画：`./scripts/deploy_local_gpu.sh`<br>長文テキスト：`ENABLE_VISION=0 ./scripts/deploy_local_gpu.sh` |
 
 ---
 

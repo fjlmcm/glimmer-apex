@@ -1,6 +1,13 @@
-# Glimmer-Apex (`v0.3.0`) · Architecture, Roofline Analysis & Cross-Architecture Empirical Benchmarks
+# Glimmer-Apex (`v0.4.0`) · Architecture, Roofline Analysis & Cross-Architecture Empirical Benchmarks
 
-> **Summary**: **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference & native decision engine (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)) engineered specifically for **Meta Muse Glimmer 1.5 (30B)** (`52`-layer hybrid `[3 × SWA-2048 + 1 × Global NoPE]` GQA `32:2` target backbone + `5`-layer `DFlash-2` block-diffusion drafter + `50`-layer `1.95B` multimodal ViT).
+> **Summary**: **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference & native decision engine (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)) engineered specifically for **Meta Muse Glimmer 1.5 (30B)** (`52`-layer hybrid `[3 × SWA-2048 + 1 × Global NoPE]` GQA `32:2` target backbone + `5`-layer `DFlash-2` block-diffusion drafter + `50`-layer `1.95B` BF16 FlashAttention-2 multimodal/video ViT).
+>
+> **`v0.4.0` Real-Hardware Additions (Verified across `8` Physical GPU Configurations from `16 GB` to `96 GB`)**:
+> - **Native Video Temporal Pipeline (`video_url` MP4/MOV/WebM/GIF + `video_frames`) + BF16 Tensor-Core FlashAttention-2 ViT**: `2.30×` faster image TTFT (`110.5 ms`), `2.25×` faster H.264 MP4 video TTFT (`459.2 ms`), and **`10,288 videos/hour` (`~246.9K/day`, `440.6 ms`, `8/8 = 100%` Trojan catch)** `0-Decode` flash-frame video moderation on a single **RTX 5090**.
+> - **Official Lossless QAT `NVFP4.gguf` Direct `sm_120a` `mxf4nvf4` Execution**: **`7,197.6 tok/s` `pp512` (`+19.0%`)**, **`6,464.6 tok/s` `pp2048` (`+19.0%`)**, and **`94.0 decisions/s` (`+14.8%`)** on **RTX 5090**.
+> - **Dynamic Mixed-Precision `G64` (`2/3/4-bit`) Unlocking Physical `16 GB` GPUs (`RTX A4000 16GB`)**: `UD-IQ3_M` **`487,168` (`487K`) `NF4_64` KV tokens** at **`25.0 tok/s` (`82%` GDDR6 bandwidth) / `65.6 tok/s` (`C=8`)**; `UD-Q2_K_XL` + ViT-50 + H.264 MP4 Video (`6/6 = 100%`) + **`131,072` (`128K`) KV tokens in `15,794 / 16,376 MiB`**.
+> - **Near-Zero-Overhead GPU Token-Bitmask `JSON Schema` (`1,262.42 tok/s` @ `C=32`, `32/32 = 100%` strict schema valid vs `15/32` unconstrained, just `3.58%` overhead)** & **`0.0 ms` Hot-Swappable / `C=24` Heterogeneous Intra-Batch Multi-LoRA (`91.25 decisions/s`)**.
+> - **Tier-2 Pinned Host DRAM Paged Radix KV Cache (`--kv-host-cache-gb`)**: **`17.05×` faster evicted-tenant TTFT (`1,544.8 ms → 90.6 ms`, `4/4` bit-exact)** via async PCIe DMA spill & promotion.
 >
 > One binary natively serves **two distinct production scenarios** (or both simultaneously in a single process):
 > 1. **General Generation & Prompt Rewriting (`POST /v1/chat/completions`)**: `1M` physical context on single 24 GB / 32 GB consumer GPUs, `6,394.9 tok/s` Blackwell `sm_120a` `NVFP4` prefill, `2,073.4 tok/s` 64-way batching on RTX 5090, `4.19×` 16-slot batched speculative decoding, `<1 s` 9-image batched ViT-50, and Zero-NCCL `TP=2` across dual 24 GB GPUs.

@@ -6,12 +6,15 @@
 //! A pass gives every token the same bits whether it runs alone, inside a draft check or in a
 //! prefill pass, so speculative output is the plain greedy output.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use loopy_core::{DFlash2Config, DSparkSpecStats, GlimmerActQuant, GlimmerConfig, Sampler, SamplingParams};
 use loopy_cuda::glimmer::{
-    GLM_MAX_DECIDE_LABELS, GLM_MAX_LABEL_VARS, GLM_MAX_SLOTS, GLM_MAX_TREE, GlmContext,
+    GLM_LORA_ATTN_GATE, GLM_LORA_ATTN_K, GLM_LORA_ATTN_O, GLM_LORA_ATTN_Q, GLM_LORA_ATTN_V,
+    GLM_LORA_FFN_DOWN, GLM_LORA_FFN_GATE, GLM_LORA_FFN_UP, GLM_LORA_HEAD, GLM_MAX_DECIDE_LABELS,
+    GLM_MAX_LABEL_VARS, GLM_MAX_LORA_RANK, GLM_MAX_LORAS, GLM_MAX_SLOTS, GLM_MAX_TREE, GlmContext,
     GlmDecideResult, GlmDecideSpec, GlmDesc, GlmDflDesc, GlmDrafter, GlmHead, GlmSampleParam,
     GLM_DFL_BF16_ATTN_CONV_PROJ, GLM_DFL_BF16_FFN_CONV_PROJ, GLM_DFL_BF16_SEL_HIDDEN,
     GLM_DFL_BF16_SEL_NEXT, GLM_DFL_BF16_SEL_PREV, GLM_DFL_F32_ATTN_CONV_BASE,
@@ -25,14 +28,63 @@ use loopy_cuda::glimmer::{
     GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
 };
 use loopy_cuda::glimmer_layout::{
-    pack_g256_embedding, pack_g256_tiles, G256Part, Q4K_BLOCK_BYTES,
+    pack_g256_embedding, pack_g256_tiles, pack_g64_4b_embedding, pack_g64_mixed_tiles,
+    pack_nvfp4_tiles, slice_ggml_cols, G256Error, G256Part, MixedPart, Nvfp4Part,
 };
 use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
 use crate::cuda::glimmer_vision::CudaGlimmerVision;
 use crate::error::{EngineError, Result};
-use crate::glimmer_mm::GlimmerImageSpan;
+use crate::glimmer_mm::{GlimmerImageSpan, GlimmerRawImage};
 use crate::speculative::StopReason;
+
+/// One hot-swappable GGUF LoRA adapter specification (`[name=]path.gguf[:scale]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlimmerLoraSpec {
+    pub name: String,
+    pub path: PathBuf,
+    pub default_scale: f32,
+}
+
+/// Parses `[name=]path/to/lora.gguf[:scale]` into a [`GlimmerLoraSpec`].
+pub fn parse_glimmer_lora_spec(raw: &str) -> std::result::Result<GlimmerLoraSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("LoRA specification cannot be empty".into());
+    }
+    let (head, default_scale) = match trimmed.rfind(':') {
+        Some(pos) if pos > 1 => match trimmed[pos + 1..].trim().parse::<f32>() {
+            Ok(sc) if sc.is_finite() => (&trimmed[..pos], sc),
+            _ => (trimmed, 1.0),
+        },
+        _ => (trimmed, 1.0),
+    };
+    let (opt_name, path_str) = match head.find('=') {
+        Some(eq) if eq > 0 && !head[..eq].contains('/') && !head[..eq].contains('\\') => {
+            (Some(head[..eq].trim()), head[eq + 1..].trim())
+        }
+        _ => (None, head.trim()),
+    };
+    if path_str.is_empty() {
+        return Err(format!("missing GGUF path in LoRA spec '{raw}'"));
+    }
+    let path = PathBuf::from(path_str);
+    let name = match opt_name {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("cannot derive LoRA adapter name from '{path_str}'"))?
+            .to_string(),
+    };
+    Ok(GlimmerLoraSpec {
+        name,
+        path,
+        default_scale,
+    })
+}
 
 /// Load and run options of [`CudaGlimmerEngine`].
 #[derive(Clone, Debug)]
@@ -97,6 +149,10 @@ pub struct GlimmerCudaOptions {
     pub mega_pool: bool,
     /// Explicit shared global KV page pool size (0 = auto-fit up to `ceil(ctx_len / 256)` or full VRAM when `mega_pool` is set).
     pub total_pages: usize,
+    /// Tier-2 Pinned Host DRAM Radix KV Cache capacity in GiB (`0.0` = disabled).
+    pub host_kv_cache_gb: f32,
+    /// Preloaded hot-swappable GGUF LoRA adapters (`--lora [name=]path.gguf[:scale]`).
+    pub lora_specs: Vec<GlimmerLoraSpec>,
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -149,6 +205,8 @@ impl Default for GlimmerCudaOptions {
             max_slots: 1,
             mega_pool: false,
             total_pages: 0,
+            host_kv_cache_gb: 0.0,
+            lora_specs: Vec::new(),
         }
     }
 }
@@ -182,11 +240,35 @@ impl GlimmerCudaOptions {
             .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "none" | "off" | "0" | "false"))
             .map(PathBuf::from);
         let fp8_kv = env_flag("LOOPY_GLIMMER_FP8_KV", d.fp8_kv);
-        let default_bits = if fp8_kv { d.kv_bits } else { 16 };
+        let tiny_gpu = loopy_cuda::CudaDevice::new(0)
+            .ok()
+            .is_some_and(|dev| dev.info().total_global_mem_bytes < (20usize << 30));
+        let default_bits = if !fp8_kv {
+            16
+        } else if tiny_gpu {
+            4
+        } else {
+            d.kv_bits
+        };
         let kv_bits = std::env::var("LOOPY_GLIMMER_KV_BITS")
             .ok()
             .and_then(|v| v.trim().parse::<u8>().ok())
             .unwrap_or(default_bits);
+        let host_kv_cache_gb = std::env::var("LOOPY_GLIMMER_HOST_KV_GB")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(d.host_kv_cache_gb);
+        let lora_specs = std::env::var("LOOPY_GLIMMER_LORA")
+            .ok()
+            .map(|raw| {
+                raw.split([',', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| parse_glimmer_lora_spec(s).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         Self {
             ctx_len,
             max_tok: num("LOOPY_GLIMMER_MAX_TOK", d.max_tok),
@@ -213,6 +295,8 @@ impl GlimmerCudaOptions {
             max_slots: num("LOOPY_GLIMMER_MAX_SLOTS", d.max_slots).clamp(1, GLM_MAX_SLOTS),
             mega_pool: env_flag("LOOPY_GLIMMER_MEGA_POOL", d.mega_pool),
             total_pages: num("LOOPY_GLIMMER_TOTAL_PAGES", d.total_pages),
+            host_kv_cache_gb,
+            lora_specs,
         }
     }
 }
@@ -356,19 +440,124 @@ fn tensor_err(name: &str, reason: impl Into<String>) -> EngineError {
     EngineError::TensorError { name: name.to_string(), reason: reason.into() }
 }
 
-/// Raw bytes of a Q4_K matrix with GGML shape `[cols, rows]`.
-fn q4k_matrix<'a>(gguf: &'a GgufFile, name: &str, cols: usize, rows: usize) -> Result<&'a [u8]> {
+/// Reads a 2D GGML matrix `[cols, rows]` of any supported quantization type along with its
+/// optional companion `<base>.scale` F32 scalar (present on official QAT `NVFP4` checkpoints).
+fn matrix_part<'a>(
+    gguf: &'a GgufFile,
+    name: &str,
+    cols: usize,
+    rows: usize,
+) -> Result<MixedPart<'a>> {
     let info = gguf.require_tensor(name)?;
     if info.dims[0] as usize != cols || info.n_elements() != cols * rows {
-        return Err(tensor_err(name, format!("expected [{cols}, {rows}], got {:?}", info.dims)));
-    }
-    if info.ggml_type != GgmlType::Q4_K {
         return Err(tensor_err(
             name,
-            format!("the CUDA Glimmer engine needs Q4_K (INT4) weights, got {:?}", info.ggml_type),
+            format!("expected [{cols}, {rows}], got {:?}", info.dims),
         ));
     }
-    Ok(gguf.tensor_data(info))
+    let scale_name = name
+        .strip_suffix(".weight")
+        .map(|base| format!("{base}.scale"));
+    let global_scale = if let Some(ref sn) = scale_name {
+        if let Some(sinfo) = gguf.tensor(sn) {
+            if sinfo.n_elements() != 1 {
+                return Err(tensor_err(
+                    sn,
+                    format!("expected scalar [1] scale tensor, got {:?}", sinfo.dims),
+                ));
+            }
+            dequantize_tensor_to_f32(sinfo.ggml_type, gguf.tensor_data(sinfo), 1)?[0]
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    Ok(MixedPart {
+        ggml_type: info.ggml_type,
+        raw: gguf.tensor_data(info),
+        rows,
+        global_scale,
+    })
+}
+
+fn slice_part_rows<'a>(part: &MixedPart<'a>, cols: usize, row0: usize, row_len: usize) -> MixedPart<'a> {
+    let rb = (cols / part.ggml_type.block_size()) * part.ggml_type.type_size();
+    MixedPart {
+        ggml_type: part.ggml_type,
+        raw: &part.raw[row0 * rb..(row0 + row_len) * rb],
+        rows: row_len,
+        global_scale: part.global_scale,
+    }
+}
+
+fn forced_mixed_bits() -> Option<u8> {
+    std::env::var("LOOPY_GLIMMER_MIXED_BITS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|&b| (2..=4).contains(&b))
+}
+
+fn pack_any_matrix(name: &str, parts: &[MixedPart<'_>], cols: usize) -> Result<Vec<u8>> {
+    let force_bits = forced_mixed_bits();
+    // 1. Zero-dequant G256 Q4_K fast path (legacy QAT INT4-Q4_K checkpoint).
+    if force_bits.is_none()
+        && parts
+            .iter()
+            .all(|p| p.ggml_type == GgmlType::Q4_K && p.global_scale == 1.0)
+    {
+        let g_parts: Vec<G256Part<'_>> = parts
+            .iter()
+            .map(|p| G256Part {
+                raw: p.raw,
+                rows: p.rows,
+            })
+            .collect();
+        match pack_g256_tiles(&g_parts, cols) {
+            Ok(tiles) => return Ok(tiles),
+            Err(G256Error::NotG256 { .. }) => {
+                // Non-G256 standard Q4_K (e.g. Q4_K_M / UD-Q3_K_XL / UD-IQ3_M): fall through to G64 packer.
+            }
+            Err(other) => return Err(tensor_err(name, other.to_string())),
+        }
+    }
+    // 2. Lossless Native QAT NVFP4 fast path (`Muse-Glimmer-1.5-30B-NVFP4.gguf` / `dflash-NVFP4.gguf`).
+    if force_bits.is_none() && parts.iter().all(|p| p.ggml_type == GgmlType::NVFP4) {
+        let nv_parts: Vec<Nvfp4Part<'_>> = parts
+            .iter()
+            .map(|p| Nvfp4Part {
+                raw: p.raw,
+                rows: p.rows,
+                global_scale: p.global_scale,
+            })
+            .collect();
+        return pack_nvfp4_tiles(&nv_parts, cols).map_err(|e| tensor_err(name, e.to_string()));
+    }
+    // 3. Dynamic mixed-precision 2-bit / 3-bit / 4-bit 64-column sub-block Tensor-Core packer.
+    pack_g64_mixed_tiles(parts, cols, force_bits).map_err(|e| tensor_err(name, e.to_string()))
+}
+
+fn pack_any_embedding(
+    gguf: &GgufFile,
+    cols: usize,
+    rows: usize,
+    tiny_vram: bool,
+) -> Result<Vec<u8>> {
+    let p = matrix_part(gguf, "token_embd.weight", cols, rows)?;
+    if p.ggml_type == GgmlType::Q4_K && p.global_scale == 1.0 {
+        match pack_g256_embedding(p.raw, rows, cols) {
+            Ok(emb) => return Ok(emb),
+            Err(G256Error::NotG256 { .. }) => {}
+            Err(e) => return Err(tensor_err("token_embd.weight", e.to_string())),
+        }
+    }
+    // Keep lossless Q8_0 embedding on >=20 GiB GPUs (e.g. official NVFP4 checkpoint on Blackwell);
+    // on 16 GB GPUs (`tiny_vram`), compress embedding to G64 4-bit to save ~630 MiB VRAM.
+    if p.ggml_type == GgmlType::Q8_0 && p.global_scale == 1.0 && !tiny_vram {
+        return Ok(p.raw.to_vec());
+    }
+    pack_g64_4b_embedding(p.ggml_type, p.raw, rows, cols, p.global_scale)
+        .map_err(|e| tensor_err("token_embd.weight", e.to_string()))
 }
 
 fn f32_tensor(gguf: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {
@@ -393,25 +582,318 @@ fn bf16_tensor(gguf: &GgufFile, name: &str, len: usize) -> Result<Vec<u16>> {
     Ok(vals.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect())
 }
 
-fn pack(name: &str, parts: &[G256Part<'_>], cols: usize) -> Result<Vec<u8>> {
-    pack_g256_tiles(parts, cols).map_err(|e| tensor_err(name, e.to_string()))
+fn slice_part_cols(
+    name: &str,
+    part: &MixedPart<'_>,
+    full_cols: usize,
+    col0: usize,
+    col_len: usize,
+) -> Result<Vec<u8>> {
+    slice_ggml_cols(part.ggml_type, part.raw, part.rows, full_cols, col0, col_len)
+        .map_err(|e| tensor_err(name, e.to_string()))
 }
 
-/// Slices column range `[col0 .. col0 + col_len)` (`256`-column Q4_K superblock aligned) out of a
-/// row-major `[full_cols, rows]` Q4_K matrix for Row-Parallel `TP=2` sharding.
-fn slice_q4k_cols(raw: &[u8], rows: usize, full_cols: usize, col0: usize, col_len: usize) -> Vec<u8> {
-    debug_assert_eq!(full_cols % 256, 0);
-    debug_assert_eq!(col0 % 256, 0);
-    debug_assert_eq!(col_len % 256, 0);
-    let src_rb = (full_cols / 256) * Q4K_BLOCK_BYTES;
-    let dst_rb = (col_len / 256) * Q4K_BLOCK_BYTES;
-    let off_b = (col0 / 256) * Q4K_BLOCK_BYTES;
-    let mut out = vec![0u8; rows * dst_rb];
+struct ParsedLoraProj {
+    layer: u32,
+    proj_slot: u32,
+    rank: u32,
+    in_cols: usize,
+    out_rows: usize,
+    a_bf16: Vec<u16>,
+    b_bf16: Vec<u16>,
+}
+
+struct ParsedLoraAdapter {
+    alpha_over_rank: f32,
+    projs: Vec<ParsedLoraProj>,
+}
+
+fn tensor_to_bf16_vec(gguf: &GgufFile, info: &loopy_gguf::TensorInfo) -> Result<Vec<u16>> {
+    let raw = gguf.tensor_data(info);
+    if info.ggml_type == GgmlType::BF16 {
+        return Ok(raw
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect());
+    }
+    let vals = dequantize_tensor_to_f32(info.ggml_type, raw, info.n_elements())?;
+    Ok(vals.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect())
+}
+
+fn transpose_u16(src: &[u16], rows: usize, cols: usize) -> Vec<u16> {
+    let mut dst = vec![0u16; rows * cols];
     for r in 0..rows {
-        let src_row = &raw[r * src_rb + off_b..r * src_rb + off_b + dst_rb];
-        out[r * dst_rb..(r + 1) * dst_rb].copy_from_slice(src_row);
+        for c in 0..cols {
+            dst[c * rows + r] = src[r * cols + c];
+        }
+    }
+    dst
+}
+
+fn slice_lora_a_cols(a: &[u16], rank: usize, full_cols: usize, col0: usize, col_len: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(rank * col_len);
+    for r in 0..rank {
+        let start = r * full_cols + col0;
+        out.extend_from_slice(&a[start..start + col_len]);
     }
     out
+}
+
+fn slice_lora_b_rows(b: &[u16], rank: usize, row0: usize, row_len: usize) -> Vec<u16> {
+    b[row0 * rank..(row0 + row_len) * rank].to_vec()
+}
+
+fn parse_lora_gguf_adapter(
+    lora_gguf: &GgufFile,
+    config: &GlimmerConfig,
+) -> Result<ParsedLoraAdapter> {
+    let d = config.hidden_size;
+    let ff = config.ff_dim;
+    let q_dim = config.q_dim();
+    let kv_dim = config.kv_dim();
+    let vocab = config.vocab_size;
+
+    let opt_alpha = ["adapter.lora.alpha", "general.lora.alpha"]
+        .into_iter()
+        .find_map(|k| {
+            lora_gguf
+                .get_f32(k)
+                .or_else(|| lora_gguf.get_u32(k).map(|v| v as f32))
+                .or_else(|| lora_gguf.get_i32(k).map(|v| v as f32))
+        });
+
+    let mut targets: Vec<(u32, u32, String, usize, usize)> =
+        Vec::with_capacity(config.n_layers * 8 + 1);
+    for il in 0..config.n_layers {
+        let l = il as u32;
+        targets.push((l, GLM_LORA_ATTN_Q, format!("blk.{il}.attn_q"), d, q_dim));
+        targets.push((l, GLM_LORA_ATTN_K, format!("blk.{il}.attn_k"), d, kv_dim));
+        targets.push((l, GLM_LORA_ATTN_V, format!("blk.{il}.attn_v"), d, kv_dim));
+        targets.push((l, GLM_LORA_ATTN_GATE, format!("blk.{il}.attn_gate"), d, q_dim));
+        targets.push((l, GLM_LORA_ATTN_O, format!("blk.{il}.attn_output"), q_dim, d));
+        targets.push((l, GLM_LORA_FFN_GATE, format!("blk.{il}.ffn_gate"), d, ff));
+        targets.push((l, GLM_LORA_FFN_UP, format!("blk.{il}.ffn_up"), d, ff));
+        targets.push((l, GLM_LORA_FFN_DOWN, format!("blk.{il}.ffn_down"), ff, d));
+    }
+    targets.push((
+        config.n_layers as u32,
+        GLM_LORA_HEAD,
+        "output".to_string(),
+        d,
+        vocab,
+    ));
+
+    let mut projs = Vec::new();
+    let mut first_rank: Option<u32> = None;
+
+    for (layer, proj_slot, base, in_cols, out_rows) in targets {
+        let candidates = [
+            (format!("{base}.weight.lora_a"), format!("{base}.weight.lora_b")),
+            (format!("{base}.lora_a"), format!("{base}.lora_b")),
+            (format!("{base}.lora_A.weight"), format!("{base}.lora_B.weight")),
+        ];
+        let Some((a_info, b_info)) = candidates.iter().find_map(|(na, nb)| {
+            match (lora_gguf.tensor(na), lora_gguf.tensor(nb)) {
+                (Some(ta), Some(tb)) => Some((ta, tb)),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+
+        let (rank, transpose_a) = if a_info.dims[0] as usize == in_cols {
+            (a_info.dims[1] as usize, false)
+        } else if a_info.dims[1] as usize == in_cols {
+            (a_info.dims[0] as usize, true)
+        } else {
+            return Err(tensor_err(
+                &a_info.name,
+                format!(
+                    "LoRA A expected [in_cols={in_cols}, rank], got {:?}",
+                    a_info.dims
+                ),
+            ));
+        };
+        if rank == 0 || rank > GLM_MAX_LORA_RANK || a_info.n_elements() != rank * in_cols {
+            return Err(tensor_err(
+                &a_info.name,
+                format!(
+                    "unsupported LoRA rank={rank} (1..={GLM_MAX_LORA_RANK}) for {:?}",
+                    a_info.dims
+                ),
+            ));
+        }
+        let transpose_b = if b_info.dims[0] as usize == rank && b_info.dims[1] as usize == out_rows
+        {
+            false
+        } else if b_info.dims[0] as usize == out_rows && b_info.dims[1] as usize == rank {
+            true
+        } else {
+            return Err(tensor_err(
+                &b_info.name,
+                format!(
+                    "LoRA B expected [rank={rank}, out_rows={out_rows}], got {:?}",
+                    b_info.dims
+                ),
+            ));
+        };
+
+        let mut a_bf16 = tensor_to_bf16_vec(lora_gguf, a_info)?;
+        if transpose_a {
+            a_bf16 = transpose_u16(&a_bf16, in_cols, rank);
+        }
+        let mut b_bf16 = tensor_to_bf16_vec(lora_gguf, b_info)?;
+        if transpose_b {
+            b_bf16 = transpose_u16(&b_bf16, rank, out_rows);
+        }
+        if first_rank.is_none() {
+            first_rank = Some(rank as u32);
+        }
+        projs.push(ParsedLoraProj {
+            layer,
+            proj_slot,
+            rank: rank as u32,
+            in_cols,
+            out_rows,
+            a_bf16,
+            b_bf16,
+        });
+    }
+
+    if projs.is_empty() {
+        return Err(EngineError::InvalidConfig(
+            "LoRA GGUF contained no matching Muse Glimmer projection pairs (*.weight.lora_a / *.weight.lora_b)"
+                .into(),
+        ));
+    }
+
+    let alpha_over_rank = match (opt_alpha, first_rank) {
+        (Some(alpha), Some(r)) if r > 0 => alpha / (r as f32),
+        _ => 1.0,
+    };
+    Ok(ParsedLoraAdapter {
+        alpha_over_rank,
+        projs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_lora_shard(
+    ctx: &mut GlmContext,
+    parsed: &ParsedLoraAdapter,
+    tp: usize,
+    shard_idx: usize,
+    q_dim_0: usize,
+    kv_dim_0: usize,
+    ff_0: usize,
+    ff_1: usize,
+) -> Result<u32> {
+    let lid = ctx.lora_add(parsed.alpha_over_rank)?;
+    for p in &parsed.projs {
+        let r = p.rank as usize;
+        if tp == 1 {
+            ctx.lora_set_proj(
+                lid,
+                p.layer,
+                p.proj_slot,
+                p.rank,
+                &p.a_bf16,
+                p.in_cols as u32,
+                &p.b_bf16,
+                p.out_rows as u32,
+            )?;
+            continue;
+        }
+        // TP=2 exact row/column tensor-parallel LoRA sharding
+        match p.proj_slot {
+            GLM_LORA_HEAD => {
+                if shard_idx == 0 {
+                    ctx.lora_set_proj(
+                        lid,
+                        p.layer,
+                        p.proj_slot,
+                        p.rank,
+                        &p.a_bf16,
+                        p.in_cols as u32,
+                        &p.b_bf16,
+                        p.out_rows as u32,
+                    )?;
+                }
+            }
+            GLM_LORA_ATTN_Q | GLM_LORA_ATTN_GATE => {
+                let row0 = if shard_idx == 0 { 0 } else { q_dim_0 };
+                let b_sh = slice_lora_b_rows(&p.b_bf16, r, row0, q_dim_0);
+                ctx.lora_set_proj(
+                    lid,
+                    p.layer,
+                    p.proj_slot,
+                    p.rank,
+                    &p.a_bf16,
+                    p.in_cols as u32,
+                    &b_sh,
+                    q_dim_0 as u32,
+                )?;
+            }
+            GLM_LORA_ATTN_K | GLM_LORA_ATTN_V => {
+                let row0 = if shard_idx == 0 { 0 } else { kv_dim_0 };
+                let b_sh = slice_lora_b_rows(&p.b_bf16, r, row0, kv_dim_0);
+                ctx.lora_set_proj(
+                    lid,
+                    p.layer,
+                    p.proj_slot,
+                    p.rank,
+                    &p.a_bf16,
+                    p.in_cols as u32,
+                    &b_sh,
+                    kv_dim_0 as u32,
+                )?;
+            }
+            GLM_LORA_ATTN_O => {
+                let col0 = if shard_idx == 0 { 0 } else { q_dim_0 };
+                let a_sh = slice_lora_a_cols(&p.a_bf16, r, p.in_cols, col0, q_dim_0);
+                ctx.lora_set_proj(
+                    lid,
+                    p.layer,
+                    p.proj_slot,
+                    p.rank,
+                    &a_sh,
+                    q_dim_0 as u32,
+                    &p.b_bf16,
+                    p.out_rows as u32,
+                )?;
+            }
+            GLM_LORA_FFN_GATE | GLM_LORA_FFN_UP => {
+                let (row0, rlen) = if shard_idx == 0 { (0, ff_0) } else { (ff_0, ff_1) };
+                let b_sh = slice_lora_b_rows(&p.b_bf16, r, row0, rlen);
+                ctx.lora_set_proj(
+                    lid,
+                    p.layer,
+                    p.proj_slot,
+                    p.rank,
+                    &p.a_bf16,
+                    p.in_cols as u32,
+                    &b_sh,
+                    rlen as u32,
+                )?;
+            }
+            GLM_LORA_FFN_DOWN => {
+                let (col0, clen) = if shard_idx == 0 { (0, ff_0) } else { (ff_0, ff_1) };
+                let a_sh = slice_lora_a_cols(&p.a_bf16, r, p.in_cols, col0, clen);
+                ctx.lora_set_proj(
+                    lid,
+                    p.layer,
+                    p.proj_slot,
+                    p.rank,
+                    &a_sh,
+                    clen as u32,
+                    &p.b_bf16,
+                    p.out_rows as u32,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(lid)
 }
 
 struct DrafterState {
@@ -429,6 +911,8 @@ pub struct CudaGlimmerEngine {
     ctx_shard1: Option<GlmContext>,
     config: GlimmerConfig,
     opts: GlimmerCudaOptions,
+    loaded_loras: Vec<(String, u32, f32)>,
+    slot_loras: Vec<(u32, u32)>,
     tokens: Vec<u32>,
     /// Earliest token position containing non-text dense embedding overrides on Slot 0,
     /// preventing prefix KV reuse across different images that share `<|patch|>` token IDs.
@@ -463,15 +947,24 @@ impl CudaGlimmerEngine {
         }
         opts.fp8_kv = opts.kv_bits <= 8;
 
+        let mut tiny_vram = false;
+        if let Ok(dev) = loopy_cuda::CudaDevice::new(0) {
+            let mem = dev.info().total_global_mem_bytes;
+            tiny_vram = opts.tp == 1 && mem < (20usize << 30);
+            if std::env::var("LOOPY_GLIMMER_MAX_TOK").is_err()
+                && opts.max_tok == GLM_MAX_TOK
+                && opts.tp == 1
+            {
+                if mem < (20usize << 30) {
+                    opts.max_tok = 128;
+                } else if mem < (28usize << 30) {
+                    opts.max_tok = 256;
+                }
+            }
+        }
         if let Ok(v) = std::env::var("LOOPY_GLIMMER_MAX_TOK") {
             if let Ok(parsed) = v.trim().parse::<usize>() {
                 opts.max_tok = parsed;
-            }
-        } else if opts.max_tok == GLM_MAX_TOK && opts.tp == 1 {
-            if let Ok(dev) = loopy_cuda::CudaDevice::new(0) {
-                if dev.info().total_global_mem_bytes < (28usize << 30) {
-                    opts.max_tok = 256;
-                }
             }
         }
         let config = GlimmerConfig::from_gguf(gguf)?;
@@ -564,6 +1057,11 @@ impl CudaGlimmerEngine {
             logit_scale: config.logit_scale,
             softcap: config.final_logit_softcap,
             cvec_scale: if opts.cvec_path.is_some() { opts.cvec_scale } else { 0.0 },
+            host_kv_cache_gb: if opts.tp == 2 {
+                opts.host_kv_cache_gb * 0.5
+            } else {
+                opts.host_kv_cache_gb
+            },
             ..Default::default()
         };
         for (i, &l) in tap_layers.iter().enumerate() {
@@ -571,66 +1069,77 @@ impl CudaGlimmerEngine {
         }
         let mut ctx = GlmContext::new(&desc0, &config.layer_is_swa)?;
 
-        let embd = q4k_matrix(gguf, "token_embd.weight", d, config.vocab_size)?;
-        let embd_rows = pack_g256_embedding(embd, config.vocab_size, d)
-            .map_err(|e| tensor_err("token_embd.weight", e.to_string()))?;
+        let embd_rows = pack_any_embedding(gguf, d, config.vocab_size, tiny_vram)?;
         ctx.set_embd(&embd_rows)?;
 
-        let head = q4k_matrix(gguf, "output.weight", d, config.vocab_size)?;
-        let tiles = pack("output.weight", &[G256Part { raw: head, rows: config.vocab_size }], d)?;
+        let head_part = matrix_part(gguf, "output.weight", d, config.vocab_size)?;
+        let tiles = pack_any_matrix("output.weight", &[head_part], d)?;
         ctx.set_matrix(0, GLM_MAT_HEAD, &tiles, config.vocab_size as u32, d as u32)?;
         drop(tiles);
         let out_norm_vec = f32_tensor(gguf, "output_norm.weight", d)?;
         ctx.set_vector(0, GLM_VEC_OUT_NORM, &out_norm_vec)?;
 
-        let d_rb = (d / 256) * Q4K_BLOCK_BYTES;
         for il in 0..config.n_layers {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             let l = il as u32;
-            let raw_q = q4k_matrix(gguf, &n("attn_q"), d, q_dim)?;
-            let raw_k = q4k_matrix(gguf, &n("attn_k"), d, kv_dim)?;
-            let raw_v = q4k_matrix(gguf, &n("attn_v"), d, kv_dim)?;
-            let raw_g = q4k_matrix(gguf, &n("attn_gate"), d, q_dim)?;
-            let raw_o = q4k_matrix(gguf, &n("attn_output"), q_dim, d)?;
-            let raw_fg = q4k_matrix(gguf, &n("ffn_gate"), d, ff)?;
-            let raw_fu = q4k_matrix(gguf, &n("ffn_up"), d, ff)?;
-            let raw_fd = q4k_matrix(gguf, &n("ffn_down"), ff, d)?;
+            let raw_q = matrix_part(gguf, &n("attn_q"), d, q_dim)?;
+            let raw_k = matrix_part(gguf, &n("attn_k"), d, kv_dim)?;
+            let raw_v = matrix_part(gguf, &n("attn_v"), d, kv_dim)?;
+            let raw_g = matrix_part(gguf, &n("attn_gate"), d, q_dim)?;
+            let raw_o = matrix_part(gguf, &n("attn_output"), q_dim, d)?;
+            let raw_fg = matrix_part(gguf, &n("ffn_gate"), d, ff)?;
+            let raw_fu = matrix_part(gguf, &n("ffn_up"), d, ff)?;
+            let raw_fd = matrix_part(gguf, &n("ffn_down"), ff, d)?;
 
-            let qkvg = pack(
+            let qkvg = pack_any_matrix(
                 &n("attn_q"),
                 &[
-                    G256Part { raw: &raw_q[..q_dim_0 * d_rb], rows: q_dim_0 },
-                    G256Part { raw: &raw_k[..kv_dim_0 * d_rb], rows: kv_dim_0 },
-                    G256Part { raw: &raw_v[..kv_dim_0 * d_rb], rows: kv_dim_0 },
-                    G256Part { raw: &raw_g[..q_dim_0 * d_rb], rows: q_dim_0 },
+                    slice_part_rows(&raw_q, d, 0, q_dim_0),
+                    slice_part_rows(&raw_k, d, 0, kv_dim_0),
+                    slice_part_rows(&raw_v, d, 0, kv_dim_0),
+                    slice_part_rows(&raw_g, d, 0, q_dim_0),
                 ],
                 d,
             )?;
             ctx.set_matrix(l, GLM_MAT_QKVG, &qkvg, (2 * q_dim_0 + 2 * kv_dim_0) as u32, d as u32)?;
 
             let o_packed = if opts.tp == 2 {
-                let o_sh = slice_q4k_cols(raw_o, d, q_dim, 0, q_dim_0);
-                pack(&n("attn_output"), &[G256Part { raw: &o_sh, rows: d }], q_dim_0)?
+                let o_sh = slice_part_cols(&n("attn_output"), &raw_o, q_dim, 0, q_dim_0)?;
+                pack_any_matrix(
+                    &n("attn_output"),
+                    &[MixedPart {
+                        raw: &o_sh,
+                        ..raw_o
+                    }],
+                    q_dim_0,
+                )?
             } else {
-                pack(&n("attn_output"), &[G256Part { raw: raw_o, rows: d }], q_dim)?
+                pack_any_matrix(&n("attn_output"), &[raw_o], q_dim)?
             };
             ctx.set_matrix(l, GLM_MAT_O, &o_packed, d as u32, q_dim_0 as u32)?;
 
-            let gu = pack(
+            let gu = pack_any_matrix(
                 &n("ffn_gate"),
                 &[
-                    G256Part { raw: &raw_fg[..ff_0 * d_rb], rows: ff_0 },
-                    G256Part { raw: &raw_fu[..ff_0 * d_rb], rows: ff_0 },
+                    slice_part_rows(&raw_fg, d, 0, ff_0),
+                    slice_part_rows(&raw_fu, d, 0, ff_0),
                 ],
                 d,
             )?;
             ctx.set_matrix(l, GLM_MAT_GU, &gu, (2 * ff_0) as u32, d as u32)?;
 
             let down_packed = if opts.tp == 2 {
-                let dn_sh = slice_q4k_cols(raw_fd, d, ff, 0, ff_0);
-                pack(&n("ffn_down"), &[G256Part { raw: &dn_sh, rows: d }], ff_0)?
+                let dn_sh = slice_part_cols(&n("ffn_down"), &raw_fd, ff, 0, ff_0)?;
+                pack_any_matrix(
+                    &n("ffn_down"),
+                    &[MixedPart {
+                        raw: &dn_sh,
+                        ..raw_fd
+                    }],
+                    ff_0,
+                )?
             } else {
-                pack(&n("ffn_down"), &[G256Part { raw: raw_fd, rows: d }], ff)?
+                pack_any_matrix(&n("ffn_down"), &[raw_fd], ff)?
             };
             ctx.set_matrix(l, GLM_MAT_DOWN, &down_packed, d as u32, ff_0 as u32)?;
 
@@ -682,7 +1191,57 @@ impl CudaGlimmerEngine {
             }
         }
 
+        if opts.lora_specs.len() > GLM_MAX_LORAS {
+            return Err(EngineError::InvalidConfig(format!(
+                "at most {GLM_MAX_LORAS} hot-swappable LoRAs can be loaded simultaneously (got {})",
+                opts.lora_specs.len()
+            )));
+        }
+        let mut loaded_loras: Vec<(String, u32, f32)> = Vec::with_capacity(opts.lora_specs.len());
+        let mut tp2_parsed_loras: Vec<ParsedLoraAdapter> = Vec::new();
+        for spec in &opts.lora_specs {
+            if loaded_loras.iter().any(|(n, _, _)| n == &spec.name) {
+                return Err(EngineError::InvalidConfig(format!(
+                    "duplicate LoRA adapter name '{}'",
+                    spec.name
+                )));
+            }
+            let lg = GgufFile::open(&spec.path)?;
+            let parsed = parse_lora_gguf_adapter(&lg, &config)?;
+            let lid = upload_lora_shard(
+                &mut ctx,
+                &parsed,
+                opts.tp,
+                0,
+                q_dim_0,
+                kv_dim_0,
+                ff_0,
+                ff_1,
+            )?;
+            eprintln!(
+                "[glimmer] loaded hot-swappable LoRA '{}' (id={lid}, default_scale={:.2}, alpha/r={:.3}, {} projections) from {}",
+                spec.name,
+                spec.default_scale,
+                parsed.alpha_over_rank,
+                parsed.projs.len(),
+                spec.path.display()
+            );
+            loaded_loras.push((spec.name.clone(), lid, spec.default_scale));
+            if opts.tp == 2 {
+                tp2_parsed_loras.push(parsed);
+            }
+        }
+
         ctx.finalize()?;
+        if let Ok((_, max_host_pages, _, _)) = ctx.host_kv_stats() {
+            if max_host_pages > 0 {
+                eprintln!(
+                    "[glimmer] allocated Tier-2 Pinned Host DRAM Radix KV Cache: {} pages ({} tokens)",
+                    max_host_pages,
+                    (max_host_pages as usize) * GLM_PAGE_TOKENS
+                );
+            }
+        }
 
         let ctx_shard1 = if opts.tp == 2 {
             let mut desc1 = desc0;
@@ -700,43 +1259,57 @@ impl CudaGlimmerEngine {
             for il in 0..config.n_layers {
                 let n = |s: &str| format!("blk.{il}.{s}.weight");
                 let l = il as u32;
-                let raw_q = q4k_matrix(gguf, &n("attn_q"), d, q_dim)?;
-                let raw_k = q4k_matrix(gguf, &n("attn_k"), d, kv_dim)?;
-                let raw_v = q4k_matrix(gguf, &n("attn_v"), d, kv_dim)?;
-                let raw_g = q4k_matrix(gguf, &n("attn_gate"), d, q_dim)?;
-                let raw_o = q4k_matrix(gguf, &n("attn_output"), q_dim, d)?;
-                let raw_fg = q4k_matrix(gguf, &n("ffn_gate"), d, ff)?;
-                let raw_fu = q4k_matrix(gguf, &n("ffn_up"), d, ff)?;
-                let raw_fd = q4k_matrix(gguf, &n("ffn_down"), ff, d)?;
+                let raw_q = matrix_part(gguf, &n("attn_q"), d, q_dim)?;
+                let raw_k = matrix_part(gguf, &n("attn_k"), d, kv_dim)?;
+                let raw_v = matrix_part(gguf, &n("attn_v"), d, kv_dim)?;
+                let raw_g = matrix_part(gguf, &n("attn_gate"), d, q_dim)?;
+                let raw_o = matrix_part(gguf, &n("attn_output"), q_dim, d)?;
+                let raw_fg = matrix_part(gguf, &n("ffn_gate"), d, ff)?;
+                let raw_fu = matrix_part(gguf, &n("ffn_up"), d, ff)?;
+                let raw_fd = matrix_part(gguf, &n("ffn_down"), ff, d)?;
 
-                let qkvg1 = pack(
+                let qkvg1 = pack_any_matrix(
                     &n("attn_q"),
                     &[
-                        G256Part { raw: &raw_q[q_dim_0 * d_rb..], rows: q_dim_0 },
-                        G256Part { raw: &raw_k[kv_dim_0 * d_rb..], rows: kv_dim_0 },
-                        G256Part { raw: &raw_v[kv_dim_0 * d_rb..], rows: kv_dim_0 },
-                        G256Part { raw: &raw_g[q_dim_0 * d_rb..], rows: q_dim_0 },
+                        slice_part_rows(&raw_q, d, q_dim_0, q_dim_0),
+                        slice_part_rows(&raw_k, d, kv_dim_0, kv_dim_0),
+                        slice_part_rows(&raw_v, d, kv_dim_0, kv_dim_0),
+                        slice_part_rows(&raw_g, d, q_dim_0, q_dim_0),
                     ],
                     d,
                 )?;
                 ctx1.set_matrix(l, GLM_MAT_QKVG, &qkvg1, (2 * q_dim_0 + 2 * kv_dim_0) as u32, d as u32)?;
 
-                let o_sh1 = slice_q4k_cols(raw_o, d, q_dim, q_dim_0, q_dim_0);
-                let o1 = pack(&n("attn_output"), &[G256Part { raw: &o_sh1, rows: d }], q_dim_0)?;
+                let o_sh1 = slice_part_cols(&n("attn_output"), &raw_o, q_dim, q_dim_0, q_dim_0)?;
+                let o1 = pack_any_matrix(
+                    &n("attn_output"),
+                    &[MixedPart {
+                        raw: &o_sh1,
+                        ..raw_o
+                    }],
+                    q_dim_0,
+                )?;
                 ctx1.set_matrix(l, GLM_MAT_O, &o1, d as u32, q_dim_0 as u32)?;
 
-                let gu1 = pack(
+                let gu1 = pack_any_matrix(
                     &n("ffn_gate"),
                     &[
-                        G256Part { raw: &raw_fg[ff_0 * d_rb..], rows: ff_1 },
-                        G256Part { raw: &raw_fu[ff_0 * d_rb..], rows: ff_1 },
+                        slice_part_rows(&raw_fg, d, ff_0, ff_1),
+                        slice_part_rows(&raw_fu, d, ff_0, ff_1),
                     ],
                     d,
                 )?;
                 ctx1.set_matrix(l, GLM_MAT_GU, &gu1, (2 * ff_1) as u32, d as u32)?;
 
-                let dn_sh1 = slice_q4k_cols(raw_fd, d, ff, ff_0, ff_1);
-                let dn1 = pack(&n("ffn_down"), &[G256Part { raw: &dn_sh1, rows: d }], ff_1)?;
+                let dn_sh1 = slice_part_cols(&n("ffn_down"), &raw_fd, ff, ff_0, ff_1)?;
+                let dn1 = pack_any_matrix(
+                    &n("ffn_down"),
+                    &[MixedPart {
+                        raw: &dn_sh1,
+                        ..raw_fd
+                    }],
+                    ff_1,
+                )?;
                 ctx1.set_matrix(l, GLM_MAT_DOWN, &dn1, d as u32, ff_1 as u32)?;
 
                 for (slot, name, len) in [
@@ -752,6 +1325,9 @@ impl CudaGlimmerEngine {
             }
             for &(l, ref v) in &cvec_per_layer {
                 ctx1.set_vector(l, GLM_VEC_CVEC, v)?;
+            }
+            for parsed in &tp2_parsed_loras {
+                upload_lora_shard(&mut ctx1, parsed, 2, 1, q_dim_0, kv_dim_0, ff_0, ff_1)?;
             }
             ctx1.finalize()?;
             ctx.enable_tp2(&ctx1)?;
@@ -774,6 +1350,8 @@ impl CudaGlimmerEngine {
             ctx_shard1,
             config,
             opts,
+            loaded_loras,
+            slot_loras: vec![(0, 0); GLM_MAX_SLOTS],
             tokens: Vec::new(),
             unreusable_from: None,
             out_tok: vec![0; GLM_MAX_TOK],
@@ -842,17 +1420,17 @@ impl CudaGlimmerEngine {
         };
         let mut dfl = GlmDrafter::new(&self.ctx, &desc)?;
         let fc_in = cfg.fc_in();
-        let fc = pack("fc.weight", &[G256Part { raw: q4k_matrix(gguf, "fc.weight", fc_in, d)?, rows: d }], fc_in)?;
+        let fc = pack_any_matrix("fc.weight", &[matrix_part(gguf, "fc.weight", fc_in, d)?], fc_in)?;
         dfl.set_matrix(0, GLM_DFL_MAT_FC, &fc, d as u32, fc_in as u32)?;
         drop(fc);
 
         let n = |il: usize, s: &str| format!("blk.{il}.{s}.weight");
         let mut kv_parts = Vec::with_capacity(2 * cfg.n_layers);
         for il in 0..cfg.n_layers {
-            kv_parts.push(G256Part { raw: q4k_matrix(gguf, &n(il, "attn_k"), d, kv_dim)?, rows: kv_dim });
-            kv_parts.push(G256Part { raw: q4k_matrix(gguf, &n(il, "attn_v"), d, kv_dim)?, rows: kv_dim });
+            kv_parts.push(matrix_part(gguf, &n(il, "attn_k"), d, kv_dim)?);
+            kv_parts.push(matrix_part(gguf, &n(il, "attn_v"), d, kv_dim)?);
         }
-        let kv_all = pack("attn_k / attn_v", &kv_parts, d)?;
+        let kv_all = pack_any_matrix("attn_k / attn_v", &kv_parts, d)?;
         dfl.set_matrix(0, GLM_DFL_MAT_KV_ALL, &kv_all, (cfg.n_layers * 2 * kv_dim) as u32, d as u32)?;
         drop(kv_all);
 
@@ -860,34 +1438,34 @@ impl CudaGlimmerEngine {
         let base_len = 2 * cfg.conv_kernel * d;
         for il in 0..cfg.n_layers {
             let l = il as u32;
-            let qkv = pack(
+            let qkv = pack_any_matrix(
                 &n(il, "attn_q"),
                 &[
-                    G256Part { raw: q4k_matrix(gguf, &n(il, "attn_q"), d, q_dim)?, rows: q_dim },
+                    matrix_part(gguf, &n(il, "attn_q"), d, q_dim)?,
                     kv_parts[2 * il],
                     kv_parts[2 * il + 1],
                 ],
                 d,
             )?;
             dfl.set_matrix(l, GLM_DFL_MAT_QKV, &qkv, (q_dim + 2 * kv_dim) as u32, d as u32)?;
-            let o = pack(
+            let o = pack_any_matrix(
                 &n(il, "attn_output"),
-                &[G256Part { raw: q4k_matrix(gguf, &n(il, "attn_output"), q_dim, d)?, rows: d }],
+                &[matrix_part(gguf, &n(il, "attn_output"), q_dim, d)?],
                 q_dim,
             )?;
             dfl.set_matrix(l, GLM_DFL_MAT_O, &o, d as u32, q_dim as u32)?;
-            let gu = pack(
+            let gu = pack_any_matrix(
                 &n(il, "ffn_gate"),
                 &[
-                    G256Part { raw: q4k_matrix(gguf, &n(il, "ffn_gate"), d, ff)?, rows: ff },
-                    G256Part { raw: q4k_matrix(gguf, &n(il, "ffn_up"), d, ff)?, rows: ff },
+                    matrix_part(gguf, &n(il, "ffn_gate"), d, ff)?,
+                    matrix_part(gguf, &n(il, "ffn_up"), d, ff)?,
                 ],
                 d,
             )?;
             dfl.set_matrix(l, GLM_DFL_MAT_GU, &gu, (2 * ff) as u32, d as u32)?;
-            let down = pack(
+            let down = pack_any_matrix(
                 &n(il, "ffn_down"),
-                &[G256Part { raw: q4k_matrix(gguf, &n(il, "ffn_down"), ff, d)?, rows: d }],
+                &[matrix_part(gguf, &n(il, "ffn_down"), ff, d)?],
                 ff,
             )?;
             dfl.set_matrix(l, GLM_DFL_MAT_DOWN, &down, d as u32, ff as u32)?;
@@ -1004,6 +1582,19 @@ impl CudaGlimmerEngine {
         vis.encode_images_batch(payloads)
     }
 
+    pub fn encode_media_batch(
+        &mut self,
+        media: &[GlimmerRawImage],
+    ) -> Result<Vec<(usize, Vec<f32>)>> {
+        let vis = self.vision.as_mut().ok_or_else(|| {
+            EngineError::Unsupported(
+                "multimodal image/video input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)"
+                    .into(),
+            )
+        })?;
+        vis.encode_raw_media_batch(media)
+    }
+
     pub fn max_slots(&self) -> u32 {
         self.ctx.max_slots().unwrap_or_else(|_| self.ctx.desc().max_slots.max(1)).max(1)
     }
@@ -1021,6 +1612,88 @@ impl CudaGlimmerEngine {
 
     pub fn total_pages(&self) -> Result<u32> {
         Ok(self.ctx.total_pages()?)
+    }
+
+    /// Returns `(used_pages, max_pages, evicted_pages_total, promoted_pages_total)` for the
+    /// Tier-2 Pinned Host DRAM Radix KV Cache.
+    pub fn host_kv_stats(&self) -> Result<(u32, u32, u64, u64)> {
+        Ok(self.ctx.host_kv_stats()?)
+    }
+
+    /// Dynamically loads a GGUF LoRA adapter into device memory and registers `name`.
+    pub fn load_lora_gguf(&mut self, name: &str, path: &Path, default_scale: f32) -> Result<u32> {
+        if self.loaded_loras.len() >= GLM_MAX_LORAS {
+            return Err(EngineError::InvalidConfig(format!(
+                "maximum of {GLM_MAX_LORAS} hot-swappable LoRAs already loaded"
+            )));
+        }
+        if self.loaded_loras.iter().any(|(n, _, _)| n == name) {
+            return Err(EngineError::InvalidConfig(format!(
+                "duplicate LoRA adapter name '{name}'"
+            )));
+        }
+        let lg = GgufFile::open(path)?;
+        let parsed = parse_lora_gguf_adapter(&lg, &self.config)?;
+        let (q_dim, kv_dim, ff) = (self.config.q_dim(), self.config.kv_dim(), self.config.ff_dim);
+        let (q_dim_0, kv_dim_0, ff_0, ff_1) = if self.opts.tp == 2 {
+            let fg = ff / 256;
+            (q_dim / 2, kv_dim / 2, fg.div_ceil(2) * 256, (fg / 2) * 256)
+        } else {
+            (q_dim, kv_dim, ff, 0)
+        };
+        let lid = upload_lora_shard(
+            &mut self.ctx,
+            &parsed,
+            self.opts.tp,
+            0,
+            q_dim_0,
+            kv_dim_0,
+            ff_0,
+            ff_1,
+        )?;
+        if let Some(ref mut c1) = self.ctx_shard1 {
+            upload_lora_shard(c1, &parsed, 2, 1, q_dim_0, kv_dim_0, ff_0, ff_1)?;
+        }
+        self.loaded_loras
+            .push((name.to_string(), lid, default_scale));
+        Ok(lid)
+    }
+
+    /// Lists all registered hot-swappable LoRA adapters `(name, lora_id, default_scale)`.
+    pub fn loaded_loras(&self) -> &[(String, u32, f32)] {
+        &self.loaded_loras
+    }
+
+    /// Resolves a registered LoRA adapter name to `(lora_id, default_scale)`.
+    pub fn resolve_lora(&self, name: &str) -> Option<(u32, f32)> {
+        self.loaded_loras
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|&(_, id, sc)| (id, sc))
+    }
+
+    /// O(1) sub-microsecond per-slot LoRA binding (`lora_id == 0` selects the base model).
+    pub fn set_slot_lora(&mut self, slot: u32, lora_id: u32, scale: f32) -> Result<()> {
+        let eff_id = if lora_id == 0 || scale == 0.0 { 0 } else { lora_id };
+        let eff_scale = if eff_id == 0 { 0.0 } else { scale };
+        let key = (eff_id, eff_scale.to_bits());
+        if let Some(cur) = self.slot_loras.get(slot as usize).copied() {
+            if cur != key && slot == 0 && !self.tokens.is_empty() {
+                // Prevent single-stream Slot 0 host token history from reusing KV generated under a different LoRA.
+                self.reset()?;
+            }
+        }
+        self.ctx.set_slot_lora(slot, eff_id, eff_scale)?;
+        if let Some(entry) = self.slot_loras.get_mut(slot as usize) {
+            *entry = key;
+        }
+        Ok(())
+    }
+
+    /// Uploads a `[ceil(vocab / 32)]` GPU token bitmask (`1` = allowed, `0` = masked to `-INF`)
+    /// into device mask row `mask_slot` (`0 <= mask_slot < GLM_MAX_TOK`).
+    pub fn set_logit_mask(&mut self, mask_slot: u32, mask_words: &[u32]) -> Result<()> {
+        Ok(self.ctx.set_logit_mask(mask_slot, mask_words)?)
     }
 
     /// Physical global KV token capacity allocated in the shared page pool.
@@ -1609,6 +2282,7 @@ impl CudaGlimmerEngine {
         let radix_possible = (reuse_cap / GLM_PAGE_TOKENS) * GLM_PAGE_TOKENS;
         if reuse_prefix && self.opts.radix_cache && self.opts.paged_swa && common < radix_possible {
             self.reset()?;
+            common = 0;
             let matched = self.ctx.radix_match_and_load(
                 self.drafter.as_mut().map(|d| &mut d.dfl),
                 0,
@@ -1963,6 +2637,7 @@ impl CudaGlimmerEngine {
             }
         }
         self.ctx.truncate_slot(slot, 0)?;
+        self.set_slot_lora(slot, 0, 0.0)?;
         Ok(())
     }
 
@@ -2380,6 +3055,39 @@ impl CudaGlimmerEngine {
         draft_cap: usize,
         out_per_slot: &mut Vec<Vec<u32>>,
     ) -> Result<()> {
+        self.step_batch_spec_auto_with_masks(
+            slots,
+            anchors,
+            histories,
+            max_rooms,
+            sample_params,
+            draft_cap,
+            |_i, drafts| (drafts.len(), Vec::new()),
+            out_per_slot,
+        )
+    }
+
+    /// Grammar-aware multi-slot batched speculative decode step across `1..=16` active slots.
+    /// For each slot `i`, `filter_slot_drafts(i, &proposed_drafts)` returns `(keep_drafts, masks)`
+    /// where `masks` (if non-empty) supplies optional GPU token bitmasks for candidate positions
+    /// `0 ..= keep_drafts` (`masks[0]` masks the prediction after `anchors[i]`).
+    /// Identical `Arc<Vec<u32>>` bitmask pointers are deduplicated within the pass so shared
+    /// grammar states upload to GPU L2 only once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_spec_auto_with_masks<F>(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        histories: &[&[u32]],
+        max_rooms: &[usize],
+        sample_params: Option<&[GlmSampleParam]>,
+        draft_cap: usize,
+        mut filter_slot_drafts: F,
+        out_per_slot: &mut Vec<Vec<u32>>,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, &[u32]) -> (usize, Vec<Option<Arc<Vec<u32>>>>),
+    {
         let n_active = slots.len();
         if n_active == 0
             || anchors.len() != n_active
@@ -2444,13 +3152,19 @@ impl CudaGlimmerEngine {
         let mut cand_tokens: Vec<u32> = Vec::with_capacity(n_active * (k_dfl + 4));
         let mut cand_offsets: Vec<u32> = Vec::with_capacity(n_active);
         let mut cand_counts: Vec<u32> = Vec::with_capacity(n_active);
+        let mut cand_mask_slots: Vec<i32> = Vec::with_capacity(n_active * (k_dfl + 4));
+        let mut uploaded_masks: Vec<(usize, u32)> = Vec::new();
+        let mut next_mask_row: u32 = 0;
+        let mut any_cand_masked = false;
         let mut sub_pos = 0usize;
         let mut lkp_scratch: Vec<u32> = Vec::new();
+        let mut raw_drafts: Vec<u32> = Vec::with_capacity(k_dfl + 16);
 
         for i in 0..n_active {
             let off = cand_tokens.len() as u32;
             cand_offsets.push(off);
             cand_tokens.push(anchors[i]);
+            raw_drafts.clear();
 
             let slots_left_after = n_active - 1 - i;
             let pass_room = max_pass_tok.saturating_sub(cand_tokens.len() + slots_left_after);
@@ -2464,7 +3178,7 @@ impl CudaGlimmerEngine {
             if has_sub {
                 let take = k_dfl.min(draft_budget);
                 let src = &dfl_drafts[sub_pos * k_dfl..sub_pos * k_dfl + take];
-                cand_tokens.extend_from_slice(src);
+                raw_drafts.extend_from_slice(src);
                 draft_budget -= take;
                 sub_pos += 1;
             }
@@ -2475,11 +3189,7 @@ impl CudaGlimmerEngine {
                 let tail_start = h.len().saturating_sub(4096);
                 lkp_scratch.clear();
                 lkp_scratch.extend_from_slice(&h[tail_start..]);
-                let added_so_far = (cand_tokens.len() as u32 - off - 1) as usize;
-                if added_so_far > 0 {
-                    let start_d = cand_tokens.len() - added_so_far;
-                    lkp_scratch.extend_from_slice(&cand_tokens[start_d..]);
-                }
+                lkp_scratch.extend_from_slice(&raw_drafts);
                 let lkp_cap = (if n_active <= 4 { 12 } else { 4 })
                     .min(self.opts.lookup)
                     .min(draft_budget);
@@ -2487,17 +3197,47 @@ impl CudaGlimmerEngine {
                     let (more, matched) =
                         lookup_continuation(&lkp_scratch, self.opts.lookup_min_match.max(4), lkp_cap);
                     if matched >= self.opts.lookup_strong_match.max(6).min(12) && !more.is_empty() {
-                        cand_tokens.extend_from_slice(&more);
+                        raw_drafts.extend_from_slice(&more);
                     }
                 }
             }
 
-            let cnt = (cand_tokens.len() as u32) - off;
-            cand_counts.push(cnt);
+            let (keep_drafts, slot_masks) = filter_slot_drafts(i, &raw_drafts);
+            let keep = keep_drafts.min(raw_drafts.len());
+            cand_tokens.extend_from_slice(&raw_drafts[..keep]);
+            let cnt = 1 + keep;
+            cand_counts.push(cnt as u32);
+
+            for j in 0..cnt {
+                if let Some(Some(mask_arc)) = slot_masks.get(j) {
+                    let ptr_key = Arc::as_ptr(mask_arc) as usize;
+                    let row = if let Some(&(_, existing_row)) =
+                        uploaded_masks.iter().find(|&&(p, _)| p == ptr_key)
+                    {
+                        existing_row
+                    } else if (next_mask_row as usize) < GLM_MAX_TOK {
+                        let r = next_mask_row;
+                        next_mask_row += 1;
+                        self.ctx.set_logit_mask(r, mask_arc)?;
+                        uploaded_masks.push((ptr_key, r));
+                        r
+                    } else {
+                        u32::MAX
+                    };
+                    if row != u32::MAX {
+                        any_cand_masked = true;
+                        cand_mask_slots.push(row as i32);
+                    } else {
+                        cand_mask_slots.push(-1);
+                    }
+                } else {
+                    cand_mask_slots.push(-1);
+                }
+            }
         }
 
         let total_m = cand_tokens.len();
-        if total_m == n_active && sub_slots.is_empty() {
+        if total_m == n_active && sub_slots.is_empty() && !any_cand_masked {
             self.out_tok.resize(n_active.max(GLM_MAX_TOK), 0);
             self.ctx.step_batch_sampled(
                 slots,
@@ -2515,13 +3255,18 @@ impl CudaGlimmerEngine {
         }
         self.out_tok.resize(total_m.max(GLM_MAX_TOK), 0);
         let mut out_counts = vec![0u32; n_active];
-        self.ctx.step_batch_spec(
+        self.ctx.step_batch_spec_masked(
             self.drafter.as_mut().map(|d| &mut d.dfl),
             slots,
             &cand_tokens,
             &cand_offsets,
             &cand_counts,
             sample_params,
+            if any_cand_masked {
+                Some(&cand_mask_slots)
+            } else {
+                None
+            },
             &mut self.out_tok[..total_m],
             &mut out_counts,
         )?;

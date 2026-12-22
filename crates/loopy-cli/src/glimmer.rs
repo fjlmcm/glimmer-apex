@@ -27,9 +27,27 @@ pub fn resolve_drafter(model: &Path, assistant: Option<&Path>) -> Option<PathBuf
     if let Some(p) = assistant {
         return Some(p.to_path_buf());
     }
+    #[cfg(not(target_os = "macos"))]
+    if loopy_cuda::CudaDevice::new(0)
+        .ok()
+        .is_some_and(|dev| dev.info().total_global_mem_bytes < (20usize << 30))
+    {
+        // On <= 16 GB GPUs, omit implicit DFlash-2 drafter (~3.5-4.0 GiB with tap buffers)
+        // unless `--assistant` is explicitly specified.
+        return None;
+    }
     let name = model.file_name()?.to_str()?;
-    let sibling = model.with_file_name(format!("dflash-{name}"));
-    sibling.exists().then_some(sibling)
+    let mut candidates = vec![
+        model.with_file_name(format!("dflash-{name}")),
+        model.with_file_name(format!("dflash/dflash-{name}")),
+    ];
+    if name.contains("NVFP4") {
+        candidates.push(model.with_file_name("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf"));
+        candidates.push(model.with_file_name("dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf"));
+    }
+    candidates.push(model.with_file_name("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"));
+    candidates.push(model.with_file_name("dflash/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"));
+    candidates.into_iter().find(|p| p.exists())
 }
 
 /// The multimodal vision projector to load: `--mmproj`, `LOOPY_GLIMMER_MMPROJ`, else sibling `mmproj-*.gguf`.
@@ -208,11 +226,27 @@ mod cuda {
         if ropts.mega_pool {
             opts.mega_pool = true;
         }
+        if let Some(gb) = ropts.kv_host_cache_gb {
+            opts.host_kv_cache_gb = gb.max(0.0);
+        }
+        if !ropts.lora.is_empty() {
+            opts.lora_specs.clear();
+            for raw_spec in &ropts.lora {
+                let spec = loopy_engine::parse_glimmer_lora_spec(raw_spec)
+                    .map_err(anyhow::Error::msg)?;
+                anyhow::ensure!(
+                    spec.path.exists(),
+                    "LoRA GGUF not found: {}",
+                    spec.path.display()
+                );
+                opts.lora_specs.push(spec);
+            }
+        }
         if let Some(m) = mmproj {
             anyhow::ensure!(m.exists(), "Vision mmproj GGUF not found: {}", m.display());
             opts.mmproj_path = Some(m.to_path_buf());
         }
-        let engine = match drafter {
+        let mut engine = match drafter {
             Some(p) => {
                 anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
                 let dg = GgufFile::open(p)?;
@@ -220,6 +254,9 @@ mod cuda {
             }
             None => CudaGlimmerEngine::load(&gguf, opts, &[])?,
         };
+        if let Some(&(_, lid, sc)) = engine.loaded_loras().first() {
+            engine.set_slot_lora(0, lid, sc)?;
+        }
         let stop_ids = stop_ids(engine.config(), &tokenizer);
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(

@@ -1,23 +1,38 @@
-# Glimmer-Apex (`v0.3.0`)
+# Glimmer-Apex (`v0.4.0`)
 
-**同一个深度重写 CUDA + Rust 引擎，面向 Meta Muse Glimmer 1.5 (30B) 的两大极致武器：单卡 24G/32G 满血 `1M` 上下文与 `6,395 tok/s` `NVFP4` 通用生成（`POST /v1/chat/completions`） + 单卡每小时 `206,971` 次（`53 ms`）原生多模态决策引擎（`POST /v1/decide`）**
+**同一个深度重写 CUDA + Rust 引擎，面向 Meta Muse Glimmer 1.5 (30B) 的两大极致武器：单卡 24G/32G 满血 `1M` 上下文（16G 卡解锁 `128K–487K`！）、`7,198 tok/s` 官方 QAT `NVFP4` 与原生视频理解（`POST /v1/chat/completions`） + 单卡每小时 `206,971` 次（`53 ms`）图文审核与每小时 `10,288` 条视频闪帧风控（`POST /v1/decide`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-24G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Decision Engine](https://img.shields.io/badge/Decision%20Engine-206%2C971%2Fh%20%C2%B7%2053.4ms%200--Decode-10b981.svg)](#场景二原生-30b-多模态决策引擎post-v1decide--v030-重磅新增)
+[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-206%2C971%2Fh%20%E5%9B%BE%E6%96%87%20%C2%B7%2010%2C288%2Fh%20%E8%A7%86%E9%A2%91-10b981.svg)](#v040-五大真机实测升级亮点)
 
 [English](README.md) | **简体中文** | [日本語](README_ja.md)
 
-**`glimmer-apex`** 是专为压榨 **Meta Muse Glimmer 1.5 (30B)** 在消费级单卡/双卡、双面颗粒魔改卡与数据中心 NVIDIA GPU（**RTX 3090 / RTX 4090 24G / 2× RTX 4090 TP=2 / 魔改 RTX 4090 & 4090D 48G / RTX 5090 / L4 / A100 / H100 / RTX PRO 6000 Blackwell**）上的物理极限而打造的**零 Python/PyTorch 依赖、深度重写的原生 CUDA + Rust 推理与决策引擎**（基于 [`loopy`](https://github.com/itsthecsguy/loopy) 深度重构与扩展）。
+**`glimmer-apex`** 是专为压榨 **Meta Muse Glimmer 1.5 (30B)** 在 **16 GB 主流显卡**、消费级单卡/双卡、双面颗粒魔改卡与数据中心 NVIDIA GPU（**16G RTX A4000 / 4060 Ti 16G / 4080 16G / 5060 Ti 16G · RTX 3090 / RTX 4090 24G · 2× RTX 4090 TP=2 · 魔改 RTX 4090 & 4090D 48G · RTX 5090 · L4 · A100 · H100 · RTX PRO 6000 Blackwell**）上的物理极限而打造的**零 Python/PyTorch 依赖、深度重写的原生 CUDA + Rust 推理与决策引擎**（基于 [`loopy`](https://github.com/itsthecsguy/loopy) 深度重构与扩展）。
+
+### `v0.4.0` 五大真机实测升级亮点
+
+1. **原生视频时序理解管线（`video_url` MP4/MOV/WebM/GIF + `video_frames`）+ BF16 Tensor-Core FlashAttention-2 ViT**：
+   - 在线 Softmax BF16 MMA FlashAttention-2（`vis_attn_flash96_bf16_kernel`）+ 跨请求 ViT 视觉拼批合并，使 **RTX 5090** 单图首字延迟再降 **`2.30×`**（`254.3 ms → 110.5 ms`）、6 秒 3 场景 H.264 MP4 视频首字延迟直降 **`2.25×`**（`1,031.1 ms → 459.2 ms`，时序内容 `100%` 精准识别）。
+   - **`0-Decode` 视频闪帧暗桩审核（`POST /v1/decide`）**：在 8 秒 MP4 中精准揪出仅闪现 1 秒的中后段赌博/钓鱼/违禁品/资金盘暗桩（**`8/8 = 100.0%` 全中**），单视频延迟 **`440.6 ms`（快 `2.21×`）**，`C=32` 吞吐飙至 **`10,288 条视频/小时`（单张 `RTX 5090` 约 `24.69 万条视频/天`，提速 `2.61×`）**。
+2. **官方无损 QAT `NVFP4.gguf` 原生直载 Blackwell `sm_120a` `mxf4nvf4` Tensor Core**：
+   - 零二次重算量化损失直载官方 `Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash-NVFP4.gguf`（`GGML_TYPE_NVFP4 = 40`），同机 **RTX 5090** `pp512` 预填充冲上 **`7,197.6 tok/s`（`+19.0%`）**、`pp2048` 达 **`6,464.6 tok/s`（`+19.0%`）**、`/v1/decide` `C=48` 达 **`94.0 次/秒`（`33.84 万次/小时`，`+14.8%`）**。
+3. **动态混合精度 `G64`（`2/3/4-bit`）Tensor-Core 引擎解锁 `16 GB` 物理显卡**：
+   - 在物理 **`16 GB NVIDIA RTX A4000`（`16,376 MiB`、`140W`、`448 GB/s`）** 上真机验证：**`UD-IQ3_M`（纯文本）装满 `487,168`（`48.7 万`）物理 `NF4_64` KV tokens**，单流 **`25.0 tok/s`**（榨干 GDDR6 理论带宽的 **`82%`**）、`C=8` **`65.6 tok/s`**；**`UD-Q2_K_XL` + 50 层 ViT + H.264 MP4 视频时序理解（`6/6 = 100%`）+ `131,072`（`128K`）KV tokens** 仅占 **`15,794 / 16,376 MiB` 显存**！
+4. **近零损耗 GPU Token-Bitmask `JSON Schema` 结构化约束解码 & `< 0.05 ms` 热切换同批异构多 LoRA**：
+   - `response_format: json_schema / json_object` 基于全局 `VocabByteTrie`（`97%` 纯 UTF-8 子树剪枝）+ GPU L2 Logit 掩码，在 `RTX 5090` `C=32` 批处理下跑出 **`1,262.42 tok/s`（`32/32 = 100.0%` 严苛 Schema 合法，而无约束仅 `15/32 = 46.9%` 合法；吞吐损耗仅 `3.58%`！）**，20 项多模态发票/中文枚举单测 **`20/20 = 100%`** 全过。
+   - `--lora [name=]path.gguf[:scale]` 支持最多 16 个 BF16 LoRA 按请求热切（**切换开销 `0.0 ms` / `< 0.05 ms`**，`24/24` 全准）及 **`C=24` 同批异构混跑（`base + alpha + omega` 同一 GPU Batch 并行执行达 `91.25 次/秒` / `32.85 万次/小时`，零跨槽串扰）**。
+5. **主机锁页内存二级 Paged Radix KV 缓存（`--kv-host-cache-gb <GB>`）**：
+   - 独占式 L1 显存 / L2 主机锁页内存（`cudaHostAllocPortable`）异步 PCIe DMA 换出与回迁，在总活跃前缀超显存池 `3.1 倍` 的 8 租户（各 `~7.6K` token）压测中，将被驱逐租户首字延迟从重算的 **`1,544.8 ms` 暴降至 `90.6 ms`（提速 `17.05×`，`4/4` 输出逐字一致）**。
 
 ### 同一个程序，清晰划分两大使用场景（也支持同进程二合一混跑）
 
 | 运行场景与接口 | 适用业务 | 核心实测能力 | 一键启动命令 |
 | :--- | :--- | :--- | :--- |
-| **1. 通用生成与混合闭环模式** *(默认)*<br>`POST /v1/chat/completions` + `POST /v1/decide` | 日常对话、写代码、**提示词改写**、长文档问答，以及**同进程“先毫秒级过审、合规再改写”或灰区 System-2 慢思考级联** | 单张 24G/32G 满血 `1M` 上下文 · `6,395 tok/s` `NVFP4` 预填充 · `2,073 tok/s` 批处理 · `4.19×` 多槽投机 · 9 图 `<1s` 识图 | `./scripts/deploy_local_gpu.sh` |
-| **2. 专职极限决策模式** *(`v0.3.0` 新增)*<br>`POST /v1/decide` (`--spec off --mega-pool`) | 海量高并发 **多模态图文审核、黑产风控拦截、Agent 意图路由、RAG 相关性重排打分** | 单张 4090 48G **`206,971 次/小时`（约 `497 万次/天`）** · 单次 **`53.4 ms`（快 `15.3×`）** · 3 图抓隐藏黑产横幅 **`218 ms`** · 单卡 **`706 万` 物理 KV tokens** | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
+| **1. 通用生成、视频理解与结构化改写模式** *(默认)*<br>`POST /v1/chat/completions` + `POST /v1/decide` | 日常对话、编程、**图片与 MP4/GIF 视频理解**、**100% 合法 `json_schema` 改写**、**请求级多 LoRA**、长文档问答 | 16G 卡 `128K–487K` & 24G/32G `1M` 上下文 · **`7,198 tok/s` QAT `NVFP4`** · `2,073 tok/s` 批处理 · **`1,262 tok/s` (`3.6%`损耗) `json_schema`** · **`17.1×` 二级缓存首字提速** | `./scripts/deploy_local_gpu.sh` |
+| **2. 专职极限图文与视频闪帧决策模式** *(`v0.3–v0.4`)*<br>`POST /v1/decide` (`--spec off --mega-pool`) | 海量高并发 **多模态图文审核、MP4 短视频闪帧暗桩拦截、黑产风控、多 LoRA 租户意图路由** | 单张 4090 48G **`206,971 次/小时`（`53.4 ms`）** · 单张 5090 **`10,288 条视频/小时`（约 `24.7 万条/天`，`441 ms`）** · 单卡 **`706 万` 物理 KV tokens** | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
@@ -75,21 +90,22 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 ---
 
-## 七档跨代真机实测基准矩阵（Ampere · Ada · Blackwell）
+## 八档跨代真机实测基准矩阵（16GB ~ 96GB · Ampere · Ada · Blackwell）
 
 完整消融实验与 Roofline 推导见 [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)。
 
-![Glimmer-Apex 七档跨代真机实测矩阵](docs/assets/multi_gpu_matrix.svg)
+![Glimmer-Apex 跨代真机实测矩阵](docs/assets/multi_gpu_matrix.svg)
 
 | 显卡配置 | 架构 (`SM`) | 显存 / 功耗 | 验证状态 | 单流与中小并发 (`tok/s`)<br>*`C=1` 重构 \| `C=1` 代码 \| `C=4` 批量投机* | 高并发峰值吞吐<br>*生成 `tok/s` · `/v1/decide` 审核* | 物理分页 KV 池<br>*多模态 ViT-50 开启* | 极限物理 KV 容量<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ 已真机实测** | **`512.2`** \| **`298.9`** (`16.5ms`) \| **`555.0`** (重构 **`926.8`**) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>*(`NVFP4` pp512 达 `6,394.9`)* | **`1,048,576` (`1M`, 64槽!)**<br>*(`29.26 GiB` / `30.2G`)* | **`1,048,576+` (`1M+`, 64槽)** |
-| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **✅ 已真机实测** | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16槽批量投机* | **`1,815.9`** / **`1,706.2`** (`v0.1` 基线)<br>*(v0.3 支持 `NVFP4`+`/v1/decide`)* | **`1,048,576` (`1M`, 96槽)** | **`~1000万 – 1800万+`** |
+| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ 已真机实测** | **`534.7`** \| **`339.4`** (`18.7ms`) \| **`555.0`** (重构 **`926.8`**) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**QAT `NVFP4` `7,197.6` · 视频审 `10,288/h`** | **`1,048,576` (`1M`, 64槽!)**<br>*(`29.26 GiB` / `30.2G`)* | **`1,048,576+` (`1M+` + 二级内存池)** |
+| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **✅ 已真机实测** | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16槽批量投机* | **`1,815.9`** / **`1,706.2`** (`v0.1` 基线)<br>*(v0.4 支持 QAT `NVFP4`+视频审)* | **`1,048,576` (`1M`, 96槽)** | **`~1000万 – 1800万+`** |
 | **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **✅ 已真机实测** | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16槽批量投机* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 次/s` (`206,971 次/h`!)** | **`3,399,424` (`340万` 混跑)**<br>**`3,750,400` (`375万` FP8)** | **`7,059,712` (`706万` ViT+NF4!)** |
 | **2× RTX 4090 (`--tp 2`)** | `sm_89` ×2 | `2×24 GB` (`SYS`) | **✅ 已真机实测** | **`280.4`** \| **`206.2`** (`+22.6%`) \| **`309.6`** (`C=8` `467.8`) | **`987.8`** / **`958.5`** (`C=64`) | **`1,048,576` (`1M` FP8, 64槽)** | **`~250万+`** (`--mega-pool`) |
 | **GeForce RTX 4090 (`1×`)** | `sm_89` | `24 GB` / `450W` | **✅ 已真机实测** | **`379.0`** \| **`168.2`** (`26.4ms`) \| **`329.3`** (`+68.4%`) | **`611.7`** / **`573.4`** (`16槽`) | **`1,048,576` (`1M` `NF4`, 16槽!)**<br>**`571,136`** (`FP8`, `+36.4%`) | **`1,048,576` (`1M`+ViT `NF4`!)** |
 | **GeForce RTX 3090** | `sm_86` | `24 GB` / `350W` | **✅ 已真机实测** | **`247.6`** \| **`126.9`** (`33.3ms`) \| *4槽批量投机* | **`397.1`** / **`363.2`** (`16槽`) | **`~60万` (`FP8`)** · **`1M` (`NF4`)** | **`1,048,576` (`1M` `NF4`)** |
 | **NVIDIA L4 (ECC)** | `sm_89` | `22.5 GiB` / `72W` | **✅ 已真机实测** | **`105.0`** \| **`49.8`** (`75.2ms`) \| *4槽批量投机* | **`180.8`** / **`169.9`** (`16槽`) | **`21.1万+` (`FP8`)** · **`~70万+` (`NF4`)** | **`728,832+` (`FP8` 纯文本)** |
+| **NVIDIA RTX A4000 (16GB)**<br>*(16G 档：4060Ti/4080/5060Ti)* | `sm_86` | `16 GB` / `140W` | **✅ 已真机实测** | **`26.2`** (`Q2_K_XL`+ViT+视频) \| **`25.0`** (`IQ3_M` `82%`带宽) | **`65.6`** (`C=8`, `IQ3_M`) | **`131,072` (`128K` `NF4` + ViT + MP4)**<br>*(`15.42 / 16.0 GiB`)* | **`487,168` (`48.7万` `IQ3_M` `NF4`)** |
 
 ---
 
@@ -102,6 +118,7 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 | **“先审核拦截、合规再改写”二合一流水线**<br>*20～80 路并发，单次 2千～2万字 + 3～9 张图* | **`48 GB 大显存显卡`** | **双模混合大池模式**：**同一个进程**里先调 `/v1/decide` 毫秒级初审，合规流量直接调同进程的 `/v1/chat/completions` 改写，共享 `340 万` KV 池，不用占两份模型显存。 | `MEGA_KV_POOL=1 ./scripts/deploy_local_gpu.sh` |
 | **手头是常见的单张 `24 GB` 显卡**<br>*个人电脑 / 3～5 人工作室日常聊天、编程、识图与读长文档* | **单张 `RTX 4090 (24 GB)` 或 `RTX 3090 (24 GB)`** | **通用生成模式**：不用换硬件就完全够用；需要读超长文档时加一个 `KV_BITS=4` 开关，单张 24 GB 卡直接解锁满血百万上下文 + 识图。 | 日常：`./scripts/deploy_local_gpu.sh`<br>超长文：`KV_BITS=4 ./scripts/deploy_local_gpu.sh` |
 | **现成双 `24 GB` 卡机器 vs 24 小时静音省电挂机** | **`2× RTX 4090 / 3090`** *(双卡)*<br>**`NVIDIA L4`** *(低功耗)* | `GLIMMER_TP=2` 把现成两张 24G 卡拼成 48G 大空间；`L4` 耗电仅如台灯，适合内网常驻轻量助手。 | 双卡：`GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh` |
+| **手头是普及型 `16 GB` 显卡**<br>*想在不升级 24G+ 显卡的前提下，本机流畅跑 30B 图文+短视频理解* | **`16 GB 显卡`**<br>*(`RTX 4060 Ti 16G`、`4080 16G`、`5060 Ti 16G`、`A4000`)* | **`16 GB` 自动混合精度模式（`v0.4.0`）**：脚本自动匹配混合精度权重与 4-bit KV，16G 显存直接装下 30B 模型 + 识图与 MP4 视频理解 + `128K` 记忆（纯文本更可达 `48.7 万` 记忆）。 | 图文视频：`./scripts/deploy_local_gpu.sh`<br>超长纯文本：`ENABLE_VISION=0 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
@@ -111,18 +128,21 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 git clone https://github.com/fjlmcm/glimmer-apex.git
 cd glimmer-apex
 
-# 1. 通用生成与混合闭环模式（同时开启 /v1/chat/completions 生成改写 + /v1/decide 决策与慢思考级联）：
+# 1. 通用生成、视频理解（MP4/GIF）、JSON Schema 与混合闭环模式（自动识别 16G / 24G / 32G / 48G / 96G 显卡）：
 ./scripts/deploy_local_gpu.sh
 
-# 2. 专职极限决策模式（POST /v1/decide -> 48G 卡自动扩满 375万 FP8 或 706万 NF4 物理 KV 池！）：
+# 2. 专职极限图文与短视频闪帧审核模式（POST /v1/decide）：
 DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
-KV_BITS=4 DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
 
-# 3. 单张 24GB 显卡满血 1M (1,048,576) 多模态模式 / 双 24GB 显卡零 NCCL TP=2 模式：
+# 3. Blackwell sm_120a 官方无损 QAT NVFP4 模式 + 主机锁页内存二级 KV 缓存 + 多 LoRA 热切换：
+USE_QAT_NVFP4=1 KV_HOST_CACHE_GB=8 ./scripts/deploy_local_gpu.sh
+LORA_SPECS="brand_a=/path/a.gguf:1.0,brand_b=/path/b.gguf:1.0" ./scripts/deploy_local_gpu.sh
+
+# 4. 单张 24GB 显卡满血 1M 多模态模式 / 双 24GB 显卡零 NCCL TP=2 模式：
 KV_BITS=4 ./scripts/deploy_local_gpu.sh
 GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh
 
-# 4. 运行端到端生成、原生决策引擎与高并发压测套件：
+# 5. 运行端到端生成、原生决策引擎与高并发压测套件：
 python3 benchmarks/verify_e2e.py
 python3 benchmarks/verify_decide.py
 python3 benchmarks/stress_concurrency.py

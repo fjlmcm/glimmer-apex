@@ -59,7 +59,23 @@ pub struct GlmSampleParam {
     pub min_p: f32,
     pub top_k: u32,
     pub rng_u: f32,
+    pub has_mask: u32,
+    pub mask_slot: u32,
 }
+
+pub const GLM_MAX_LORAS: usize = 16;
+pub const GLM_MAX_LORA_RANK: usize = 128;
+
+pub const GLM_LORA_ATTN_Q: u32 = 0;
+pub const GLM_LORA_ATTN_K: u32 = 1;
+pub const GLM_LORA_ATTN_V: u32 = 2;
+pub const GLM_LORA_ATTN_GATE: u32 = 3;
+pub const GLM_LORA_ATTN_O: u32 = 4;
+pub const GLM_LORA_FFN_GATE: u32 = 5;
+pub const GLM_LORA_FFN_UP: u32 = 6;
+pub const GLM_LORA_FFN_DOWN: u32 = 7;
+pub const GLM_LORA_HEAD: u32 = 8;
+pub const GLM_LORA_PROJ_COUNT: usize = 9;
 
 pub const GLM_MAT_QKVG: u32 = 0;
 pub const GLM_MAT_O: u32 = 1;
@@ -115,6 +131,8 @@ pub const GLM_VIS_MAT_FFN_DN: u32 = 4;
 pub const GLM_VIS_MAT_MM0: u32 = 5;
 pub const GLM_VIS_MAT_MM1: u32 = 6;
 pub const GLM_VIS_MAT_MM2: u32 = 7;
+pub const GLM_VIS_MAT_PATCH_T0: u32 = 8;
+pub const GLM_VIS_MAT_PATCH_T1: u32 = 9;
 
 pub const GLM_VIS_F32_PRE_LN_W: u32 = 0;
 pub const GLM_VIS_F32_PRE_LN_B: u32 = 1;
@@ -170,6 +188,7 @@ pub struct GlmDesc {
     pub logit_scale: f32,
     pub softcap: f32,
     pub cvec_scale: f32,
+    pub host_kv_cache_gb: f32,
 }
 
 #[repr(C)]
@@ -220,10 +239,23 @@ pub struct GlmVisDesc {
 #[derive(Clone, Copy, Debug)]
 pub struct GlmVisRgbItem {
     pub rgb: *const u8,
+    pub rgb_t1: *const u8,
     pub orig_h: u32,
     pub orig_w: u32,
     pub grid_h: u32,
     pub grid_w: u32,
+    pub pool_factor: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GlmVisBatchInput<'a> {
+    pub rgb: &'a [u8],
+    pub rgb_t1: Option<&'a [u8]>,
+    pub orig_h: u32,
+    pub orig_w: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub pool_factor: u32,
 }
 
 extern "C" {
@@ -263,6 +295,19 @@ extern "C" {
         slot: u32,
         tokens: *const u32,
         n_valid_tokens: u32,
+    ) -> i32;
+    fn loopy_glm_host_kv_stats(
+        handle: u64,
+        out_used_pages: *mut u32,
+        out_max_pages: *mut u32,
+        out_evicted_pages: *mut u64,
+        out_promoted_pages: *mut u64,
+    ) -> i32;
+    fn loopy_glm_set_logit_mask(
+        handle: u64,
+        mask_slot: u32,
+        mask_words: *const u32,
+        n_words: u32,
     ) -> i32;
     fn loopy_glm_forward(
         handle: u64,
@@ -326,6 +371,32 @@ extern "C" {
         out_emitted: *mut u32,
         out_counts: *mut u32,
     ) -> i32;
+    fn loopy_glm_step_batch_spec_masked(
+        handle: u64,
+        dfl_handle: u64,
+        n_active: u32,
+        slots: *const u32,
+        cand_tokens: *const u32,
+        cand_offsets: *const u32,
+        cand_counts: *const u32,
+        sample_params: *const GlmSampleParam,
+        cand_mask_slots: *const i32,
+        out_emitted: *mut u32,
+        out_counts: *mut u32,
+    ) -> i32;
+    fn loopy_glm_lora_add(handle: u64, alpha_over_rank: f32, out_lora_id: *mut u32) -> i32;
+    fn loopy_glm_lora_set_proj(
+        handle: u64,
+        lora_id: u32,
+        layer: u32,
+        proj_slot: u32,
+        rank: u32,
+        a_bf16: *const u16,
+        in_cols: u32,
+        b_bf16: *const u16,
+        out_rows: u32,
+    ) -> i32;
+    fn loopy_glm_set_slot_lora(handle: u64, slot: u32, lora_id: u32, scale: f32) -> i32;
     fn loopy_glm_decide_batch(
         handle: u64,
         n_req: u32,
@@ -584,6 +655,96 @@ impl GlmContext {
         })
     }
 
+    /// Queries Tier-2 Pinned Host DRAM Radix KV Cache usage & DMA page migration counters:
+    /// `(used_pages, max_pages, evicted_pages_total, promoted_pages_total)`.
+    pub fn host_kv_stats(&self) -> Result<(u32, u32, u64, u64)> {
+        let mut used = 0u32;
+        let mut max_p = 0u32;
+        let mut evicted = 0u64;
+        let mut promoted = 0u64;
+        check("glimmer host_kv_stats", unsafe {
+            loopy_glm_host_kv_stats(
+                self.handle,
+                &mut used,
+                &mut max_p,
+                &mut evicted,
+                &mut promoted,
+            )
+        })?;
+        Ok((used, max_p, evicted, promoted))
+    }
+
+    /// Uploads a `[ceil(vocab / 32)]` GPU token bitmask (`1` = allowed, `0` = masked to `-INF`)
+    /// into device mask row `mask_slot` (`0 <= mask_slot < GLM_MAX_TOK`).
+    pub fn set_logit_mask(&mut self, mask_slot: u32, mask_words: &[u32]) -> Result<()> {
+        if mask_slot as usize >= GLM_MAX_TOK || mask_words.is_empty() {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer set_logit_mask invalid slot={mask_slot} or empty words"
+            )));
+        }
+        check("glimmer set_logit_mask", unsafe {
+            loopy_glm_set_logit_mask(
+                self.handle,
+                mask_slot,
+                mask_words.as_ptr(),
+                mask_words.len() as u32,
+            )
+        })
+    }
+
+    /// Allocates a new hot-swappable LoRA adapter slot (`1..=GLM_MAX_LORAS`) with `alpha / rank`.
+    pub fn lora_add(&mut self, alpha_over_rank: f32) -> Result<u32> {
+        let mut id = 0u32;
+        check("glimmer lora_add", unsafe {
+            loopy_glm_lora_add(self.handle, alpha_over_rank, &mut id)
+        })?;
+        Ok(id)
+    }
+
+    /// Uploads BF16 LoRA projection matrices `A` (`[rank, in_cols]`) and `B` (`[out_rows, rank]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_set_proj(
+        &mut self,
+        lora_id: u32,
+        layer: u32,
+        proj_slot: u32,
+        rank: u32,
+        a_bf16: &[u16],
+        in_cols: u32,
+        b_bf16: &[u16],
+        out_rows: u32,
+    ) -> Result<()> {
+        let want_a = (rank as usize).saturating_mul(in_cols as usize);
+        let want_b = (out_rows as usize).saturating_mul(rank as usize);
+        if a_bf16.len() != want_a || b_bf16.len() != want_b {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer lora_set_proj size mismatch: A={} (want {want_a}), B={} (want {want_b})",
+                a_bf16.len(),
+                b_bf16.len()
+            )));
+        }
+        check("glimmer lora_set_proj", unsafe {
+            loopy_glm_lora_set_proj(
+                self.handle,
+                lora_id,
+                layer,
+                proj_slot,
+                rank,
+                a_bf16.as_ptr(),
+                in_cols,
+                b_bf16.as_ptr(),
+                out_rows,
+            )
+        })
+    }
+
+    /// Binds hot-swappable LoRA adapter `lora_id` (`0` = base model) and `scale` to `slot` in O(1).
+    pub fn set_slot_lora(&mut self, slot: u32, lora_id: u32, scale: f32) -> Result<()> {
+        check("glimmer set_slot_lora", unsafe {
+            loopy_glm_set_slot_lora(self.handle, slot, lora_id, scale)
+        })
+    }
+
     /// Runs `tokens` on `slot` with optional dense embedding overrides (`[tokens.len() * d]` + mask).
     pub fn forward_slot(
         &mut self,
@@ -744,6 +905,56 @@ impl GlmContext {
                 cand_offsets.as_ptr(),
                 cand_counts.as_ptr(),
                 sp_ptr,
+                out_emitted.as_mut_ptr(),
+                out_counts.as_mut_ptr(),
+            )
+        })
+    }
+
+    /// Multi-slot batched speculative verification with optional per-candidate GPU token bitmask rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_spec_masked(
+        &mut self,
+        dfl: Option<&mut GlmDrafter>,
+        slots: &[u32],
+        cand_tokens: &[u32],
+        cand_offsets: &[u32],
+        cand_counts: &[u32],
+        sample_params: Option<&[GlmSampleParam]>,
+        cand_mask_slots: Option<&[i32]>,
+        out_emitted: &mut [u32],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        let n = slots.len();
+        if n == 0
+            || cand_offsets.len() < n
+            || cand_counts.len() < n
+            || out_counts.len() < n
+            || cand_tokens.is_empty()
+            || cand_tokens.len() > self.desc.max_tok as usize
+            || out_emitted.len() < cand_tokens.len()
+            || sample_params.is_some_and(|sp| sp.len() < n)
+            || cand_mask_slots.is_some_and(|ms| ms.len() < cand_tokens.len())
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer step_batch_spec_masked invalid buffers (n_active={n}, total_cands={})",
+                cand_tokens.len()
+            )));
+        }
+        let dfl_h = dfl.map_or(0u64, |d| d.handle);
+        let sp_ptr = sample_params.map_or(std::ptr::null(), |sp| sp.as_ptr());
+        let ms_ptr = cand_mask_slots.map_or(std::ptr::null(), |ms| ms.as_ptr());
+        check("glimmer step_batch_spec_masked", unsafe {
+            loopy_glm_step_batch_spec_masked(
+                self.handle,
+                dfl_h,
+                n as u32,
+                slots.as_ptr(),
+                cand_tokens.as_ptr(),
+                cand_offsets.as_ptr(),
+                cand_counts.as_ptr(),
+                sp_ptr,
+                ms_ptr,
                 out_emitted.as_mut_ptr(),
                 out_counts.as_mut_ptr(),
             )
@@ -1221,44 +1432,76 @@ impl GlmVisionContext {
         images: &[(&[u8], u32, u32, u32, u32)],
         out_embeds_f32: &mut [f32],
     ) -> Result<()> {
-        if images.is_empty() {
+        let inputs: Vec<GlmVisBatchInput<'_>> = images
+            .iter()
+            .map(|&(rgb, orig_h, orig_w, grid_h, grid_w)| GlmVisBatchInput {
+                rgb,
+                rgb_t1: None,
+                orig_h,
+                orig_w,
+                grid_h,
+                grid_w,
+                pool_factor: 1,
+            })
+            .collect();
+        self.encode_media_batch(&inputs, out_embeds_f32)
+    }
+
+    pub fn encode_media_batch(
+        &mut self,
+        media: &[GlmVisBatchInput<'_>],
+        out_embeds_f32: &mut [f32],
+    ) -> Result<()> {
+        if media.is_empty() {
             return Ok(());
         }
         let merge_sq = (self.desc.merge_size * self.desc.merge_size) as usize;
         let mut total_patches = 0usize;
         let mut total_merged = 0usize;
-        let mut items = Vec::with_capacity(images.len());
-        for &(rgb, orig_h, orig_w, grid_h, grid_w) in images {
-            let need_rgb = (orig_h as usize)
-                .saturating_mul(orig_w as usize)
+        let mut items = Vec::with_capacity(media.len());
+        for m in media {
+            let pf = m.pool_factor.max(1) as usize;
+            let eff_merge = (self.desc.merge_size as usize) * pf;
+            let need_rgb = (m.orig_h as usize)
+                .saturating_mul(m.orig_w as usize)
                 .saturating_mul(3);
-            if rgb.len() != need_rgb || grid_h == 0 || grid_w == 0 {
+            if m.rgb.len() != need_rgb
+                || m.rgb_t1.is_some_and(|r1| r1.len() != need_rgb)
+                || m.grid_h == 0
+                || m.grid_w == 0
+                || (m.grid_h as usize) % eff_merge != 0
+                || (m.grid_w as usize) % eff_merge != 0
+            {
                 return Err(CudaError::InvalidArgument(format!(
-                    "vision encode_rgb_batch bad RGB slice ({} vs {need_rgb}) or grid {grid_h}x{grid_w}",
-                    rgb.len()
+                    "vision encode_media_batch bad RGB slice ({} vs {need_rgb}) or grid {}x{} (eff_merge={eff_merge})",
+                    m.rgb.len(),
+                    m.grid_h,
+                    m.grid_w
                 )));
             }
-            let np = (grid_h as usize) * (grid_w as usize);
+            let np = (m.grid_h as usize) * (m.grid_w as usize);
             total_patches += np;
-            total_merged += np / merge_sq;
+            total_merged += np / (merge_sq * pf * pf);
             items.push(GlmVisRgbItem {
-                rgb: rgb.as_ptr(),
-                orig_h,
-                orig_w,
-                grid_h,
-                grid_w,
+                rgb: m.rgb.as_ptr(),
+                rgb_t1: m.rgb_t1.map_or(std::ptr::null(), |r1| r1.as_ptr()),
+                orig_h: m.orig_h,
+                orig_w: m.orig_w,
+                grid_h: m.grid_h,
+                grid_w: m.grid_w,
+                pool_factor: pf as u32,
             });
         }
         if total_patches > self.desc.max_patches as usize
             || out_embeds_f32.len() != total_merged * self.desc.llm_dim as usize
         {
             return Err(CudaError::InvalidArgument(format!(
-                "vision encode_rgb_batch buffer mismatch: total_patches={total_patches} (max {}), out={}",
+                "vision encode_media_batch buffer mismatch: total_patches={total_patches} (max {}), out={}",
                 self.desc.max_patches,
                 out_embeds_f32.len()
             )));
         }
-        check("glimmer vision encode_rgb_batch", unsafe {
+        check("glimmer vision encode_media_batch", unsafe {
             loopy_glm_vis_encode_rgb_batch(
                 self.handle,
                 items.len() as u32,

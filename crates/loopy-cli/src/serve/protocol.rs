@@ -12,8 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use loopy_core::{ModelArch, SamplingParams};
 use loopy_engine::{
-    decode_data_url_image, default_glimmer_max_image_tokens, inspect_glimmer_image_tokens,
-    GlimmerRawImage, StopReason,
+    decode_data_url_image, decode_data_url_video, decode_glimmer_video_frames_groups,
+    decode_glimmer_video_groups, default_glimmer_max_image_tokens, inspect_glimmer_image_tokens,
+    GlimmerRawImage, GlimmerVideoGroup, GlimmerVideoOptions, StopReason,
 };
 use loopy_gguf::{
     format_gemma4_openai_chat, format_inkling2_chat_with_effort, format_qwen4_openai_chat,
@@ -33,6 +34,7 @@ use super::engine_pool::{
     dispatch_job, DecisionJobSpec, DispatchError, InferenceJob, StreamEvent,
     DECIDE_MAX_LABELS, DECIDE_MAX_LABEL_VARS,
 };
+use super::json_grammar::{CompiledJsonSchema, JsonGrammarSession};
 use super::parser::{check_stop_sequences, AssistantOutputParser, ParsedEvent, ParsedToolCall};
 use super::{AppState, RequestId};
 
@@ -101,11 +103,17 @@ pub fn anthropic_error(request_id: &str, status: StatusCode, err_type: &str, mes
 
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
     let ready = state.metrics.ready.load(Ordering::Relaxed);
+    let loras: Vec<Value> = state
+        .loaded_loras
+        .iter()
+        .map(|(name, id, sc)| json!({ "name": name, "id": id, "default_scale": sc }))
+        .collect();
     Json(json!({
         "status": if ready { "ok" } else { "draining" },
         "ready": ready,
         "model": state.model_id,
         "aliases": state.model_aliases,
+        "loras": loras,
         "assistant": state.assistant_id,
         "backend": backend_name(),
         "arch": arch_name(state.arch),
@@ -129,9 +137,15 @@ pub async fn ready(State(state): State<AppState>) -> Response {
 
 pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
     let m = &state.metrics;
+    let loras: Vec<Value> = state
+        .loaded_loras
+        .iter()
+        .map(|(name, id, sc)| json!({ "name": name, "id": id, "default_scale": sc }))
+        .collect();
     Json(json!({
         "model": state.model_id,
         "aliases": state.model_aliases,
+        "loras": loras,
         "backend": backend_name(),
         "arch": arch_name(state.arch),
         "spec_mode": state.spec_name,
@@ -150,6 +164,12 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "default_max_tokens": state.default_max_tokens,
         "max_queue": state.max_queue,
         "timeout_secs": state.timeout_secs,
+        "host_kv_cache": {
+            "used_pages": m.host_kv_used_pages.load(Ordering::Relaxed),
+            "max_pages": m.host_kv_max_pages.load(Ordering::Relaxed),
+            "evicted_pages_total": m.host_kv_evicted_pages.load(Ordering::Relaxed),
+            "promoted_pages_total": m.host_kv_promoted_pages.load(Ordering::Relaxed),
+        },
         "peak_rss_bytes": peak_rss_bytes(),
         "uptime_secs": m.uptime_secs(),
     }))
@@ -286,7 +306,7 @@ impl Api<'_> {
     fn rejected(self, rejection: JsonRejection) -> Response {
         let problem = match rejection.status() {
             StatusCode::PAYLOAD_TOO_LARGE => Problem::new(
-                StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "Request exceeds 16 MiB."),
+                StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "Request exceeds maximum payload limit (64 MiB)."),
             StatusCode::UNSUPPORTED_MEDIA_TYPE => Problem::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_content_type", "Set Content-Type to application/json."),
             _ => Problem::new(StatusCode::BAD_REQUEST, "invalid_json", rejection.body_text()),
@@ -295,13 +315,20 @@ impl Api<'_> {
     }
 }
 
+enum GlimmerMediaItem {
+    Image(Vec<u8>),
+    Video(Vec<GlimmerVideoGroup>),
+}
+
 struct Generation {
     prompt: String,
-    images: Vec<Vec<u8>>,
+    images: Vec<GlimmerMediaItem>,
     limit: Option<usize>,
     sampling: SamplingParams,
     stops: Vec<String>,
     chat: bool,
+    lora: (u32, f32),
+    grammar: Option<JsonGrammarSession>,
 }
 
 struct Submitted {
@@ -319,7 +346,7 @@ fn img_sentinel(idx: usize) -> String {
 fn tokenize_prompt_with_glimmer_images(
     state: &AppState,
     prompt: &str,
-    images: Vec<Vec<u8>>,
+    images: Vec<GlimmerMediaItem>,
     prefix_split_byte: Option<usize>,
 ) -> Result<(Vec<u32>, Vec<GlimmerRawImage>, usize), Problem> {
     if prompt_cannot_fit(state, prompt) {
@@ -370,17 +397,24 @@ fn tokenize_prompt_with_glimmer_images(
     let image_start_id = state.tokenizer.token_to_id("<|image_start|>").unwrap_or(200094);
     let patch_id = state.tokenizer.token_to_id("<|patch|>").unwrap_or(200092);
     let image_end_id = state.tokenizer.token_to_id("<|image_end|>").unwrap_or(200095);
+    let vid_start_id = state.tokenizer.token_to_id("<|vid_start|>").unwrap_or(200096);
+    let video_id = state.tokenizer.token_to_id("<|video|>").unwrap_or(200091);
+    let vid_end_id = state.tokenizer.token_to_id("<|vid_end|>").unwrap_or(200097);
+    let vid_sep_id = state
+        .tokenizer
+        .token_to_id("<|vid_frame_separator|>")
+        .unwrap_or(200098);
     let max_img_toks = default_glimmer_max_image_tokens();
 
     let mut spans = Vec::with_capacity(images.len());
     let mut rest = tail_prompt;
-    for (idx, raw_bytes) in images.into_iter().enumerate() {
+    for (idx, item) in images.into_iter().enumerate() {
         let marker = img_sentinel(idx);
         let (before, after) = rest.split_once(&marker).ok_or_else(|| {
             Problem::new(
                 StatusCode::BAD_REQUEST,
                 "tokenize_error",
-                "Internal image placeholder mismatch while formatting chat prompt.",
+                "Internal media placeholder mismatch while formatting chat prompt.",
             )
         })?;
         let add_bos = first_seg && state.tokenizer.add_bos_token();
@@ -392,17 +426,47 @@ fn tokenize_prompt_with_glimmer_images(
                 .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
             toks.extend_from_slice(&seg_toks);
         }
-        let (_, _, _, _, n_merged) = inspect_glimmer_image_tokens(&raw_bytes, max_img_toks)
-            .map_err(|e| Problem::field("messages", "invalid_image", e.to_string()))?;
-        toks.push(image_start_id);
-        let token_offset = toks.len();
-        toks.resize(token_offset + n_merged, patch_id);
-        toks.push(image_end_id);
-        spans.push(GlimmerRawImage {
-            token_offset,
-            n_merged,
-            bytes: std::sync::Arc::new(raw_bytes),
-        });
+        match item {
+            GlimmerMediaItem::Image(raw_bytes) => {
+                let (_, _, _, _, n_merged) = inspect_glimmer_image_tokens(&raw_bytes, max_img_toks)
+                    .map_err(|e| Problem::field("messages", "invalid_image", e.to_string()))?;
+                toks.push(image_start_id);
+                let token_offset = toks.len();
+                toks.resize(token_offset + n_merged, patch_id);
+                toks.push(image_end_id);
+                spans.push(GlimmerRawImage {
+                    token_offset,
+                    n_merged,
+                    bytes: std::sync::Arc::new(raw_bytes),
+                    temporal_pair: None,
+                });
+            }
+            GlimmerMediaItem::Video(groups) => {
+                toks.push(vid_start_id);
+                let n_groups = groups.len();
+                for (g_idx, grp) in groups.into_iter().enumerate() {
+                    let ts_label = format!("Time: {:.1}s", grp.timestamp_sec);
+                    let ts_toks = state
+                        .tokenizer
+                        .encode(&ts_label, false)
+                        .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "tokenize_error", e.to_string()))?;
+                    toks.extend_from_slice(&ts_toks);
+                    let token_offset = toks.len();
+                    toks.resize(token_offset + grp.tokens_per_group, video_id);
+                    toks.push(if g_idx + 1 < n_groups {
+                        vid_sep_id
+                    } else {
+                        vid_end_id
+                    });
+                    spans.push(GlimmerRawImage {
+                        token_offset,
+                        n_merged: grp.tokens_per_group,
+                        bytes: std::sync::Arc::new(Vec::new()),
+                        temporal_pair: Some(grp.pair),
+                    });
+                }
+            }
+        }
         rest = after;
     }
     if !rest.is_empty() || first_seg {
@@ -416,8 +480,98 @@ fn tokenize_prompt_with_glimmer_images(
     Ok((toks, spans, prefix_tok_len))
 }
 
+fn resolve_request_lora(
+    state: &AppState,
+    model_field: Option<&str>,
+    lora_field: Option<&str>,
+    lora_scale_field: Option<f32>,
+) -> Result<(u32, f32), Problem> {
+    if let Some(sc) = lora_scale_field {
+        if !sc.is_finite() || !(-16.0..=16.0).contains(&sc) {
+            return Err(Problem::field(
+                "lora_scale",
+                "invalid_value",
+                "lora_scale must be a finite number between -16.0 and 16.0.",
+            ));
+        }
+    }
+    if let Some(raw_l) = lora_field.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_l.eq_ignore_ascii_case("none") || raw_l.eq_ignore_ascii_case("base") {
+            return Ok((0, 0.0));
+        }
+        if let Some(&(_, lid, def_sc)) = state.loaded_loras.iter().find(|(n, _, _)| n == raw_l) {
+            return Ok((lid, lora_scale_field.unwrap_or(def_sc)));
+        }
+        return Err(Problem::field(
+            "lora",
+            "lora_not_found",
+            format!("Unknown LoRA adapter '{raw_l}'. Check /health or /v1/models for loaded adapters."),
+        ));
+    }
+    if let Some(mname) = model_field.map(str::trim).filter(|s| !s.is_empty()) {
+        if mname != state.model_id {
+            if let Some(&(_, lid, def_sc)) = state.loaded_loras.iter().find(|(n, _, _)| n == mname)
+            {
+                return Ok((lid, lora_scale_field.unwrap_or(def_sc)));
+            }
+        }
+    }
+    Ok((0, 0.0))
+}
+
+fn compile_request_grammar(
+    state: &AppState,
+    rf: Option<&ResponseFormat>,
+    reasoning_active: bool,
+) -> Result<Option<JsonGrammarSession>, Problem> {
+    let Some(format) = rf else {
+        return Ok(None);
+    };
+    let compiled = match format.kind.as_deref() {
+        None | Some("text") => return Ok(None),
+        Some("json_object") => match state.vocab_trie.as_ref() {
+            Some(trie) => trie.any_json_object_schema(),
+            None => std::sync::Arc::new(CompiledJsonSchema::any_json_object()),
+        },
+        Some("json_schema") => {
+            let Some(ref schema_obj) = format.json_schema else {
+                return Err(Problem::field(
+                    "response_format",
+                    "invalid_value",
+                    "json_schema requires a json_schema object.",
+                ));
+            };
+            match state.vocab_trie.as_ref() {
+                Some(trie) => trie
+                    .get_or_compile_schema(schema_obj)
+                    .map_err(|e| Problem::field("response_format", "invalid_json_schema", e))?,
+                None => std::sync::Arc::new(
+                    CompiledJsonSchema::from_response_format_schema(schema_obj)
+                        .map_err(|e| Problem::field("response_format", "invalid_json_schema", e))?,
+                ),
+            }
+        }
+        _ => {
+            return Err(Problem::field(
+                "response_format",
+                "invalid_value",
+                "Use text, json_object or json_schema with a json_schema object.",
+            ));
+        }
+    };
+    let Some(ref trie) = state.vocab_trie else {
+        return Ok(None);
+    };
+    Ok(Some(JsonGrammarSession::new(
+        compiled,
+        std::sync::Arc::clone(trie),
+        &state.tokenizer,
+        reasoning_active,
+    )))
+}
+
 fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
-    let Generation { prompt, images, limit, sampling, stops, chat } = request;
+    let Generation { prompt, images, limit, sampling, stops, chat, lora, grammar } = request;
     if state.greedy_only() && !sampling.is_greedy() {
         return Err(Problem::new(StatusCode::BAD_REQUEST, "unsupported_sampling",
             "Gemma batch mode uses greedy decoding. Set temperature to 0 and omit penalties, or restart with --parallel 1."));
@@ -444,6 +598,8 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
         sampling,
         stop_sequences: stops,
         preserve_special_tags: chat,
+        lora,
+        grammar,
         decision: None,
         tx,
     }, state.max_queue).map_err(|err| match err {
@@ -582,6 +738,8 @@ pub struct ChatCompletionRequest {
     pub enable_thinking: Option<bool>,
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     pub response_format: Option<ResponseFormat>,
+    pub lora: Option<String>,
+    pub lora_scale: Option<f32>,
     pub n: Option<usize>,
 }
 
@@ -606,6 +764,9 @@ pub struct CompletionRequest {
     pub stop: Option<StopParam>,
     pub stream: Option<bool>,
     pub stream_options: Option<StreamOptions>,
+    pub response_format: Option<ResponseFormat>,
+    pub lora: Option<String>,
+    pub lora_scale: Option<f32>,
     pub n: Option<usize>,
 }
 
@@ -647,12 +808,43 @@ pub struct AnthropicMessagesRequest {
     pub top_k: Option<usize>,
     pub stop_sequences: Option<Vec<String>>,
     pub stream: Option<bool>,
+    pub lora: Option<String>,
+    pub lora_scale: Option<f32>,
+}
+
+fn parse_video_options(part: &Value, inner: Option<&Value>) -> GlimmerVideoOptions {
+    let mut opts = GlimmerVideoOptions::default();
+    let get_f64 = |key: &str| -> Option<f64> {
+        inner
+            .and_then(|o| o.get(key))
+            .or_else(|| part.get(key))
+            .and_then(|v| v.as_f64())
+    };
+    let get_u64 = |key: &str| -> Option<u64> {
+        inner
+            .and_then(|o| o.get(key))
+            .or_else(|| part.get(key))
+            .and_then(|v| v.as_u64())
+    };
+    if let Some(fps) = get_f64("fps") {
+        if fps.is_finite() && fps > 0.0 {
+            opts.fps = (fps as f32).clamp(0.1, 30.0);
+        }
+    }
+    if let Some(mf) = get_u64("max_frames") {
+        opts.max_frames = (mf as usize).clamp(2, 256);
+    }
+    if let Some(mt) = get_u64("max_frame_tokens").or_else(|| get_u64("max_video_frame_tokens")) {
+        let cap = (default_glimmer_max_image_tokens() / 4).max(16);
+        opts.max_frame_tokens = (mt as u32).clamp(16, cap);
+    }
+    opts
 }
 
 fn extract_text_and_glimmer_images(
     val: Option<&Value>,
     allow_images: bool,
-    images_out: &mut Vec<Vec<u8>>,
+    images_out: &mut Vec<GlimmerMediaItem>,
 ) -> Result<String, Problem> {
     match val {
         None | Some(Value::Null) => Ok(String::new()),
@@ -676,7 +868,67 @@ fn extract_text_and_glimmer_images(
                     let bytes = decode_data_url_image(url)
                         .map_err(|e| Problem::field("messages", "invalid_image_url", e.to_string()))?;
                     let idx = images_out.len();
-                    images_out.push(bytes);
+                    images_out.push(GlimmerMediaItem::Image(bytes));
+                    out.push_str(&img_sentinel(idx));
+                } else if allow_images
+                    && matches!(
+                        p.get("type").and_then(|v| v.as_str()),
+                        Some("video_url" | "video")
+                    )
+                {
+                    let key = if p.get("type").and_then(|v| v.as_str()) == Some("video") {
+                        "video"
+                    } else {
+                        "video_url"
+                    };
+                    let inner = p.get(key);
+                    let url = inner
+                        .and_then(|vu| vu.as_str().or_else(|| vu.get("url").and_then(|u| u.as_str())))
+                        .ok_or_else(|| {
+                            Problem::field("messages", "invalid_video_url", "video_url requires a url string.")
+                        })?;
+                    let vopts = parse_video_options(p, inner);
+                    let (mime, bytes) = decode_data_url_video(url)
+                        .map_err(|e| Problem::field("messages", "invalid_video_url", e.to_string()))?;
+                    let groups = decode_glimmer_video_groups(&mime, &bytes, vopts)
+                        .map_err(|e| Problem::field("messages", "invalid_video", e.to_string()))?;
+                    let idx = images_out.len();
+                    images_out.push(GlimmerMediaItem::Video(groups));
+                    out.push_str(&img_sentinel(idx));
+                } else if allow_images
+                    && p.get("type").and_then(|v| v.as_str()) == Some("video_frames")
+                {
+                    let arr = p
+                        .get("frames")
+                        .and_then(|f| f.as_array())
+                        .filter(|a| !a.is_empty())
+                        .ok_or_else(|| {
+                            Problem::field(
+                                "messages",
+                                "invalid_video_frames",
+                                "video_frames requires a non-empty `frames` array of data:image/*;base64 URLs.",
+                            )
+                        })?;
+                    let mut decoded_frames: Vec<Vec<u8>> = Vec::with_capacity(arr.len());
+                    for (fi, fv) in arr.iter().enumerate() {
+                        let furl = fv.as_str().ok_or_else(|| {
+                            Problem::field(
+                                "messages",
+                                "invalid_video_frames",
+                                format!("video_frames.frames[{fi}] must be a string."),
+                            )
+                        })?;
+                        let fb = decode_data_url_image(furl).map_err(|e| {
+                            Problem::field("messages", "invalid_video_frames", e.to_string())
+                        })?;
+                        decoded_frames.push(fb);
+                    }
+                    let refs: Vec<&[u8]> = decoded_frames.iter().map(|v| v.as_slice()).collect();
+                    let vopts = parse_video_options(p, None);
+                    let groups = decode_glimmer_video_frames_groups(&refs, vopts)
+                        .map_err(|e| Problem::field("messages", "invalid_video_frames", e.to_string()))?;
+                    let idx = images_out.len();
+                    images_out.push(GlimmerMediaItem::Video(groups));
                     out.push_str(&img_sentinel(idx));
                 }
             }
@@ -983,6 +1235,15 @@ pub async fn chat_completions(
             return api.error(problem);
         }
     }
+    let lora_sel = match resolve_request_lora(
+        &state,
+        req.model.as_deref(),
+        req.lora.as_deref(),
+        req.lora_scale,
+    ) {
+        Ok(v) => v,
+        Err(problem) => return api.error(problem),
+    };
     if req.n.unwrap_or(1) != 1 {
         return api.error(Problem::field("n", "unsupported_n", "Only n=1 is supported."));
     }
@@ -1026,7 +1287,7 @@ pub async fn chat_completions(
         resolve_openai_tools_and_choice(req.tools, req.tool_choice.as_ref());
     let json_instruction = resolve_response_format_instruction(req.response_format.as_ref());
 
-    let mut raw_images: Vec<Vec<u8>> = Vec::new();
+    let mut raw_images: Vec<GlimmerMediaItem> = Vec::new();
     let allow_images = state.arch == ModelArch::Glimmer;
     let mut rich_messages: Vec<RichChatMessage> = Vec::with_capacity(req.messages.len());
     for m in req.messages {
@@ -1070,18 +1331,55 @@ pub async fn chat_completions(
         .reasoning_effort
         .as_deref()
         .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.reasoning_effort.as_deref()));
+    let explicit_thinking = raw_effort_name.is_some()
+        || req.enable_thinking.is_some()
+        || req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.enable_thinking)
+            .is_some();
+    let grammar_reasoning_active = match state.arch {
+        // Glimmer chat prompts end with `<|start|>assistant` and always open a `to=...<|message|>` recipient header.
+        ModelArch::Glimmer => true,
+        _ => effort.is_enabled(),
+    };
+    let grammar = match compile_request_grammar(
+        &state,
+        req.response_format.as_ref(),
+        grammar_reasoning_active,
+    ) {
+        Ok(g) => g,
+        Err(problem) => return api.error(problem),
+    };
     let prompt_text = if state.arch == ModelArch::Glimmer {
-        let simple: Vec<ChatMessage> = rich_messages
+        let mut simple: Vec<ChatMessage> = rich_messages
             .iter()
             .map(|m| ChatMessage::new(m.role, m.content.clone()))
             .collect();
-        let strength = raw_effort_name
-            .and_then(loopy_gguf::glimmer_reasoning_strength)
-            .unwrap_or(match effort {
-                ReasoningEffort::Off | ReasoningEffort::Low => 8,
-                ReasoningEffort::High => 256,
-                ReasoningEffort::XHigh => 512,
-            });
+        if let Some(ref ji) = opts.json_instruction {
+            if simple
+                .first()
+                .is_some_and(|m| matches!(m.role, ChatRole::System | ChatRole::Developer))
+            {
+                if !simple[0].content.is_empty() {
+                    simple[0].content.push_str("\n\n");
+                }
+                simple[0].content.push_str(ji);
+            } else {
+                simple.insert(0, ChatMessage::new(ChatRole::System, ji.clone()));
+            }
+        }
+        let strength = if opts.json_instruction.is_some() && !explicit_thinking {
+            8
+        } else {
+            raw_effort_name
+                .and_then(loopy_gguf::glimmer_reasoning_strength)
+                .unwrap_or(match effort {
+                    ReasoningEffort::Off | ReasoningEffort::Low => 8,
+                    ReasoningEffort::High => 256,
+                    ReasoningEffort::XHigh => 512,
+                })
+        };
         loopy_gguf::format_glimmer_chat_with(
             &simple,
             loopy_gguf::ChatFormatOptions::default(),
@@ -1098,6 +1396,8 @@ pub async fn chat_completions(
         sampling,
         stops,
         chat: true,
+        lora: lora_sel,
+        grammar,
     });
     let Submitted { rx, .. } = match submitted {
         Ok(job) => job,
@@ -1516,6 +1816,15 @@ pub async fn completions(
             return api.error(problem);
         }
     }
+    let lora_sel = match resolve_request_lora(
+        &state,
+        req.model.as_deref(),
+        req.lora.as_deref(),
+        req.lora_scale,
+    ) {
+        Ok(v) => v,
+        Err(problem) => return api.error(problem),
+    };
     if req.n.unwrap_or(1) != 1 {
         return api.error(Problem::field("n", "unsupported_n", "Only n=1 is supported."));
     }
@@ -1559,6 +1868,10 @@ pub async fn completions(
         Ok(params) => params,
         Err(problem) => return api.error(problem),
     };
+    let grammar = match compile_request_grammar(&state, req.response_format.as_ref(), false) {
+        Ok(g) => g,
+        Err(problem) => return api.error(problem),
+    };
 
     let submitted = submit(&state, Generation {
         prompt: raw_prompt,
@@ -1567,6 +1880,8 @@ pub async fn completions(
         sampling,
         stops,
         chat: false,
+        lora: lora_sel,
+        grammar,
     });
     let Submitted { mut rx, .. } = match submitted {
         Ok(job) => job,
@@ -1769,6 +2084,15 @@ pub async fn anthropic_messages(
             return api.error(problem);
         }
     }
+    let lora_sel = match resolve_request_lora(
+        &state,
+        req.model.as_deref(),
+        req.lora.as_deref(),
+        req.lora_scale,
+    ) {
+        Ok(v) => v,
+        Err(problem) => return api.error(problem),
+    };
     if req.messages.is_empty() {
         return api.error(Problem::field("messages", "empty_messages", "messages cannot be empty."));
     }
@@ -1863,6 +2187,8 @@ pub async fn anthropic_messages(
         sampling,
         stops,
         chat: true,
+        lora: lora_sel,
+        grammar: None,
     });
     let Submitted { rx, prompt_len } = match submitted {
         Ok(job) => job,
@@ -2254,6 +2580,9 @@ pub struct DecideRequest {
     pub cascade_min_label_mass: Option<f32>,
     /// Maximum tokens generated during System-2 reasoning + verdict when cascade triggers (default `192`).
     pub cascade_max_tokens: Option<usize>,
+    /// Optional hot-swappable LoRA adapter name + scale override for this decision request.
+    pub lora: Option<String>,
+    pub lora_scale: Option<f32>,
 }
 
 pub async fn decide_endpoint(
@@ -2270,6 +2599,15 @@ pub async fn decide_endpoint(
             return api.error(problem);
         }
     }
+    let lora_sel = match resolve_request_lora(
+        &state,
+        req.model.as_deref(),
+        req.lora.as_deref(),
+        req.lora_scale,
+    ) {
+        Ok(v) => v,
+        Err(problem) => return api.error(problem),
+    };
     if req.labels.len() < 2 || req.labels.len() > DECIDE_MAX_LABELS {
         return api.error(Problem::field(
             "labels",
@@ -2392,7 +2730,7 @@ pub async fn decide_endpoint(
         cand_counts[k] = cnt as u32;
     }
 
-    let mut raw_images: Vec<Vec<u8>> = Vec::new();
+    let mut raw_images: Vec<GlimmerMediaItem> = Vec::new();
     let mut simple_msgs: Vec<ChatMessage> = Vec::new();
     if let Some(ref pol) = req.system_policy {
         let p = pol.trim();
@@ -2553,6 +2891,8 @@ pub async fn decide_endpoint(
         sampling: SamplingParams::default(),
         stop_sequences: Vec::new(),
         preserve_special_tags: true,
+        lora: lora_sel,
+        grammar: None,
         decision: Some(DecisionJobSpec {
             labels: clean_labels.clone(),
             cand_counts,

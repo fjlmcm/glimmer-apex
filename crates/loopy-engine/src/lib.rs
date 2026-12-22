@@ -78,13 +78,14 @@ pub use weights::{
 #[cfg(not(target_os = "macos"))]
 pub use cuda::{
     dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
-    generate_qwen4_dflash2, glimmer_draft_tree, glimmer_lookup_continuation, warmup_dspark,
+    generate_qwen4_dflash2, glimmer_draft_tree, glimmer_lookup_continuation,
+    parse_glimmer_lora_spec, warmup_dspark,
     warmup_qwen4_dflash2, AssistantWeights, BatchEngineConfig, BatchGemma4Engine,
     BatchInkling2Engine, BatchQwen4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput,
     BatchedKvCache, CudaDSparkDrafter, CudaGlimmerEngine, CudaGlimmerVision, CudaInkling2Engine,
     CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, EngineConfig,
     ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerCudaOptions,
-    GlimmerDecideSlotInput, GlimmerRunStats,
+    GlimmerDecideSlotInput, GlimmerLoraSpec, GlimmerRunStats,
     Inkling2RepackMode, Inkling2Weights, KvCache, LoadOptions, ModelWeights, PrefillOutput,
     Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, Qwen4Weights, SamplingMode,
     UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX, DEFAULT_SWA_SLACK,
@@ -93,10 +94,12 @@ pub use cuda::{
 
 pub use error::{EngineError, Result};
 pub use glimmer_mm::{
-    decode_data_url_image, decode_glimmer_rgb, decode_glimmer_rgb_batch,
+    decode_data_url_image, decode_data_url_video, decode_glimmer_rgb, decode_glimmer_rgb_batch,
+    decode_glimmer_video_frames_groups, decode_glimmer_video_groups,
     default_glimmer_max_image_tokens, inspect_glimmer_image_tokens, prepare_glimmer_image,
     smart_resize, sparse_window_permutation, GlimmerDecodedRgb, GlimmerImageSpan,
-    GlimmerPreparedImage, GlimmerRawImage,
+    GlimmerPreparedImage, GlimmerRawImage, GlimmerTemporalPair, GlimmerVideoGroup,
+    GlimmerVideoOptions,
 };
 pub use profiler::{EngineProfile, StageProfile};
 pub use speculative::{

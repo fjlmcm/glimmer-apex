@@ -13,6 +13,10 @@ use crate::error::{EngineError, Result};
 
 pub const GLIMMER_PATCH_SIZE: u32 = 14;
 pub const GLIMMER_MERGE_SIZE: u32 = 2;
+pub const GLIMMER_VIDEO_POOL_FACTOR: u32 = 2; // sqrt(video_compression_ratio = 4)
+pub const GLIMMER_DEFAULT_VIDEO_FPS: f32 = 2.0;
+pub const GLIMMER_DEFAULT_MAX_VIDEO_FRAME_TOKENS: u32 = 256;
+pub const GLIMMER_DEFAULT_MAX_VIDEO_FRAMES: usize = 64; // 32 temporal pairs = 32s @ 2 fps
 pub const GLIMMER_POS_GRID: u32 = 32;
 pub const GLIMMER_MAX_IMAGE_TOKENS: u32 = 4096;
 pub const GLIMMER_MAX_PATCHES: u32 =
@@ -43,15 +47,70 @@ pub fn default_glimmer_max_image_tokens() -> u32 {
     }
 }
 
-/// Raw (unencoded) image span attached to a tokenized prompt before GPU ViT encoding.
+/// Pre-decoded temporal RGB8 frame pair `(t=0, t=1)` for a Muse Glimmer 1.5 video group
+/// (`temporal_patch_size = 2`, `pool_factor = 2`).
+#[derive(Clone, Debug)]
+pub struct GlimmerTemporalPair {
+    pub rgb_t0: Vec<u8>,
+    pub rgb_t1: Vec<u8>,
+    pub orig_h: u32,
+    pub orig_w: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub n_patches: u32,
+    pub pool_factor: u32,
+}
+
+/// One sampled 2-frame temporal group of a video with its official `Time: X.Xs` timestamp.
+#[derive(Clone, Debug)]
+pub struct GlimmerVideoGroup {
+    pub timestamp_sec: f32,
+    pub tokens_per_group: usize,
+    pub pair: Arc<GlimmerTemporalPair>,
+}
+
+/// Options controlling video frame sampling and spatial token budget.
+#[derive(Clone, Copy, Debug)]
+pub struct GlimmerVideoOptions {
+    pub fps: f32,
+    pub max_frames: usize,
+    pub max_frame_tokens: u32,
+}
+
+impl Default for GlimmerVideoOptions {
+    fn default() -> Self {
+        let max_frames = std::env::var("LOOPY_GLIMMER_MAX_VIDEO_FRAMES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(GLIMMER_DEFAULT_MAX_VIDEO_FRAMES)
+            .clamp(2, 256);
+        let hard_cap = (default_glimmer_max_image_tokens()
+            / (GLIMMER_VIDEO_POOL_FACTOR * GLIMMER_VIDEO_POOL_FACTOR))
+            .max(16);
+        let max_frame_tokens = std::env::var("LOOPY_GLIMMER_MAX_VIDEO_FRAME_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(GLIMMER_DEFAULT_MAX_VIDEO_FRAME_TOKENS)
+            .clamp(16, hard_cap);
+        Self {
+            fps: GLIMMER_DEFAULT_VIDEO_FPS,
+            max_frames,
+            max_frame_tokens,
+        }
+    }
+}
+
+/// Raw (unencoded) image or video temporal-group span attached to a tokenized prompt before GPU ViT encoding.
 #[derive(Clone, Debug)]
 pub struct GlimmerRawImage {
-    /// Index in `prompt_tokens` where the `n_merged` `<|patch|>` (`200092`) tokens start.
+    /// Index in `prompt_tokens` where the `n_merged` `<|patch|>` (`200092`) or `<|video|>` (`200091`) tokens start.
     pub token_offset: usize,
-    /// Number of merged vision tokens (`(grid_h / 2) * (grid_w / 2)`).
+    /// Number of merged vision tokens (`(grid_h / (2 * pf)) * (grid_w / (2 * pf))`).
     pub n_merged: usize,
-    /// Original compressed image bytes (PNG / JPEG / WebP / GIF / BMP).
+    /// Original compressed image bytes (PNG / JPEG / WebP / GIF / BMP) when `temporal_pair` is `None`.
     pub bytes: Arc<Vec<u8>>,
+    /// Optional pre-decoded temporal RGB8 pair for video temporal groups (`temporal_patch_size = 2`).
+    pub temporal_pair: Option<Arc<GlimmerTemporalPair>>,
 }
 
 /// GPU-encoded image embedding span (`[n_tokens * llm_dim]` F32, already `perception_emb_norm`ed).
@@ -191,6 +250,407 @@ pub fn decode_data_url_image(url: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(&cleaned)
         .map_err(|e| EngineError::InvalidArgument(format!("invalid base64 image payload: {e}")))
+}
+
+/// Decodes a `data:video/*;base64,...` or `data:image/gif;base64,...` URL (or `file://` path when
+/// `LOOPY_ALLOW_LOCAL_MEDIA=1`) into `(mime_or_ext, raw_video_bytes)`.
+pub fn decode_data_url_video(url: &str) -> Result<(String, Vec<u8>)> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, b64) = rest.split_once(',').ok_or_else(|| {
+            EngineError::InvalidArgument("malformed data:video URL (missing comma)".into())
+        })?;
+        let meta_lower = meta.to_ascii_lowercase();
+        if (!meta_lower.starts_with("video/") && !meta_lower.starts_with("image/gif"))
+            || !meta_lower.ends_with(";base64")
+        {
+            return Err(EngineError::InvalidArgument(format!(
+                "unsupported video data URL header 'data:{meta}' (expected data:video/*;base64,... or data:image/gif;base64,...)"
+            )));
+        }
+        let mime = meta_lower.trim_end_matches(";base64").to_string();
+        let cleaned: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|e| EngineError::InvalidArgument(format!("invalid base64 video payload: {e}")))?;
+        return Ok((mime, bytes));
+    }
+    let allow_local = std::env::var("LOOPY_ALLOW_LOCAL_MEDIA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    if allow_local {
+        let path_str = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+        let bytes = std::fs::read(path_str).map_err(|e| {
+            EngineError::InvalidArgument(format!("failed to read local video '{path_str}': {e}"))
+        })?;
+        let ext = std::path::Path::new(path_str)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
+        return Ok((format!("video/{ext}"), bytes));
+    }
+    Err(EngineError::InvalidArgument(
+        "video_url must be a base64 data URL (data:video/<ext>;base64,... or data:image/gif;base64,...)".into(),
+    ))
+}
+
+fn parse_ppm_stream(mut buf: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>> {
+    fn next_token<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+        loop {
+            while let Some(&c) = b.first() {
+                if c.is_ascii_whitespace() {
+                    *b = &b[1..];
+                } else {
+                    break;
+                }
+            }
+            if b.first() == Some(&b'#') {
+                while let Some(&c) = b.first() {
+                    *b = &b[1..];
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if b.is_empty() {
+            return None;
+        }
+        let mut end = 0usize;
+        while end < b.len() && !b[end].is_ascii_whitespace() && b[end] != b'#' {
+            end += 1;
+        }
+        let tok = &b[..end];
+        *b = &b[end..];
+        Some(tok)
+    }
+
+    let mut frames = Vec::new();
+    while let Some(magic) = next_token(&mut buf) {
+        if magic != b"P6" {
+            return Err(EngineError::InvalidArgument(format!(
+                "unexpected PPM frame header {:?} from ffmpeg",
+                String::from_utf8_lossy(magic)
+            )));
+        }
+        let w_tok = next_token(&mut buf)
+            .ok_or_else(|| EngineError::InvalidArgument("truncated PPM width".into()))?;
+        let h_tok = next_token(&mut buf)
+            .ok_or_else(|| EngineError::InvalidArgument("truncated PPM height".into()))?;
+        let max_tok = next_token(&mut buf)
+            .ok_or_else(|| EngineError::InvalidArgument("truncated PPM maxval".into()))?;
+        let w: u32 = std::str::from_utf8(w_tok)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| EngineError::InvalidArgument("invalid PPM width".into()))?;
+        let h: u32 = std::str::from_utf8(h_tok)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| EngineError::InvalidArgument("invalid PPM height".into()))?;
+        let maxv: u32 = std::str::from_utf8(max_tok)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if maxv != 255 || w == 0 || h == 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "unsupported PPM dimensions {w}x{h} maxval={maxv}"
+            )));
+        }
+        // Exactly one whitespace byte follows `255` before binary RGB24 data.
+        if buf.is_empty() || !buf[0].is_ascii_whitespace() {
+            return Err(EngineError::InvalidArgument(
+                "missing whitespace separator before PPM raster".into(),
+            ));
+        }
+        buf = &buf[1..];
+        let n_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| EngineError::InvalidArgument("PPM frame size overflow".into()))?;
+        if buf.len() < n_bytes {
+            return Err(EngineError::InvalidArgument(
+                "truncated PPM RGB24 payload from ffmpeg".into(),
+            ));
+        }
+        frames.push((w, h, buf[..n_bytes].to_vec()));
+        buf = &buf[n_bytes..];
+    }
+    Ok(frames)
+}
+
+fn build_video_groups_from_timed_rgb(
+    mut frames: Vec<(f32, u32, u32, Vec<u8>)>,
+    opts: GlimmerVideoOptions,
+) -> Result<Vec<GlimmerVideoGroup>> {
+    if frames.is_empty() {
+        return Err(EngineError::InvalidArgument(
+            "video contained zero decodable frames".into(),
+        ));
+    }
+    let max_even = (opts.max_frames.max(2) / 2) * 2;
+    if frames.len() > max_even {
+        let total = frames.len();
+        let mut subsampled = Vec::with_capacity(max_even);
+        for i in 0..max_even {
+            let idx = (i * (total - 1)) / (max_even - 1);
+            subsampled.push(frames[idx].clone());
+        }
+        frames = subsampled;
+    }
+    // Official MuseGlimmerVideoProcessor: pad odd frame counts by repeating the last frame (`temporal_patch_size = 2`).
+    if frames.len() % 2 != 0 {
+        let last = frames.last().expect("non-empty").clone();
+        frames.push(last);
+    }
+
+    let (base_w, base_h) = (frames[0].1, frames[0].2);
+    if base_w == 0 || base_h == 0 {
+        return Err(EngineError::InvalidArgument(
+            "video frame has zero width or height".into(),
+        ));
+    }
+    // Ensure all frames match `(base_w, base_h)` if a caller passed heterogeneous `video_frames`.
+    for f in &mut frames {
+        if f.1 != base_w || f.2 != base_h {
+            if let Some(rgb_img) = image::RgbImage::from_raw(f.1, f.2, std::mem::take(&mut f.3)) {
+                let resized =
+                    image::imageops::resize(&rgb_img, base_w, base_h, FilterType::Triangle);
+                f.1 = base_w;
+                f.2 = base_h;
+                f.3 = resized.into_raw();
+            } else {
+                return Err(EngineError::InvalidArgument(
+                    "corrupt RGB buffer in heterogeneous video frames".into(),
+                ));
+            }
+        }
+    }
+
+    // Official spatial factor for video: `patch_size * merge_size * pool_factor = 14 * 2 * 2 = 56`.
+    // Note: `max_frame_tokens` is the post-pool/post-merge token budget per temporal group (`tokens_per_group`).
+    let factor = GLIMMER_PATCH_SIZE * GLIMMER_MERGE_SIZE * GLIMMER_VIDEO_POOL_FACTOR; // 56
+    let (target_h, target_w) =
+        smart_resize(base_h, base_w, factor, opts.max_frame_tokens.max(4));
+    let grid_h = target_h / GLIMMER_PATCH_SIZE;
+    let grid_w = target_w / GLIMMER_PATCH_SIZE;
+    let n_patches = grid_h * grid_w;
+    let denom = GLIMMER_MERGE_SIZE * GLIMMER_VIDEO_POOL_FACTOR; // 4
+    let tokens_per_group = ((grid_h / denom) * (grid_w / denom)) as usize;
+
+    let n_groups = frames.len() / 2;
+    let mut groups = Vec::with_capacity(n_groups);
+    let mut iter = frames.into_iter();
+    while let (Some((ts0, _, _, rgb0)), Some((_, _, _, rgb1))) = (iter.next(), iter.next()) {
+        groups.push(GlimmerVideoGroup {
+            timestamp_sec: ts0.max(0.0),
+            tokens_per_group,
+            pair: Arc::new(GlimmerTemporalPair {
+                rgb_t0: rgb0,
+                rgb_t1: rgb1,
+                orig_h: base_h,
+                orig_w: base_w,
+                grid_h,
+                grid_w,
+                n_patches,
+                pool_factor: GLIMMER_VIDEO_POOL_FACTOR,
+            }),
+        });
+    }
+    Ok(groups)
+}
+
+fn decode_gif_video_groups(
+    gif_bytes: &[u8],
+    opts: GlimmerVideoOptions,
+) -> Result<Vec<GlimmerVideoGroup>> {
+    use image::AnimationDecoder as _;
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(gif_bytes))
+        .map_err(|e| EngineError::InvalidArgument(format!("failed to decode GIF video: {e}")))?;
+    let raw_frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| EngineError::InvalidArgument(format!("failed to decode GIF frames: {e}")))?;
+    if raw_frames.is_empty() {
+        return Err(EngineError::InvalidArgument("GIF contains zero frames".into()));
+    }
+    let fps = opts.fps.clamp(0.1, 30.0);
+    let step_sec = 1.0f32 / fps;
+    let extract_cap = (opts.max_frames.max(2) * 4).min(512);
+    let mut timed: Vec<(f32, u32, u32, Vec<u8>)> = Vec::new();
+    let mut t_cur = 0.0f32;
+    let mut next_sample = 0.0f32;
+    for rf in &raw_frames {
+        let (num, den) = rf.delay().numer_denom_ms();
+        let dur_sec = if den > 0 && num > 0 {
+            (num as f32 / den as f32) / 1000.0
+        } else {
+            step_sec
+        }
+        .max(0.02);
+        let rgba = rf.buffer();
+        let (w, h) = (rgba.width(), rgba.height());
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in rgba.pixels() {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        while next_sample < t_cur + dur_sec - 1e-5 && timed.len() < extract_cap {
+            timed.push((next_sample, w, h, rgb.clone()));
+            next_sample += step_sec;
+        }
+        t_cur += dur_sec;
+    }
+    if timed.is_empty() {
+        let rgba = raw_frames[0].buffer();
+        let (w, h) = (rgba.width(), rgba.height());
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in rgba.pixels() {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        timed.push((0.0, w, h, rgb));
+    }
+    build_video_groups_from_timed_rgb(timed, opts)
+}
+
+/// Decodes a video container (MP4 / WebM / MOV / AVI / MKV via single-pass `ffmpeg` pipe, or pure-Rust
+/// animated GIF) into sampled 2-frame temporal groups ready for GPU ViT encoding.
+pub fn decode_glimmer_video_groups(
+    mime: &str,
+    video_bytes: &[u8],
+    opts: GlimmerVideoOptions,
+) -> Result<Vec<GlimmerVideoGroup>> {
+    if video_bytes.is_empty() {
+        return Err(EngineError::InvalidArgument("empty video payload".into()));
+    }
+    if mime.contains("gif") || video_bytes.starts_with(b"GIF87a") || video_bytes.starts_with(b"GIF89a")
+    {
+        return decode_gif_video_groups(video_bytes, opts);
+    }
+
+    let ext = mime
+        .rsplit('/')
+        .next()
+        .unwrap_or("mp4")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let ext = if ext.is_empty() { "mp4" } else { ext.as_str() };
+
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let shm_dir = std::path::Path::new("/dev/shm");
+    let base_dir = if shm_dir.is_dir() {
+        shm_dir.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    let tmp_path = base_dir.join(format!("loopy_glm_vid_{pid}_{seq}.{ext}"));
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TempFileGuard(tmp_path.clone());
+    std::fs::write(&tmp_path, video_bytes).map_err(|e| {
+        EngineError::InvalidArgument(format!("failed to stage temporary video buffer: {e}"))
+    })?;
+
+    let fps = opts.fps.clamp(0.1, 30.0);
+    // Extract up to 4x `max_frames` (capped at 512) at `fps`, then uniformly subsample if needed
+    // so long videos span their full duration with exact real-world `Time: X.Xs` timestamps.
+    let extract_cap = (opts.max_frames.max(2) * 4).min(512);
+    let ffmpeg_bin = std::env::var("LOOPY_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    // Cap decoder/filter threads to 2/1 and disable audio/subtitle/data demuxing (`-an -sn -dn`):
+    // on high-core-count servers (e.g. 128-208 vCPUs), default `-threads 0` spawns 64+ pthreads
+    // per ffmpeg subprocess (~850 ms pthread/NUMA overhead and mmap_lock serialization under concurrency).
+    let output = std::process::Command::new(&ffmpeg_bin)
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
+            "-i",
+        ])
+        .arg(&tmp_path)
+        .args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-threads",
+            "2",
+            "-vf",
+            &format!("fps={fps:.4}"),
+            "-frames:v",
+            &extract_cap.to_string(),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "ppm",
+            "-",
+        ])
+        .output()
+        .map_err(|e| {
+            EngineError::Unsupported(format!(
+                "failed to invoke '{ffmpeg_bin}' to decode video container ({mime}): {e}"
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(EngineError::InvalidArgument(format!(
+            "ffmpeg failed to decode video ({mime}): {}",
+            stderr.trim()
+        )));
+    }
+    let ppm_frames = parse_ppm_stream(&output.stdout)?;
+    if ppm_frames.is_empty() {
+        return Err(EngineError::InvalidArgument(
+            "ffmpeg produced zero video frames (video may be too short or corrupt)".into(),
+        ));
+    }
+    let timed: Vec<(f32, u32, u32, Vec<u8>)> = ppm_frames
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (w, h, rgb))| (idx as f32 / fps, w, h, rgb))
+        .collect();
+    build_video_groups_from_timed_rgb(timed, opts)
+}
+
+/// Builds video temporal groups directly from an ordered slice of encoded image frames (PNG/JPEG/WebP).
+pub fn decode_glimmer_video_frames_groups(
+    frame_payloads: &[&[u8]],
+    opts: GlimmerVideoOptions,
+) -> Result<Vec<GlimmerVideoGroup>> {
+    if frame_payloads.is_empty() {
+        return Err(EngineError::InvalidArgument(
+            "video_frames requires at least one image frame".into(),
+        ));
+    }
+    let fps = opts.fps.clamp(0.1, 30.0);
+    let mut timed = Vec::with_capacity(frame_payloads.len());
+    for (idx, &bytes) in frame_payloads.iter().enumerate() {
+        let img = image::load_from_memory(bytes).map_err(|e| {
+            EngineError::InvalidArgument(format!("failed to decode video_frames[{idx}]: {e}"))
+        })?;
+        let (w, h) = (img.width(), img.height());
+        timed.push((idx as f32 / fps, w, h, img.into_rgb8().into_raw()));
+    }
+    build_video_groups_from_timed_rgb(timed, opts)
 }
 
 /// Exact port of `_smart_resize(height, width, factor, max_tokens)` from `muse_glimmer.py`.
@@ -479,5 +939,97 @@ mod tests {
         assert_eq!(gh % 2, 0);
         assert_eq!(gw % 2, 0);
         assert_eq!(n_merged, ((gh / 2) * (gw / 2)) as usize);
+    }
+
+    #[test]
+    fn video_frames_temporal_pairing_and_gif_roundtrip() {
+        let mut frames_png = Vec::new();
+        for i in 0..5u8 {
+            let mut img = image::RgbImage::new(320, 180);
+            for p in img.pixels_mut() {
+                *p = image::Rgb([i * 40, 100, 200 - i * 20]);
+            }
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            frames_png.push(buf);
+        }
+        let refs: Vec<&[u8]> = frames_png.iter().map(|v| v.as_slice()).collect();
+        let vopts = GlimmerVideoOptions {
+            fps: 2.0,
+            max_frames: 16,
+            max_frame_tokens: 256,
+        };
+        let groups = decode_glimmer_video_frames_groups(&refs, vopts).unwrap();
+        // 5 frames padded to 6 -> 3 temporal pairs at 0.0s, 1.0s, 2.0s.
+        assert_eq!(groups.len(), 3);
+        assert!((groups[0].timestamp_sec - 0.0).abs() < 1e-4);
+        assert!((groups[1].timestamp_sec - 1.0).abs() < 1e-4);
+        assert!((groups[2].timestamp_sec - 2.0).abs() < 1e-4);
+        for g in &groups {
+            assert_eq!(g.pair.pool_factor, 2);
+            assert_eq!(g.pair.grid_h % 4, 0);
+            assert_eq!(g.pair.grid_w % 4, 0);
+            assert!(g.tokens_per_group <= 256);
+            assert_eq!(
+                g.tokens_per_group,
+                ((g.pair.grid_h / 4) * (g.pair.grid_w / 4)) as usize
+            );
+        }
+
+        // Animated GIF pure-Rust decode roundtrip
+        let mut gif_bytes = Vec::new();
+        {
+            use image::codecs::gif::{GifEncoder, Repeat};
+            use image::{Delay, Frame, RgbaImage};
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            for i in 0..4u8 {
+                let mut rgba = RgbaImage::new(112, 112);
+                for px in rgba.pixels_mut() {
+                    *px = image::Rgba([i * 60, 40, 220, 255]);
+                }
+                let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(500, 1));
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let url = format!(
+            "data:image/gif;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&gif_bytes)
+        );
+        let (mime, raw_vid) = decode_data_url_video(&url).unwrap();
+        let gif_groups = decode_glimmer_video_groups(&mime, &raw_vid, vopts).unwrap();
+        assert_eq!(gif_groups.len(), 2);
+        assert!((gif_groups[0].timestamp_sec - 0.0).abs() < 1e-3);
+        assert!((gif_groups[1].timestamp_sec - 1.0).abs() < 1e-3);
+
+        // Held-duration 2-frame GIF (1000ms + 1000ms, e.g. Pillow deduplicated frames) at 2.0 fps
+        // must expand to 4 sampled ticks -> 2 pure temporal groups without cross-scene bleeding.
+        let mut held_gif = Vec::new();
+        {
+            use image::codecs::gif::{GifEncoder, Repeat};
+            use image::{Delay, Frame, RgbaImage};
+            let mut enc = GifEncoder::new(&mut held_gif);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            for c in [10u8, 240u8] {
+                let mut rgba = RgbaImage::new(112, 112);
+                for px in rgba.pixels_mut() {
+                    *px = image::Rgba([c, 20, 30, 255]);
+                }
+                enc.encode_frame(Frame::from_parts(
+                    rgba,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(1000, 1),
+                ))
+                .unwrap();
+            }
+        }
+        let held_groups = decode_glimmer_video_groups("image/gif", &held_gif, vopts).unwrap();
+        assert_eq!(held_groups.len(), 2);
+        assert_eq!(held_groups[0].pair.rgb_t0[0], 10);
+        assert_eq!(held_groups[0].pair.rgb_t1[0], 10);
+        assert_eq!(held_groups[1].pair.rgb_t0[0], 240);
+        assert_eq!(held_groups[1].pair.rgb_t1[0], 240);
     }
 }

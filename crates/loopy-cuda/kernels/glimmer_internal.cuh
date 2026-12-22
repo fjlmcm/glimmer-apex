@@ -22,6 +22,7 @@ struct GlmStep {
     uint32_t batch_mode;           // 0 = single-slot pass, 1 = multi-slot batched pass
     uint32_t has_embd_override;    // 1 = override masked token rows from embd_override
     uint32_t has_sampling;         // 1 = per-head-token GPU stochastic sampling enabled
+    uint32_t has_logit_mask;       // 1 = per-head-token GPU vocabulary bitmask active
     uint32_t n_fa2_tiles;          // >0 = ragged multi-slot 16-query FlashAttention-2 tile count
     uint32_t tok_slot[GLM_MAX_TOK];
     uint32_t tok_pos[GLM_MAX_TOK];
@@ -33,6 +34,11 @@ struct GlmStep {
     float sample_min_p[GLM_MAX_TOK];
     uint32_t sample_top_k[GLM_MAX_TOK];
     float sample_u[GLM_MAX_TOK];
+    int32_t mask_row[GLM_MAX_TOK];     // -1 = unconstrained, 0..GLM_MAX_TOK-1 = row in c->logit_masks
+    uint16_t tok_lora_id[GLM_MAX_TOK]; // 0 = base model, 1..GLM_MAX_LORAS = adapter ID for token t
+    uint16_t head_lora_id[GLM_MAX_TOK];// 0 = base model, 1..GLM_MAX_LORAS = adapter ID for head row r
+    float tok_lora_scale[GLM_MAX_TOK];
+    float head_lora_scale[GLM_MAX_TOK];
     uint32_t tok[GLM_MAX_TOK];
     GlmFa2Tile fa2_tiles[GLM_MAX_FA2_TILES];
     uint32_t out_tok[GLM_MAX_TOK];
@@ -211,6 +217,7 @@ struct GlmFastGemmArgs {
     const int8_t* codes;
     const float* scale;
     const int32_t* gsum;
+    const int32_t* gsum64; // [n_tok][gsum_stride * 4] (non-null for WMODE_G64_{4B,3B,2B})
     float* out;
     uint64_t out_seg_stride;
     uint32_t n_rt;
@@ -220,6 +227,7 @@ struct GlmFastGemmArgs {
     uint32_t code_stride;
     uint32_t gsum_stride;
     uint32_t out_stride;
+    uint32_t wmode;        // GLM_WMODE_G256 or GLM_WMODE_G64_{4B,3B,2B}
 };
 
 // Blackwell sm_120a native NVFP4 (mxf4nvf4) activation quantizer & GEMM arguments (glimmer_fast.cu).
@@ -238,7 +246,7 @@ struct GlmNvfp4QuantArgs {
 };
 
 struct GlmNvfp4GemmArgs {
-    const uint8_t* tiles;  // G256 weight tiles (0 extra weight VRAM)
+    const uint8_t* tiles;  // G256 weight tiles or native GLM_NVFP4_TILE_BYTES (2368 B) tiles
     const uint2* q1;
     const uint2* q2;
     const uint32_t* sf1;
@@ -255,6 +263,7 @@ struct GlmNvfp4GemmArgs {
     uint32_t out_stride;
     uint32_t two_term_w;
     uint32_t two_term_a;
+    uint32_t native_nvfp4; // 1 = tiles are GLM_WMODE_NVFP4 (2368 B/tile), 0 = GLM_WMODE_G256
 };
 
 bool glm_fast_sm120a_available();

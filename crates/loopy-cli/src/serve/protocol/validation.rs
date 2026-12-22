@@ -61,6 +61,17 @@ fn image_part(part: &Value) -> bool {
         && (part["image_url"].is_string() || part["image_url"]["url"].is_string())
 }
 
+fn video_part(part: &Value) -> bool {
+    match part["type"].as_str() {
+        Some("video_url") => part["video_url"].is_string() || part["video_url"]["url"].is_string(),
+        Some("video") => part["video"].is_string() || part["video"]["url"].is_string(),
+        Some("video_frames") => part["frames"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string)),
+        _ => false,
+    }
+}
+
 fn text(value: &Value) -> bool {
     value.is_string()
         || value
@@ -73,9 +84,12 @@ fn text_or_glimmer_media(value: &Value, allow_images: bool) -> bool {
         return text(value);
     }
     value.is_string()
-        || value
-            .as_array()
-            .is_some_and(|parts| !parts.is_empty() && parts.iter().all(|p| text_part(p) || image_part(p)))
+        || value.as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| text_part(p) || image_part(p) || video_part(p))
+        })
 }
 
 fn named(value: &Value) -> bool {
@@ -144,7 +158,17 @@ pub(super) fn chat(req: &ChatCompletionRequest, arch: ModelArch) -> Result<(), P
                 ))
             }
             Some("json_object") => {}
-            Some("json_schema") if format.json_schema.as_ref().is_some_and(Value::is_object) => {}
+            Some("json_schema") if format.json_schema.as_ref().is_some_and(Value::is_object) => {
+                if let Some(ref schema_obj) = format.json_schema {
+                    if let Err(err) =
+                        super::super::json_grammar::CompiledJsonSchema::from_response_format_schema(
+                            schema_obj,
+                        )
+                    {
+                        return Err(Problem::invalid("response_format", err));
+                    }
+                }
+            }
             _ => {
                 return Err(Problem::invalid(
                     "response_format",

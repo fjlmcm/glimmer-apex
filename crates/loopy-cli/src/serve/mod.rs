@@ -1,6 +1,7 @@
 //! Production OpenAI-, Anthropic-, and Web-UI-enabled HTTP server.
 
 pub mod engine_pool;
+pub mod json_grammar;
 pub mod parser;
 pub mod protocol;
 pub mod web;
@@ -142,6 +143,8 @@ pub struct AppState {
     pub req_counter: Arc<AtomicU64>,
     pub metrics: Arc<ServerMetrics>,
     pub tokenizer: Arc<Tokenizer>,
+    pub vocab_trie: Option<Arc<json_grammar::VocabByteTrie>>,
+    pub loaded_loras: Vec<(String, u32, f32)>,
     pub backend: ServeBackend,
 }
 
@@ -296,6 +299,11 @@ async fn request_middleware(
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let max_body_mib: usize = std::env::var("LOOPY_MAX_BODY_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(64)
+        .clamp(4, 1024);
     Router::new()
         .route("/", get(web::serve_index))
         .route("/assets/{name}", get(web::serve_asset))
@@ -313,7 +321,7 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             request_middleware,
         ))
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(max_body_mib * 1024 * 1024))
         .with_state(state)
 }
 
@@ -411,7 +419,8 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     let raw_model = args.model.raw();
     let model_path = resolve_model_arg(raw_model)?;
     args.assistant = crate::models::resolve_assistant(args.assistant.as_deref())?;
-    let (model_id, model_aliases) = build_model_ids(&args, raw_model, &model_path);
+    let (mut model_id, mut model_aliases) = build_model_ids(&args, raw_model, &model_path);
+    let _ = &mut model_id;
     let assistant_id = args
         .assistant
         .as_ref()
@@ -423,6 +432,10 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     args.runtime_opts.reject_kv_offload("the server")?;
     eprintln!("Loading {model_id}...");
     let metrics = Arc::new(ServerMetrics::new());
+    let mut vocab_trie: Option<Arc<json_grammar::VocabByteTrie>> = None;
+    let mut loaded_loras: Vec<(String, u32, f32)> = Vec::new();
+    #[cfg(target_os = "macos")]
+    let _ = (&mut vocab_trie, &mut loaded_loras, &mut model_aliases);
 
     let (tokenizer, backend, max_batch, spec_name, has_vision): (
         Arc<Tokenizer>,
@@ -651,6 +664,22 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     if args.runtime_opts.mega_pool {
                         gopts.mega_pool = true;
                     }
+                    if let Some(gb) = args.runtime_opts.kv_host_cache_gb {
+                        gopts.host_kv_cache_gb = gb.max(0.0);
+                    }
+                    if !args.runtime_opts.lora.is_empty() {
+                        gopts.lora_specs.clear();
+                        for raw_spec in &args.runtime_opts.lora {
+                            let spec = loopy_engine::parse_glimmer_lora_spec(raw_spec)
+                                .map_err(anyhow::Error::msg)?;
+                            anyhow::ensure!(
+                                spec.path.exists(),
+                                "LoRA GGUF not found: {}",
+                                spec.path.display()
+                            );
+                            gopts.lora_specs.push(spec);
+                        }
+                    }
                     gopts.mmproj_path = mmproj;
                     let engine = match drafter.as_deref().filter(|_| use_drafter) {
                         Some(p) => {
@@ -667,8 +696,17 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let has_vis = engine.has_vision();
                     let phys_toks = engine.physical_kv_tokens().unwrap_or(eff_ctx);
                     let tot_pages = engine.total_pages().unwrap_or(0);
+                    if let Ok((used_hp, max_hp, ev_hp, pr_hp)) = engine.host_kv_stats() {
+                        metrics.update_host_kv(used_hp, max_hp, ev_hp, pr_hp);
+                    }
+                    loaded_loras = engine.loaded_loras().to_vec();
+                    for (lname, _, _) in &loaded_loras {
+                        if lname != &model_id && !model_aliases.iter().any(|a| a == lname) {
+                            model_aliases.push(lname.clone());
+                        }
+                    }
                     eprintln!(
-                        "[glimmer] hybrid runtime ready: {:.2} GiB VRAM (GPU0 {:.2} GiB, tp={}), logical_ctx={}, physical_kv_tokens={} ({} pages, kv_bits={}, paged_swa={}, max_slots={}, dfl_slots={}, vision={})",
+                        "[glimmer] hybrid runtime ready: {:.2} GiB VRAM (GPU0 {:.2} GiB, tp={}), logical_ctx={}, physical_kv_tokens={} ({} pages, kv_bits={}, paged_swa={}, max_slots={}, dfl_slots={}, vision={}, loras={})",
                         engine.device_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
                         engine.device0_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
                         engine.options().tp,
@@ -679,9 +717,15 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         engine.options().paged_swa,
                         engine.max_slots(),
                         engine.dfl_max_slots(),
-                        has_vis
+                        has_vis,
+                        loaded_loras.len()
                     );
                     let stop_ids = crate::glimmer::glimmer_stop_ids(engine.config(), &tokenizer);
+                    vocab_trie = Some(Arc::new(json_grammar::VocabByteTrie::build(
+                        &tokenizer,
+                        engine.config().vocab_size,
+                        &stop_ids,
+                    )));
                     let max_b = engine.max_slots() as usize;
                     let spec_label = match (use_drafter, max_b > 1) {
                         (true, true) => format!("dflash2(k={draft_len})+paged_batch({max_b})"),
@@ -799,6 +843,8 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         req_counter: Arc::new(AtomicU64::new(1)),
         metrics: Arc::clone(&metrics),
         tokenizer,
+        vocab_trie,
+        loaded_loras,
         backend,
     };
 
@@ -878,6 +924,8 @@ mod tests {
             req_counter: Arc::new(AtomicU64::new(1)),
             metrics: Arc::new(ServerMetrics::new()),
             tokenizer,
+            vocab_trie: None,
+            loaded_loras: Vec::new(),
             backend: ServeBackend::Single {
                 runtime: Arc::new(Mutex::new(runtime)),
                 spec_mode: SpecMode::Off,
@@ -928,6 +976,8 @@ mod tests {
             req_counter: Arc::new(AtomicU64::new(1)),
             metrics,
             tokenizer,
+            vocab_trie: None,
+            loaded_loras: Vec::new(),
             backend: ServeBackend::Batch { tx },
         }
     }
@@ -1055,6 +1105,8 @@ mod tests {
                 sampling: loopy_core::SamplingParams::greedy(),
                 stop_sequences: vec![],
                 preserve_special_tags: false,
+                lora: (0, 0.0),
+                grammar: None,
                 decision: None,
                 tx,
             };

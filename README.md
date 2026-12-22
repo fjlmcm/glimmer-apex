@@ -1,23 +1,38 @@
-# Glimmer-Apex (`v0.3.0`)
+# Glimmer-Apex (`v0.4.0`)
 
-**One CUDA + Rust Engine, Two Extreme Weapons for Meta Muse Glimmer 1.5 (30B): `1M` Context on 24GB/32GB & `6,395 tok/s` `NVFP4` Generation (`POST /v1/chat/completions`) + `206,971 decisions/hour` (`53 ms`) Native Multimodal Decision Engine (`POST /v1/decide`)**
+**One CUDA + Rust Engine, Two Extreme Weapons for Meta Muse Glimmer 1.5 (30B): `1M` Context on 24G/32G (`128K–487K` on 16G!), `7,198 tok/s` QAT `NVFP4` & Native Video Understanding (`POST /v1/chat/completions`) + `206,971 decisions/hour` (`53 ms`) & `10,288 videos/hour` Flash-Frame Moderation (`POST /v1/decide`)**
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-f59e0b.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-1M%20on%2024G%2F32G%20%C2%B7%207.06M%20on%2048G-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Decision Engine](https://img.shields.io/badge/Decision%20Engine-206%2C971%2Fh%20%C2%B7%2053.4ms%200--Decode-10b981.svg)](#scenario-2--native-30b-multimodal-decision-engine-post-v1decide--new-in-v030)
+[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-206%2C971%2Fh%20Text%20%C2%B7%2010%2C288%2Fh%20Video-10b981.svg)](#whats-new-in-v040)
 
 **English** | [简体中文](README_zh.md) | [日本語](README_ja.md)
 
-**`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference and native decision engine built to push **Meta Muse Glimmer 1.5 (30B)** to its hardware roofline across consumer, modded-homelab, multi-GPU, and data-center NVIDIA GPUs (**RTX 3090 / RTX 4090 24G / 2× RTX 4090 TP=2 / Modded RTX 4090 & 4090D 48G / RTX 5090 / L4 / A100 / H100 / RTX PRO 6000 Blackwell**), deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy).
+**`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference and native decision engine built to push **Meta Muse Glimmer 1.5 (30B)** to its hardware roofline across **16 GB entry cards**, consumer workstations, modded-homelab, multi-GPU, and data-center NVIDIA GPUs (**16 GB RTX A4000 / 4060 Ti 16G / 4080 16G / 5060 Ti 16G · RTX 3090 / RTX 4090 24G · 2× RTX 4090 TP=2 · Modded RTX 4090 & 4090D 48G · RTX 5090 · L4 · A100 · H100 · RTX PRO 6000 Blackwell**), deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy).
+
+### What's New in `v0.4.0` (All 5 Breakthroughs Real-Hardware Verified)
+
+1. **Native Video Temporal Pipeline (`video_url` MP4/MOV/WebM/GIF + `video_frames`) + BF16 Tensor-Core FlashAttention-2 ViT**:
+   - Online-softmax BF16 MMA FlashAttention-2 (`vis_attn_flash96_bf16_kernel`) + cross-request ViT batch coalescing cut **RTX 5090** image TTFT by **`2.30×`** (`254.3 ms → 110.5 ms`) and 6s 3-scene H.264 MP4 video TTFT by **`2.25×`** (`1,031.1 ms → 459.2 ms`, `100%` chronological recall).
+   - **`0-Decode` Flash-Frame Video Moderation (`POST /v1/decide`)**: Catches 1-second mid/end-video Trojan gambling, phishing, contraband, and Ponzi frames with **`8/8 = 100.0%` accuracy** at **`440.6 ms` single-video latency (`2.21×` faster)** and **`10,288 videos/hour` (`~246,912 videos/day` on 1× `RTX 5090`, `2.61×` faster)**.
+2. **Official QAT `NVFP4.gguf` Direct Lossless Blackwell `sm_120a` `mxf4nvf4` Execution**:
+   - Loads official QAT `Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash-NVFP4.gguf` (`GGML_TYPE_NVFP4 = 40`) directly onto `sm_120a` FP4 Tensor Cores with zero lossy re-quantization, lifting **RTX 5090** `pp512` prefill to **`7,197.6 tok/s` (`+19.0%`)**, `pp2048` to **`6,464.6 tok/s` (`+19.0%`)**, and `/v1/decide` `C=48` to **`94.0 decisions/s` (`338,400/h`, `+14.8%`)**.
+3. **Physical `16 GB` GPU Unlock via Dynamic Mixed-Precision `G64` (`2/3/4-bit`) Tensor-Core Engine**:
+   - Verified on physical **`16 GB NVIDIA RTX A4000` (`16,376 MiB`, `140W`, `448 GB/s`)**: runs **`UD-IQ3_M` (`12.44 GiB`) with `487,168` (`487K`) physical `NF4_64` KV tokens** at **`25.0 tok/s` (`C=1`, `82%` GDDR6 bandwidth) / `65.6 tok/s` (`C=8`)**, OR **`UD-Q2_K_XL` + 50-layer ViT + H.264 MP4 Video (`6/6 = 100%`) + `131,072` (`128K`) KV tokens in `15,794 / 16,376 MiB` VRAM**.
+4. **Near-Zero-Overhead GPU Token-Bitmask `JSON Schema` Structured Output & `< 0.05 ms` Hot-Swappable Heterogeneous Multi-LoRA**:
+   - `response_format: {"type": "json_schema", ...}` & `{"type": "json_object"}` backed by server-wide `VocabByteTrie` (`97%` pure-UTF8 subtree pruning) + L2 GPU logit bitmasks delivers **`1,262.42 tok/s` @ `C=32` (`32/32 = 100.0%` strict schema valid vs only `15/32 = 46.9%` unconstrained, just `3.58%` throughput overhead)** and **`20/20 = 100%`** single-stream multimodal/CJK conformance.
+   - `--lora [name=]path.gguf[:scale]` supports up to 16 concurrent BF16 LoRA adapters selectable per request (`lora`, `lora_scale`, or `model` alias) with **`0.0 ms` (`< 0.05 ms`) switching overhead** and **`91.25 decisions/s` (`328,500/h`)** in `C=24` heterogeneous intra-batch co-execution (`base + alpha + omega` in the same GPU batch, `0` cross-slot leakage).
+5. **Tier-2 Pinned Host DRAM Paged Radix KV Cache (`--kv-host-cache-gb <GB>`)**:
+   - Exclusive L1 GPU VRAM / L2 Pinned Host DRAM (`cudaHostAllocPortable`) KV hierarchy with async PCIe DMA spill & promotion cuts evicted multi-tenant (`~7.6K`-token) TTFT from **`1,544.8 ms` recompute down to `90.6 ms` (`17.05×` faster TTFT, `100%` bit-exact output)** when active tenant memory exceeds L1 GPU VRAM by `>3×`.
 
 ### One Binary, Two Distinct Scenarios (or Both Simultaneously in One Process)
 
 | Mode & Endpoint | Target Workload | What It Unlocks | One-Command Launch |
 | :--- | :--- | :--- | :--- |
-| **1. General Generation & Hybrid Mode** *(Default)*<br>`POST /v1/chat/completions` + `POST /v1/decide` | Coding, chat, **prompt rewriting**, long-doc Q&A, **plus same-instance audit-then-rewrite & System-2 reasoning cascades** | `1M` context on single 24G/32G GPU · `6,395 tok/s` `NVFP4` prefill · `2,073 tok/s` batching · `4.19×` 16-slot speculative · `<1s` 9-image ViT | `./scripts/deploy_local_gpu.sh` |
-| **2. Dedicated Decision Mega-Pool Mode** *(`v0.3.0`)*<br>`POST /v1/decide` (`--spec off --mega-pool`) | High-throughput **multimodal content moderation, trust & safety, risk scoring, intent routing, RAG reranking** | **`206,971 decisions/hour` (`~4.97M/day`)** · **`53.4 ms` latency (`15.3×` faster)** · **`218 ms` 3-image hidden-spam catch** · **`7.06M` physical KV tokens** on 1× 48G GPU | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
+| **1. General Generation, Video & Structured Output** *(Default)*<br>`POST /v1/chat/completions` + `POST /v1/decide` | Coding, chat, **image & MP4/GIF video understanding**, **100%-valid `json_schema` rewriting**, **per-request Multi-LoRA**, long-doc Q&A | `16G` `128K–487K` & `24G/32G` `1M` context · **`7,198 tok/s` QAT `NVFP4`** · `2,073 tok/s` batching · **`1,262 tok/s` (`3.6%` ovh) `json_schema`** · **`17.1×` Host KV TTFT** | `./scripts/deploy_local_gpu.sh` |
+| **2. Dedicated Decision & Video Moderation Mode** *(`v0.3–v0.4`)*<br>`POST /v1/decide` (`--spec off --mega-pool`) | High-throughput **text, multi-image & MP4 flash-frame video moderation**, trust & safety, risk scoring, multi-LoRA tenant routing | **`206,971 text decisions/h` (`53.4 ms`)** on 4090 48G · **`10,288 videos/h` (`~246.9K/day`, `441 ms`)** on 5090 · **`7.06M` physical KV tokens** | `DECISION_MODE=1 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
@@ -75,21 +90,22 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 ---
 
-## 7-Configuration Cross-Architecture Real-Hardware Benchmarks
+## 8-Configuration Cross-Architecture Real-Hardware Benchmarks
 
-All **7 Verified** hardware configurations below were measured end-to-end over HTTP on physical GPUs (**`0` HTTP errors**, **100% exact 50-layer ViT OCR**, and **100% exact `28.7K – 56.9K` Needle-in-a-Haystack retrieval**). Full ablation tables: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md).
+All **8 Verified** hardware configurations below (`16 GB` to `96 GB` across Ampere, Ada, and Blackwell) were measured end-to-end over HTTP on physical GPUs (**`0` HTTP errors**, **100% exact 50-layer FA2 ViT Image & MP4 Video OCR**, and **100% exact `28.7K – 56.9K` Needle-in-a-Haystack retrieval**). Full ablation tables: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md).
 
-![Glimmer-Apex 7-Configuration Cross-Architecture Real-Hardware Matrix](docs/assets/multi_gpu_matrix.svg)
+![Glimmer-Apex Cross-Architecture Real-Hardware Matrix](docs/assets/multi_gpu_matrix.svg)
 
 | GPU Configuration | Arch (`SM`) | VRAM / TDP | Status | Low-Concurrency (`tok/s`)<br>*`C=1` Lookup \| `C=1` Code \| `C=4` MultiSpec* | Peak Batch (`tok/s`)<br>*Chat `t=0.0` / `t=0.7` · `/v1/decide`* | Physical KV Pool<br>*Multimodal ViT-50 ON* | Max Physical KV Pool<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ Verified** | **`512.2`** \| **`298.9`** (`16.5ms`) \| **`555.0`** (`926.8` ref) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>*(`6,394.9 tok/s` NVFP4 pp512)* | **`1,048,576` (`1M`, 64s)**<br>*(`29.26 GiB` / `30.2G`)* | **`1,048,576+` (`1M+`, 64s)** |
-| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **✅ Verified** | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16s MultiSpec* | **`1,815.9`** / **`1,706.2`** (`C=64` v0.1)<br>*(v0.3 `NVFP4` + `/v1/decide`)* | **`1,048,576` (`1M`, 96s)** | **`~10M – 18M+` (`--mega-pool`)** |
-| **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **✅ Verified** | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16s MultiSpec* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 dec/s` (`206,971/h`!)** | **`3,399,424` (`3.40M` Hybrid)**<br>**`3,750,400` (`3.75M` FP8)** | **`7,059,712` (`7.06M` ViT+NF4!)** |
+| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ Verified** | **`534.7`** \| **`339.4`** (`18.7ms`) \| **`555.0`** (`926.8` ref) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**`7,197.6` QAT NVFP4 pp512 · `10,288 vid/h`** | **`1,048,576` (`1M`, 64s)**<br>*(`29.26 GiB` / `30.2G`)* | **`1,048,576+` (`1M+` + Host Tier-2)** |
+| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **✅ Verified** | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16s MultiSpec* | **`1,815.9`** / **`1,706.2`** (`C=64` v0.1)<br>*(v0.4 QAT `NVFP4` + Video `/v1/decide`)* | **`1,048,576` (`1M`, 96s)** | **`~10M – 18M+` (`--mega-pool`)** |
+| **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **✅ Verified** | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16s MultiSpec* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 dec/s` (`206,971/h`!)** | **`3,399,424` (`3.40M` Hybrid)**<br>**`3,750,400` (`3.75M` FP8)** | **`7,059,712` (`706万` ViT+NF4!)** |
 | **2× RTX 4090 (`--tp 2`)** | `sm_89` ×2 | `2×24 GB` (`SYS`) | **✅ Verified** | **`280.4`** \| **`206.2`** (`+22.6%`) \| **`309.6`** (`467.8` C8) | **`987.8`** / **`958.5`** (`C=64`)<br>*(`+61.5%` / `+67.2%` vs 1×4090)* | **`1,048,576` (`1M` FP8, 64s)** | **`~2.5M+` (`--mega-pool` FP8)** |
 | **GeForce RTX 4090 (`1×`)** | `sm_89` | `24 GB` / `450W` | **✅ Verified** | **`379.0`** \| **`168.2`** (`26.4ms`) \| **`329.3`** (`+68.4%`) | **`611.7`** / **`573.4`** (`16s`) | **`1,048,576` (`1M` `NF4`, 16s!)**<br>**`571,136`** (`FP8`, `+36.4%`) | **`1,048,576` (`1M` + ViT `NF4`)** |
 | **GeForce RTX 3090** | `sm_86` | `24 GB` / `350W` | **✅ Verified** | **`247.6`** \| **`126.9`** (`33.3ms`) \| *4s MultiSpec* | **`397.1`** / **`363.2`** (`16s`) | **`~600K` (`FP8`)** · **`1M` (`NF4`)** | **`1,048,576` (`1M` `NF4`)** |
 | **NVIDIA L4 (ECC)** | `sm_89` | `22.5 GiB` / `72W` | **✅ Verified** | **`105.0`** \| **`49.8`** (`75.2ms`) \| *4s MultiSpec* | **`180.8`** / **`169.9`** (`16s`) | **`211K+` (`FP8`)** · **`~700K+` (`NF4`)** | **`728,832+` (`FP8` Text)** |
+| **NVIDIA RTX A4000 (16GB)**<br>*(16GB Tier: 4060Ti/4080/5060Ti)* | `sm_86` | `16 GB` / `140W` | **✅ Verified** | **`26.2`** (`Q2_K_XL`+ViT+MP4) \| **`25.0`** (`IQ3_M` `82%` BW) | **`65.6`** (`C=8`, `IQ3_M`) | **`131,072` (`128K` `NF4` + ViT + MP4)**<br>*(`15.42 / 16.0 GiB`)* | **`487,168` (`487K` `IQ3_M` `NF4`)** |
 
 ---
 
@@ -135,6 +151,7 @@ flowchart LR
 | **Two-stage "Audit first, then Rewrite" pipelines**<br>*20–80 concurrent tasks with 2K–20K words + 3–9 images* | **`48 GB GPUs`** | **Hybrid Mega-Pool Mode** — Runs `/v1/decide` millisecond screening and `/v1/chat/completions` prompt rewriting inside **one single process** (`3.40M` shared KV pool, zero duplicate model weights). | `MEGA_KV_POOL=1 ./scripts/deploy_local_gpu.sh` |
 | **Home PC or indie studio (1–5 people) with a `24 GB` card**<br>*Everyday chat, coding, vision OCR, and occasional huge documents* | **Single `RTX 4090 (24 GB)` or `RTX 3090 (24 GB)`** | **General Mode** — Several times faster than human reading speed, and adding `KV_BITS=4` unlocks the full million-token memory + image understanding on a single 24 GB card. | Everyday: `./scripts/deploy_local_gpu.sh`<br>Huge docs: `KV_BITS=4 ./scripts/deploy_local_gpu.sh` |
 | **Workstation with two `24 GB` cards vs. quiet 24/7 bot** | **`2× RTX 4090 / 3090`** *(dual)*<br>**`NVIDIA L4`** *(low power)* | `GLIMMER_TP=2` merges two existing 24 GB cards into one 48 GB workspace; `L4` sips power like a desk lamp for light 24/7 internal bots. | Dual: `GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh` |
+| **Mainstream `16 GB` PC or workstation card**<br>*Running a full 30B multimodal + video model locally without buying a 24 GB+ GPU* | **`16 GB GPUs`**<br>*(`RTX 4060 Ti 16G`, `4080 16G`, `5060 Ti 16G`, `A4000`)* | **Automatic `16 GB` Mixed-Precision Mode (`v0.4.0`)** — Fits the 30B model + image & MP4 video understanding + `128K` context (or `487K` text-only context) comfortably inside 16 GB VRAM. | Multimodal+Video: `./scripts/deploy_local_gpu.sh`<br>487K Text: `ENABLE_VISION=0 ./scripts/deploy_local_gpu.sh` |
 
 ---
 
@@ -144,20 +161,21 @@ flowchart LR
 git clone https://github.com/fjlmcm/glimmer-apex.git
 cd glimmer-apex
 
-# 1. General Generation & Hybrid Mode (Chat/Rewriting + /v1/decide + System-2 Cascade):
+# 1. General Generation, Video (MP4/GIF), JSON Schema & Hybrid Mode (auto-tunes 16G / 24G / 32G / 48G / 96G):
 ./scripts/deploy_local_gpu.sh
 
-# 2. Dedicated Decision Mega-Pool Mode (POST /v1/decide -> 3.75M FP8 or 7.06M NF4 KV tokens on 48GB!):
+# 2. Dedicated Decision & Video Flash-Frame Moderation Mode (POST /v1/decide):
 DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
-KV_BITS=4 DECISION_MODE=1 ./scripts/deploy_local_gpu.sh
 
-# 3. Single 24 GB GPU FULL 1M (1,048,576) Multimodal Mode (RTX 4090 / RTX 3090):
+# 3. Official Lossless QAT NVFP4 Mode on Blackwell sm_120a + Tier-2 Pinned Host DRAM KV Cache + Multi-LoRA:
+USE_QAT_NVFP4=1 KV_HOST_CACHE_GB=8 ./scripts/deploy_local_gpu.sh
+LORA_SPECS="brand_a=/path/a.gguf:1.0,brand_b=/path/b.gguf:1.0" ./scripts/deploy_local_gpu.sh
+
+# 4. Single 24 GB GPU FULL 1M Multimodal Mode / Dual 24 GB Zero-NCCL TP=2 Mode:
 KV_BITS=4 ./scripts/deploy_local_gpu.sh
-
-# 4. Dual 24 GB GPU Zero-NCCL Tensor-Parallel Mode (2x RTX 4090 / 2x RTX 3090):
 GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh
 
-# 5. Build from Source & Run Verification Suites (Chat, Multimodal, Decision & Concurrency):
+# 5. Build from Source & Run Verification Suites:
 cargo build --release --features cuda --bin loopy
 python3 benchmarks/verify_e2e.py
 python3 benchmarks/verify_decide.py

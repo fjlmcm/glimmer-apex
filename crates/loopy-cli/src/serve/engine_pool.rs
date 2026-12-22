@@ -28,6 +28,7 @@ use crate::common::{inkling2_generate, RuntimeOpts};
 use crate::common::{prepare_prefix_cache_safe, LoadedRuntime};
 use crate::sys::peak_rss_bytes;
 
+use super::json_grammar::JsonGrammarSession;
 use super::parser::StopBuffer;
 
 /// GGUF special control tags that must survive token-to-text decoding in chat/messages endpoints
@@ -110,6 +111,10 @@ pub struct InferenceJob {
     pub stop_sequences: Vec<String>,
     pub preserve_special_tags: bool,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub lora: (u32, f32),
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub grammar: Option<JsonGrammarSession>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub decision: Option<DecisionJobSpec>,
     pub tx: UnboundedSender<StreamEvent>,
 }
@@ -126,6 +131,10 @@ pub struct ServerMetrics {
     pub ttft_samples: AtomicU64,
     pub total_decode_mtps: AtomicU64,
     pub decode_samples: AtomicU64,
+    pub host_kv_used_pages: AtomicU64,
+    pub host_kv_max_pages: AtomicU64,
+    pub host_kv_evicted_pages: AtomicU64,
+    pub host_kv_promoted_pages: AtomicU64,
     pub ready: AtomicBool,
     pub started_at: Instant,
 }
@@ -143,9 +152,21 @@ impl ServerMetrics {
             ttft_samples: AtomicU64::new(0),
             total_decode_mtps: AtomicU64::new(0),
             decode_samples: AtomicU64::new(0),
+            host_kv_used_pages: AtomicU64::new(0),
+            host_kv_max_pages: AtomicU64::new(0),
+            host_kv_evicted_pages: AtomicU64::new(0),
+            host_kv_promoted_pages: AtomicU64::new(0),
             ready: AtomicBool::new(true),
             started_at: Instant::now(),
         }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn update_host_kv(&self, used: u32, max_p: u32, evicted: u64, promoted: u64) {
+        self.host_kv_used_pages.store(used as u64, Ordering::Relaxed);
+        self.host_kv_max_pages.store(max_p as u64, Ordering::Relaxed);
+        self.host_kv_evicted_pages.store(evicted, Ordering::Relaxed);
+        self.host_kv_promoted_pages.store(promoted, Ordering::Relaxed);
     }
 
     pub fn record_completion(
@@ -225,6 +246,18 @@ impl ServerMetrics {
              # HELP loopy_peak_rss_bytes Process peak resident set size in bytes.\n\
              # TYPE loopy_peak_rss_bytes gauge\n\
              loopy_peak_rss_bytes {}\n\
+             # HELP loopy_host_kv_used_pages Tier-2 Pinned Host DRAM Radix KV Cache pages currently occupied.\n\
+             # TYPE loopy_host_kv_used_pages gauge\n\
+             loopy_host_kv_used_pages{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_host_kv_max_pages Tier-2 Pinned Host DRAM Radix KV Cache total page capacity.\n\
+             # TYPE loopy_host_kv_max_pages gauge\n\
+             loopy_host_kv_max_pages{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_host_kv_evicted_pages_total Total VRAM Radix KV pages spilled to Tier-2 Pinned Host DRAM.\n\
+             # TYPE loopy_host_kv_evicted_pages_total counter\n\
+             loopy_host_kv_evicted_pages_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_host_kv_promoted_pages_total Total Tier-2 Pinned Host DRAM Radix KV pages DMA-promoted back to VRAM.\n\
+             # TYPE loopy_host_kv_promoted_pages_total counter\n\
+             loopy_host_kv_promoted_pages_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
              # HELP loopy_uptime_seconds Server uptime in seconds.\n\
              # TYPE loopy_uptime_seconds gauge\n\
              loopy_uptime_seconds {}\n",
@@ -237,6 +270,10 @@ impl ServerMetrics {
             self.avg_ttft_ms(),
             self.avg_decode_tok_s(),
             peak_rss_bytes(),
+            self.host_kv_used_pages.load(Ordering::Relaxed),
+            self.host_kv_max_pages.load(Ordering::Relaxed),
+            self.host_kv_evicted_pages.load(Ordering::Relaxed),
+            self.host_kv_promoted_pages.load(Ordering::Relaxed),
             self.uptime_secs(),
         )
     }
@@ -1809,6 +1846,16 @@ fn run_inkling2_batch_drain(
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_os = "macos"))]
+fn apply_bitmask_to_logits(logits: &mut [f32], mask_words: &[u32]) {
+    for (v, val) in logits.iter_mut().enumerate() {
+        let w = mask_words.get(v >> 5).copied().unwrap_or(0);
+        if (w & (1u32 << (v & 31))) == 0 {
+            *val = f32::NEG_INFINITY;
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 enum GlimmerSlotState<'a> {
     Prefilling {
         tx: UnboundedSender<StreamEvent>,
@@ -1818,6 +1865,7 @@ enum GlimmerSlotState<'a> {
         max_tokens: usize,
         sampling: SamplingParams,
         sampler: Sampler,
+        grammar: Option<JsonGrammarSession>,
         preserve_special_tags: bool,
         stop_sequences: Vec<String>,
         start_time: Instant,
@@ -1829,6 +1877,7 @@ enum GlimmerSlotState<'a> {
         max_tokens: usize,
         sampling: SamplingParams,
         sampler: Sampler,
+        grammar: Option<JsonGrammarSession>,
         history: Vec<u32>,
         next_tok: u32,
         emitted: usize,
@@ -1951,9 +2000,8 @@ fn encode_glimmer_images(
     if raw_images.is_empty() {
         return Ok(Vec::new());
     }
-    let payloads: Vec<&[u8]> = raw_images.iter().map(|img| img.bytes.as_slice()).collect();
     let encoded = engine
-        .encode_images_batch(&payloads)
+        .encode_media_batch(raw_images)
         .map_err(|e| format!("vision encoding failed: {e}"))?;
     if encoded.len() != raw_images.len() {
         return Err(format!(
@@ -2035,8 +2083,10 @@ pub fn spawn_glimmer_worker(
                     }
                 }
 
-                let front_is_decision = pending.front().is_some_and(|j| j.decision.is_some());
-                if !front_is_decision && (max_slots <= 1 || pending.len() == 1) {
+                let force_batch = pending
+                    .front()
+                    .is_some_and(|j| j.decision.is_some() || j.grammar.is_some());
+                if !force_batch && (max_slots <= 1 || pending.len() == 1) {
                     let job = pending.pop_front().expect("checked non-empty");
                     let guard = ActiveMetricGuard::acquire_from_queue(&metrics);
                     let handoff = run_glimmer_single_or_handoff(
@@ -2113,6 +2163,11 @@ fn run_glimmer_single_or_handoff<'a>(
         .min(max_ctx.saturating_sub(prompt_len + 16));
 
     let t_req = Instant::now();
+    if let Err(err) = engine.set_slot_lora(0, job.lora.0, job.lora.1) {
+        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+        let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+        return None;
+    }
     let images = match encode_glimmer_images(engine, &job.glimmer_images) {
         Ok(v) => v,
         Err(msg) => {
@@ -2179,6 +2234,9 @@ fn run_glimmer_single_or_handoff<'a>(
 
     match res {
         Ok((_, stats, engine_reason)) => {
+            if let Ok((u, m, ev, pr)) = engine.host_kv_stats() {
+                metrics.update_host_kv(u, m, ev, pr);
+            }
             if let Some(last_tok) = handoff_tok {
                 engine.detach_single_stream_slot0();
                 return Some(GlimmerSlotState::Decoding {
@@ -2187,6 +2245,7 @@ fn run_glimmer_single_or_handoff<'a>(
                     max_tokens: eff_max_tokens,
                     sampling: job.sampling,
                     sampler: Sampler::new(job.sampling),
+                    grammar: None,
                     history,
                     next_tok: last_tok,
                     emitted: emitted_tokens,
@@ -2281,7 +2340,10 @@ fn run_glimmer_batch_drain<'a>(
             }
         }
 
-        // Admit queued requests into free slots while shared KV page pool has headroom.
+        // Admit queued requests into free slots while shared KV page pool has headroom,
+        // coalescing all newly-admitted jobs' image/video temporal groups into minimal GPU ViT passes.
+        let mut admitted: Vec<(usize, InferenceJob, ActiveMetricGuard, Instant)> = Vec::new();
+        let mut staged_pages = 0usize;
         for slot_idx in 0..max_slots {
             if slots[slot_idx].is_some() {
                 continue;
@@ -2308,8 +2370,8 @@ fn run_glimmer_batch_drain<'a>(
                 continue;
             }
 
+            let needed_pages = prompt_len.div_ceil(256) + 2;
             if total_pages > 0 {
-                let needed_pages = prompt_len.div_ceil(256) + 2;
                 if needed_pages > total_pages {
                     let bad = pending.pop_front().expect("checked front");
                     let _g = ActiveMetricGuard::acquire_from_queue(metrics);
@@ -2341,9 +2403,10 @@ fn run_glimmer_batch_drain<'a>(
                         GlimmerSlotState::Decoding { .. }
                         | GlimmerSlotState::CascadeDecoding { .. } => 1,
                     })
-                    .sum();
+                    .sum::<usize>()
+                    + staged_pages;
                 let free_pages = engine.free_pages().unwrap_or(0) as usize;
-                let any_active = slots.iter().any(Option::is_some);
+                let any_active = slots.iter().any(Option::is_some) || !admitted.is_empty();
                 if any_active && free_pages < reserved_prefill_pages + needed_pages {
                     // Wait for an active slot to finish and free its KV pages.
                     break;
@@ -2363,10 +2426,10 @@ fn run_glimmer_batch_drain<'a>(
                 }
                 continue;
             }
-            let images = match encode_glimmer_images(engine, &job.glimmer_images) {
-                Ok(v) => v,
-                Err(msg) => {
+            if job.lora.0 != 0 && job.lora.1 != 0.0 {
+                if let Err(err) = engine.set_slot_lora(slot_idx as u32, job.lora.0, job.lora.1) {
                     metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let msg = err.to_string();
                     if let Some(dspec) = job.decision {
                         let _ = dspec.reply_tx.send(Err(msg));
                     } else {
@@ -2374,42 +2437,85 @@ fn run_glimmer_batch_drain<'a>(
                     }
                     continue;
                 }
-            };
-            if let Some(dspec) = job.decision {
-                let matched_prefix = engine
-                    .match_slot_radix_prefix_no_dfl(slot_idx as u32, &job.prompt_tokens, &images)
-                    .unwrap_or(0);
-                slots[slot_idx] = Some(GlimmerSlotState::Deciding {
-                    tx: job.tx,
-                    prompt_tokens: job.prompt_tokens,
-                    images,
-                    cursor: matched_prefix,
-                    radix_matched_tokens: matched_prefix,
-                    spec: dspec,
-                    start_time,
-                    _guard: guard,
-                });
+            }
+            staged_pages += needed_pages;
+            admitted.push((slot_idx, job, guard, start_time));
+        }
+
+        if !admitted.is_empty() {
+            let total_media: usize = admitted.iter().map(|(_, j, _, _)| j.glimmer_images.len()).sum();
+            let mut batch_spans: Option<std::vec::IntoIter<GlimmerImageSpan>> = if total_media > 0 {
+                let mut flat_media = Vec::with_capacity(total_media);
+                for (_, j, _, _) in &admitted {
+                    flat_media.extend(j.glimmer_images.iter().cloned());
+                }
+                encode_glimmer_images(engine, &flat_media)
+                    .ok()
+                    .map(Vec::into_iter)
             } else {
-                let eff_max_tokens = job
-                    .max_tokens
-                    .max(1)
-                    .min(max_ctx.saturating_sub(prompt_len + 1));
-                let matched_prefix = engine
-                    .match_slot_radix_prefix(slot_idx as u32, &job.prompt_tokens, &images)
-                    .unwrap_or(0);
-                slots[slot_idx] = Some(GlimmerSlotState::Prefilling {
-                    tx: job.tx,
-                    prompt_tokens: job.prompt_tokens,
-                    images,
-                    cursor: matched_prefix,
-                    max_tokens: eff_max_tokens,
-                    sampling: job.sampling,
-                    sampler: Sampler::new(job.sampling),
-                    preserve_special_tags: job.preserve_special_tags,
-                    stop_sequences: job.stop_sequences,
-                    start_time,
-                    _guard: guard,
-                });
+                Some(Vec::new().into_iter())
+            };
+
+            for (slot_idx, job, guard, start_time) in admitted {
+                let prompt_len = job.prompt_tokens.len();
+                let n_media = job.glimmer_images.len();
+                let images = if let Some(ref mut it) = batch_spans {
+                    it.by_ref().take(n_media).collect::<Vec<_>>()
+                } else {
+                    match encode_glimmer_images(engine, &job.glimmer_images) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            if let Some(dspec) = job.decision {
+                                let _ = dspec.reply_tx.send(Err(msg));
+                            } else {
+                                let _ = job.tx.send(StreamEvent::Error(msg));
+                            }
+                            let _ = engine.reset_slot(slot_idx as u32);
+                            continue;
+                        }
+                    }
+                };
+                if let Some(dspec) = job.decision {
+                    let matched_prefix = engine
+                        .match_slot_radix_prefix_no_dfl(slot_idx as u32, &job.prompt_tokens, &images)
+                        .unwrap_or(0);
+                    slots[slot_idx] = Some(GlimmerSlotState::Deciding {
+                        tx: job.tx,
+                        prompt_tokens: job.prompt_tokens,
+                        images,
+                        cursor: matched_prefix,
+                        radix_matched_tokens: matched_prefix,
+                        spec: dspec,
+                        start_time,
+                        _guard: guard,
+                    });
+                } else {
+                    let eff_max_tokens = job
+                        .max_tokens
+                        .max(1)
+                        .min(max_ctx.saturating_sub(prompt_len + 1));
+                    let matched_prefix = engine
+                        .match_slot_radix_prefix(slot_idx as u32, &job.prompt_tokens, &images)
+                        .unwrap_or(0);
+                    if let Ok((u, m, ev, pr)) = engine.host_kv_stats() {
+                        metrics.update_host_kv(u, m, ev, pr);
+                    }
+                    slots[slot_idx] = Some(GlimmerSlotState::Prefilling {
+                        tx: job.tx,
+                        prompt_tokens: job.prompt_tokens,
+                        images,
+                        cursor: matched_prefix,
+                        max_tokens: eff_max_tokens,
+                        sampling: job.sampling,
+                        sampler: Sampler::new(job.sampling),
+                        grammar: job.grammar,
+                        preserve_special_tags: job.preserve_special_tags,
+                        stop_sequences: job.stop_sequences,
+                        start_time,
+                        _guard: guard,
+                    });
+                }
             }
         }
 
@@ -2821,6 +2927,7 @@ fn run_glimmer_batch_drain<'a>(
                 max_tokens,
                 sampling,
                 mut sampler,
+                mut grammar,
                 preserve_special_tags,
                 stop_sequences,
                 start_time,
@@ -2831,14 +2938,36 @@ fn run_glimmer_batch_drain<'a>(
             };
 
             let will_finish_prefill = cursor + engine.options().max_tok >= prompt_tokens.len();
-            let gpu_sample_first = will_finish_prefill && !sampling.is_greedy() && !sampling.has_penalties();
+            let first_mask = if will_finish_prefill {
+                grammar.as_ref().and_then(|g| g.current_mask())
+            } else {
+                None
+            };
+            if let Some(ref mask_words) = first_mask {
+                if !sampling.has_penalties() {
+                    if let Err(err) = engine.set_logit_mask(slot_idx as u32, mask_words) {
+                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = tx.send(StreamEvent::Error(err.to_string()));
+                        let _ = engine.reset_slot(slot_idx as u32);
+                        continue;
+                    }
+                }
+            }
+            let gpu_sample_first =
+                will_finish_prefill && !sampling.has_penalties() && (!sampling.is_greedy() || first_mask.is_some());
             let sp_first = if gpu_sample_first {
                 Some(loopy_cuda::glimmer::GlmSampleParam {
-                    temp: sampling.temperature,
+                    temp: if sampling.is_greedy() { 0.0 } else { sampling.temperature },
                     top_p: sampling.top_p,
                     min_p: sampling.min_p,
                     top_k: sampling.top_k as u32,
-                    rng_u: sampler.next_uniform_f32(),
+                    rng_u: if sampling.is_greedy() {
+                        0.0
+                    } else {
+                        sampler.next_uniform_f32()
+                    },
+                    has_mask: u32::from(first_mask.is_some()),
+                    mask_slot: slot_idx as u32,
                 })
             } else {
                 None
@@ -2852,6 +2981,9 @@ fn run_glimmer_batch_drain<'a>(
                 sp_first.as_ref(),
             ) {
                 Ok((new_cursor, None)) => {
+                    if let Ok((u, m, ev, pr)) = engine.host_kv_stats() {
+                        metrics.update_host_kv(u, m, ev, pr);
+                    }
                     any_prefilling = true;
                     slots[slot_idx] = Some(GlimmerSlotState::Prefilling {
                         tx,
@@ -2861,6 +2993,7 @@ fn run_glimmer_batch_drain<'a>(
                         max_tokens,
                         sampling,
                         sampler,
+                        grammar,
                         preserve_special_tags,
                         stop_sequences,
                         start_time,
@@ -2868,13 +3001,21 @@ fn run_glimmer_batch_drain<'a>(
                     });
                 }
                 Ok((new_cursor, Some(device_first))) => {
+                    if let Ok((u, m, ev, pr)) = engine.host_kv_stats() {
+                        metrics.update_host_kv(u, m, ev, pr);
+                    }
                     let ttft_ms = start_time.elapsed().as_secs_f64() * 1000.0;
                     let chunk_len = new_cursor - cursor;
-                    let first_tok = if sampling.is_greedy() || gpu_sample_first {
+                    let first_tok = if !sampling.has_penalties() && (sampling.is_greedy() || gpu_sample_first) {
                         device_first
                     } else {
                         match engine.read_last_logits_into((chunk_len - 1) as u32, &mut logits_scratch) {
-                            Ok(()) => sampler.sample_with_history(&logits_scratch, &prompt_tokens),
+                            Ok(()) => {
+                                if let Some(ref mask_words) = first_mask {
+                                    apply_bitmask_to_logits(&mut logits_scratch, mask_words);
+                                }
+                                sampler.sample_with_history(&logits_scratch, &prompt_tokens)
+                            }
                             Err(err) => {
                                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                                 let _ = tx.send(StreamEvent::Error(err.to_string()));
@@ -2897,6 +3038,9 @@ fn run_glimmer_batch_drain<'a>(
                         });
                         let _ = engine.reset_slot(slot_idx as u32);
                         continue;
+                    }
+                    if let Some(ref mut g) = grammar {
+                        g.advance_token(first_tok);
                     }
 
                     let mut decoder = tokenizer.stream_decoder(!preserve_special_tags);
@@ -2939,6 +3083,7 @@ fn run_glimmer_batch_drain<'a>(
                         max_tokens,
                         sampling,
                         sampler,
+                        grammar,
                         history,
                         next_tok: first_tok,
                         emitted: 1,
@@ -2989,6 +3134,8 @@ fn run_glimmer_batch_drain<'a>(
                             min_p: sampling.min_p,
                             top_k: sampling.top_k as u32,
                             rng_u: sampler.next_uniform_f32(),
+                            has_mask: 0,
+                            mask_slot: 0,
                         });
                     } else {
                         batch_sample_params.push(loopy_cuda::glimmer::GlmSampleParam::default());
@@ -3016,17 +3163,38 @@ fn run_glimmer_batch_drain<'a>(
             break;
         }
 
-        let sp_slice = if any_gpu_sample {
-            Some(batch_sample_params.as_slice())
-        } else {
-            None
-        };
-
         let use_batch_spec = draft_len > 0
             && batch_spec_max_c > 0
             && batch_slots.len() <= batch_spec_max_c
             && !any_has_penalties
             && batch_rooms.iter().any(|&r| r > 1);
+
+        if !use_batch_spec {
+            for (bi, &sl_u32) in batch_slots.iter().enumerate() {
+                if let Some(GlimmerSlotState::Decoding {
+                    sampling,
+                    grammar: Some(ref g),
+                    ..
+                }) = slots[sl_u32 as usize].as_ref()
+                {
+                    if !sampling.has_penalties() {
+                        if let Some(mask_words) = g.current_mask() {
+                            if engine.set_logit_mask(bi as u32, &mask_words).is_ok() {
+                                batch_sample_params[bi].has_mask = 1;
+                                batch_sample_params[bi].mask_slot = bi as u32;
+                                any_gpu_sample = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sp_slice = if any_gpu_sample {
+            Some(batch_sample_params.as_slice())
+        } else {
+            None
+        };
 
         let step_res: Result<(), loopy_engine::EngineError> = if use_batch_spec {
             let histories: Vec<&[u32]> = batch_slots
@@ -3036,13 +3204,27 @@ fn run_glimmer_batch_drain<'a>(
                     _ => &[][..],
                 })
                 .collect();
-            engine.step_batch_spec_auto(
+            let slot_grammars: Vec<Option<&JsonGrammarSession>> = batch_slots
+                .iter()
+                .map(|&sl| match slots[sl as usize].as_ref() {
+                    Some(GlimmerSlotState::Decoding {
+                        grammar: Some(ref g),
+                        ..
+                    }) => Some(g),
+                    _ => None,
+                })
+                .collect();
+            engine.step_batch_spec_auto_with_masks(
                 &batch_slots,
                 &batch_in_toks,
                 &histories,
                 &batch_rooms,
                 sp_slice,
                 draft_len,
+                |bi, drafts| match slot_grammars[bi] {
+                    Some(g) => g.prepare_speculative_chain(drafts),
+                    None => (drafts.len(), Vec::new()),
+                },
                 &mut batch_spec_out,
             )
         } else {
@@ -3162,6 +3344,7 @@ fn run_glimmer_batch_drain<'a>(
                             max_tokens,
                             sampling,
                             mut sampler,
+                            mut grammar,
                             mut history,
                             next_tok: _,
                             mut emitted,
@@ -3180,6 +3363,11 @@ fn run_glimmer_batch_drain<'a>(
                             } else {
                                 match engine.read_last_logits_into(bi as u32, &mut logits_scratch) {
                                     Ok(()) => {
+                                        if let Some(mask_words) =
+                                            grammar.as_ref().and_then(|g| g.current_mask())
+                                        {
+                                            apply_bitmask_to_logits(&mut logits_scratch, &mask_words);
+                                        }
                                         single_fallback = [
                                             sampler.sample_with_history(&logits_scratch, &history),
                                         ];
@@ -3207,6 +3395,9 @@ fn run_glimmer_batch_drain<'a>(
                                     };
                                     finished_reason = Some((reason, stopped));
                                     break;
+                                }
+                                if let Some(ref mut g) = grammar {
+                                    g.advance_token(tok);
                                 }
 
                                 emitted += 1;
@@ -3268,6 +3459,7 @@ fn run_glimmer_batch_drain<'a>(
                                     max_tokens,
                                     sampling,
                                     sampler,
+                                    grammar,
                                     history,
                                     next_tok: last_tok,
                                     emitted,

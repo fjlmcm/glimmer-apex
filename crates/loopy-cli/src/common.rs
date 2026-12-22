@@ -95,6 +95,14 @@ pub struct RuntimeOpts {
     /// Expand Muse Glimmer's shared Paged KV pool across all remaining GPU VRAM beyond a single sequence's `--ctx-size` (up to `3.75M` FP8 or `7.06M` NF4 tokens on 48GB GPUs; falls back to `LOOPY_GLIMMER_MEGA_POOL=1`).
     #[arg(long)]
     pub mega_pool: bool,
+
+    /// Hot-swappable GGUF LoRA adapter(s) for Muse Glimmer (`[name=]path.gguf[:scale]`, repeatable up to 16; falls back to `LOOPY_GLIMMER_LORA`).
+    #[arg(long, value_name = "[NAME=]PATH[:SCALE]")]
+    pub lora: Vec<String>,
+
+    /// Tier-2 Pinned Host DRAM Radix KV Cache capacity in GiB for Muse Glimmer (`0` = disabled; falls back to `LOOPY_GLIMMER_HOST_KV_GB`).
+    #[arg(long, value_name = "GB")]
+    pub kv_host_cache_gb: Option<f32>,
 }
 
 impl RuntimeOpts {
@@ -126,6 +134,8 @@ impl Default for RuntimeOpts {
             tp: None,
             nvfp4: None,
             mega_pool: false,
+            lora: Vec::new(),
+            kv_host_cache_gb: None,
         }
     }
 }

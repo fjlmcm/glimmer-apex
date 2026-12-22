@@ -2,19 +2,20 @@
 
 use half::bf16;
 use loopy_cuda::glimmer::{
-    GlmVisDesc, GlmVisionContext, GLM_VIS_F32_FFN_DN_B, GLM_VIS_F32_FFN_UP_B, GLM_VIS_F32_LN1_B,
-    GLM_VIS_F32_LN1_W, GLM_VIS_F32_LN2_B, GLM_VIS_F32_LN2_W, GLM_VIS_F32_OUT_B,
+    GlmVisBatchInput, GlmVisDesc, GlmVisionContext, GLM_VIS_F32_FFN_DN_B, GLM_VIS_F32_FFN_UP_B,
+    GLM_VIS_F32_LN1_B, GLM_VIS_F32_LN1_W, GLM_VIS_F32_LN2_B, GLM_VIS_F32_LN2_W, GLM_VIS_F32_OUT_B,
     GLM_VIS_F32_POS_TABLE, GLM_VIS_F32_POST_LN_B, GLM_VIS_F32_POST_LN_W, GLM_VIS_F32_PRE_LN_B,
     GLM_VIS_F32_PRE_LN_W, GLM_VIS_F32_QKV_B, GLM_VIS_MAT_FFN_DN, GLM_VIS_MAT_FFN_UP,
     GLM_VIS_MAT_MM0, GLM_VIS_MAT_MM1, GLM_VIS_MAT_MM2, GLM_VIS_MAT_OUT, GLM_VIS_MAT_PATCH,
-    GLM_VIS_MAT_QKV,
+    GLM_VIS_MAT_PATCH_T0, GLM_VIS_MAT_PATCH_T1, GLM_VIS_MAT_QKV,
 };
 use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_mm::{
     decode_glimmer_rgb_batch, default_glimmer_max_image_tokens, prepare_glimmer_image,
-    GLIMMER_MERGE_SIZE, GLIMMER_PATCH_IN_PAD, GLIMMER_PATCH_IN_RAW, GLIMMER_POS_GRID,
+    GlimmerDecodedRgb, GlimmerRawImage, GLIMMER_MERGE_SIZE, GLIMMER_PATCH_IN_PAD,
+    GLIMMER_PATCH_IN_RAW, GLIMMER_POS_GRID,
 };
 
 fn vis_tensor_err(name: &str, reason: impl Into<String>) -> EngineError {
@@ -151,13 +152,23 @@ impl CudaGlimmerVision {
             None
         };
         let mut patch_mat = vec![0u16; hidden * GLIMMER_PATCH_IN_PAD];
+        let mut patch_t0_mat = vec![0u16; hidden * GLIMMER_PATCH_IN_PAD];
+        let mut patch_t1_mat = vec![0u16; hidden * GLIMMER_PATCH_IN_PAD];
         for r in 0..hidden {
             let src0 = &w_p0[r * GLIMMER_PATCH_IN_RAW..(r + 1) * GLIMMER_PATCH_IN_RAW];
             let dst = &mut patch_mat[r * GLIMMER_PATCH_IN_PAD..r * GLIMMER_PATCH_IN_PAD + GLIMMER_PATCH_IN_RAW];
+            let dst0 =
+                &mut patch_t0_mat[r * GLIMMER_PATCH_IN_PAD..r * GLIMMER_PATCH_IN_PAD + GLIMMER_PATCH_IN_RAW];
+            let dst1 =
+                &mut patch_t1_mat[r * GLIMMER_PATCH_IN_PAD..r * GLIMMER_PATCH_IN_PAD + GLIMMER_PATCH_IN_RAW];
+            for c in 0..GLIMMER_PATCH_IN_RAW {
+                dst0[c] = bf16::from_f32(src0[c]).to_bits();
+            }
             if let Some(ref p1) = w_p1 {
                 let src1 = &p1[r * GLIMMER_PATCH_IN_RAW..(r + 1) * GLIMMER_PATCH_IN_RAW];
                 for c in 0..GLIMMER_PATCH_IN_RAW {
                     dst[c] = bf16::from_f32(src0[c] + src1[c]).to_bits();
+                    dst1[c] = bf16::from_f32(src1[c]).to_bits();
                 }
             } else {
                 for c in 0..GLIMMER_PATCH_IN_RAW {
@@ -172,7 +183,23 @@ impl CudaGlimmerVision {
             hidden as u32,
             GLIMMER_PATCH_IN_PAD as u32,
         )?;
+        ctx.set_bf16_mat(
+            0,
+            GLM_VIS_MAT_PATCH_T0,
+            &patch_t0_mat,
+            hidden as u32,
+            GLIMMER_PATCH_IN_PAD as u32,
+        )?;
+        ctx.set_bf16_mat(
+            0,
+            GLM_VIS_MAT_PATCH_T1,
+            &patch_t1_mat,
+            hidden as u32,
+            GLIMMER_PATCH_IN_PAD as u32,
+        )?;
         drop(patch_mat);
+        drop(patch_t0_mat);
+        drop(patch_t1_mat);
 
         let pos_elems = (GLIMMER_POS_GRID as usize) * (GLIMMER_POS_GRID as usize) * hidden;
         let pos_table = read_f32_vec(mmproj, "v.position_embd.weight", pos_elems)?;
@@ -370,6 +397,103 @@ impl CudaGlimmerVision {
             for d in slice {
                 let len = d.n_merged * self.llm_dim;
                 results.push((d.n_merged, batch_buf[m_off..m_off + len].to_vec()));
+                m_off += len;
+            }
+            idx = end;
+        }
+        Ok(results)
+    }
+
+    /// Batch-encodes mixed static images and 2-frame video temporal groups (`GlimmerRawImage`)
+    /// through the 50-layer ViT on the GPU in minimal batched passes (`sum(n_patches) <= max_patches`).
+    pub fn encode_raw_media_batch(
+        &mut self,
+        media: &[GlimmerRawImage],
+    ) -> Result<Vec<(usize, Vec<f32>)>> {
+        if media.is_empty() {
+            return Ok(Vec::new());
+        }
+        if media.iter().all(|m| m.temporal_pair.is_none()) {
+            let payloads: Vec<&[u8]> = media.iter().map(|m| m.bytes.as_slice()).collect();
+            return self.encode_images_batch(&payloads);
+        }
+
+        // Decode any static images in parallel first while borrowing pre-decoded video RGB pairs.
+        let mut static_indices = Vec::new();
+        let mut static_payloads = Vec::new();
+        for (i, m) in media.iter().enumerate() {
+            if m.temporal_pair.is_none() {
+                static_indices.push(i);
+                static_payloads.push(m.bytes.as_slice());
+            }
+        }
+        let decoded_statics = if static_payloads.is_empty() {
+            Vec::new()
+        } else {
+            decode_glimmer_rgb_batch(&static_payloads, self.max_image_tokens)?
+        };
+        let mut static_slots: Vec<Option<GlimmerDecodedRgb>> = vec![None; media.len()];
+        for (idx, dec) in static_indices.into_iter().zip(decoded_statics) {
+            static_slots[idx] = Some(dec);
+        }
+
+        let mut results = Vec::with_capacity(media.len());
+        let mut batch_buf: Vec<f32> = Vec::new();
+        let mut idx = 0usize;
+        while idx < media.len() {
+            let mut end = idx;
+            let mut sum_patches = 0u32;
+            let mut sum_merged = 0usize;
+            while end < media.len() {
+                let (np, nm) = if let Some(ref tp) = media[end].temporal_pair {
+                    (tp.n_patches, media[end].n_merged)
+                } else {
+                    let d = static_slots[end].as_ref().expect("decoded static image");
+                    (d.n_patches, d.n_merged)
+                };
+                if end > idx && sum_patches.saturating_add(np) > self.max_patches {
+                    break;
+                }
+                sum_patches = sum_patches.saturating_add(np);
+                sum_merged += nm;
+                end += 1;
+            }
+
+            let mut inputs: Vec<GlmVisBatchInput<'_>> = Vec::with_capacity(end - idx);
+            let mut merged_counts: Vec<usize> = Vec::with_capacity(end - idx);
+            for slot_i in idx..end {
+                if let Some(ref tp) = media[slot_i].temporal_pair {
+                    inputs.push(GlmVisBatchInput {
+                        rgb: tp.rgb_t0.as_slice(),
+                        rgb_t1: Some(tp.rgb_t1.as_slice()),
+                        orig_h: tp.orig_h,
+                        orig_w: tp.orig_w,
+                        grid_h: tp.grid_h,
+                        grid_w: tp.grid_w,
+                        pool_factor: tp.pool_factor,
+                    });
+                    merged_counts.push(media[slot_i].n_merged);
+                } else {
+                    let d = static_slots[slot_i].as_ref().expect("decoded static image");
+                    inputs.push(GlmVisBatchInput {
+                        rgb: d.rgb.as_slice(),
+                        rgb_t1: None,
+                        orig_h: d.orig_h,
+                        orig_w: d.orig_w,
+                        grid_h: d.grid_h,
+                        grid_w: d.grid_w,
+                        pool_factor: 1,
+                    });
+                    merged_counts.push(d.n_merged);
+                }
+            }
+            batch_buf.resize(sum_merged * self.llm_dim, 0.0);
+            self.ctx.encode_media_batch(&inputs, &mut batch_buf)?;
+
+            let mut m_off = 0usize;
+            for nm in merged_counts {
+                let len = nm * self.llm_dim;
+                results.push((nm, batch_buf[m_off..m_off + len].to_vec()));
                 m_off += len;
             }
             idx = end;
