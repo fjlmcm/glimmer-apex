@@ -81,6 +81,92 @@ pub struct GlimmerPreparedImage {
     pub rope_sin: Vec<f32>,
 }
 
+/// Decoded raw RGB8 image + target patch grid for GPU-side Lanczos3 resize & batched ViT execution.
+#[derive(Clone, Debug)]
+pub struct GlimmerDecodedRgb {
+    pub rgb: Vec<u8>,
+    pub orig_h: u32,
+    pub orig_w: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub n_patches: u32,
+    pub n_merged: usize,
+}
+
+/// Decodes compressed image bytes into raw RGB8 pixels and computes target `grid_h x grid_w`
+/// without CPU resizing or patch extraction (all performed on GPU by `loopy_glm_vis_encode_rgb_batch`).
+pub fn decode_glimmer_rgb(image_bytes: &[u8], max_image_tokens: u32) -> Result<GlimmerDecodedRgb> {
+    let img = image::load_from_memory(image_bytes)
+        .map_err(|e| EngineError::InvalidArgument(format!("failed to decode image: {e}")))?;
+    let (orig_w, orig_h) = (img.width(), img.height());
+    if orig_w == 0 || orig_h == 0 {
+        return Err(EngineError::InvalidArgument(
+            "image has zero width or height".into(),
+        ));
+    }
+    let factor = GLIMMER_PATCH_SIZE * GLIMMER_MERGE_SIZE;
+    let (target_h, target_w) = smart_resize(orig_h, orig_w, factor, max_image_tokens);
+    let grid_h = target_h / GLIMMER_PATCH_SIZE;
+    let grid_w = target_w / GLIMMER_PATCH_SIZE;
+    let n_patches = grid_h * grid_w;
+    let n_merged = ((grid_h / GLIMMER_MERGE_SIZE) * (grid_w / GLIMMER_MERGE_SIZE)) as usize;
+    let rgb = img.into_rgb8().into_raw();
+    Ok(GlimmerDecodedRgb {
+        rgb,
+        orig_h,
+        orig_w,
+        grid_h,
+        grid_w,
+        n_patches,
+        n_merged,
+    })
+}
+
+/// Decodes a batch of compressed images into raw RGB8 in parallel across CPU threads.
+pub fn decode_glimmer_rgb_batch(
+    payloads: &[&[u8]],
+    max_image_tokens: u32,
+) -> Result<Vec<GlimmerDecodedRgb>> {
+    if payloads.len() <= 1 {
+        return payloads
+            .iter()
+            .map(|b| decode_glimmer_rgb(b, max_image_tokens))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(payloads.len())
+        .min(16);
+    if workers <= 1 {
+        return payloads
+            .iter()
+            .map(|b| decode_glimmer_rgb(b, max_image_tokens))
+            .collect();
+    }
+    let per = payloads.len().div_ceil(workers);
+    let chunk_results: Vec<Result<Vec<GlimmerDecodedRgb>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in payloads.chunks(per) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|b| decode_glimmer_rgb(b, max_image_tokens))
+                    .collect::<Result<Vec<_>>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("image decode worker panicked"))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(payloads.len());
+    for res in chunk_results {
+        out.extend(res?);
+    }
+    Ok(out)
+}
+
 /// Decodes a `data:image/...;base64,...` data URL into raw image bytes.
 pub fn decode_data_url_image(url: &str) -> Result<Vec<u8>> {
     let trimmed = url.trim();

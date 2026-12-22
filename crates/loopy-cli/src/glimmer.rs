@@ -180,8 +180,7 @@ mod cuda {
         model: &Path,
         drafter: Option<&Path>,
         ctx_size: Option<usize>,
-        cvec: Option<&Path>,
-        cvec_scale: Option<f32>,
+        ropts: &crate::common::RuntimeOpts,
         mmproj: Option<&Path>,
     ) -> anyhow::Result<Loaded> {
         let t0 = Instant::now();
@@ -191,11 +190,20 @@ mod cuda {
             .or_else(|| std::env::var("LOOPY_GLIMMER_CTX").ok().and_then(|v| v.trim().parse().ok()))
             .unwrap_or(DEFAULT_CTX);
         let mut opts = GlimmerCudaOptions::from_env(ctx);
-        if let Some(p) = cvec {
-            opts.cvec_path = Some(p.to_path_buf());
+        if let Some(ref p) = ropts.cvec {
+            opts.cvec_path = Some(p.clone());
         }
-        if let Some(s) = cvec_scale {
+        if let Some(s) = ropts.cvec_scale {
             opts.cvec_scale = s;
+        }
+        if let Some(bits) = ropts.kv_bits {
+            opts.kv_bits = bits;
+        }
+        if let Some(tp) = ropts.tp {
+            opts.tp = tp;
+        }
+        if let Some(fp4) = ropts.nvfp4 {
+            opts.nvfp4 = fp4;
         }
         if let Some(m) = mmproj {
             anyhow::ensure!(m.exists(), "Vision mmproj GGUF not found: {}", m.display());
@@ -310,8 +318,7 @@ mod cuda {
             model,
             drafter.as_deref().filter(|_| use_drafter),
             args.ctx_size,
-            args.runtime_opts.cvec.as_deref(),
-            args.runtime_opts.cvec_scale,
+            &args.runtime_opts,
             mmproj.as_deref(),
         )?;
         let spec_name = if use_drafter { "dflash2" } else { "off" };
@@ -546,7 +553,13 @@ mod cuda {
     pub fn execute_bench(args: BenchArgs, entries: Option<&[PromptEntry]>) -> anyhow::Result<()> {
         let drafter = resolve_drafter(&args.model, args.assistant.as_deref());
         let (use_drafter, draft_len) = resolve_glimmer_spec(args.spec, args.draft_len, drafter.is_some())?;
-        let mut rt = load(&args.model, drafter.as_deref().filter(|_| use_drafter), args.ctx_size, None, None, None)?;
+        let mut rt = load(
+            &args.model,
+            drafter.as_deref().filter(|_| use_drafter),
+            args.ctx_size,
+            &args.runtime_opts,
+            args.runtime_opts.mmproj.as_deref(),
+        )?;
         let reps: usize = std::env::var("LOOPY_BENCH_REPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())

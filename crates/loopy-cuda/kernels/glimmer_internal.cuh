@@ -1,0 +1,260 @@
+// Internal device/host definitions shared between glimmer.cu and glimmer_fast.cu.
+#pragma once
+
+#include "common.cuh"
+#include "glimmer_api.h"
+
+#include <stdint.h>
+
+struct GlmStep {
+    uint32_t pos0;                 // position of pass token 0 (batch_mode == 0)
+    uint32_t n_tok;
+    uint32_t slot0;                // sequence slot (batch_mode == 0)
+    uint32_t batch_mode;           // 0 = single-slot pass, 1 = multi-slot batched pass
+    uint32_t has_embd_override;    // 1 = override masked token rows from embd_override
+    uint32_t has_sampling;         // 1 = per-head-token GPU stochastic sampling enabled
+    uint32_t tok_slot[GLM_MAX_TOK];
+    uint32_t tok_pos[GLM_MAX_TOK];
+    uint32_t tok_end_pos[GLM_MAX_TOK]; // inclusive last key position for non-causal batched drafter blocks
+    uint8_t embd_mask[GLM_MAX_TOK];
+    uint8_t sample_on[GLM_MAX_TOK];
+    float sample_temp[GLM_MAX_TOK];
+    float sample_top_p[GLM_MAX_TOK];
+    float sample_min_p[GLM_MAX_TOK];
+    uint32_t sample_top_k[GLM_MAX_TOK];
+    float sample_u[GLM_MAX_TOK];
+    uint32_t tok[GLM_MAX_TOK];
+    uint32_t out_tok[GLM_MAX_TOK];
+    float out_val[GLM_MAX_TOK];
+};
+
+__device__ __forceinline__ float glm_sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float glm_warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float glm_ld_parts(
+    const float* base, uint64_t seg_stride, uint32_t n_seg, uint64_t idx
+) {
+    float v = loopy_ld_act(base + idx);
+    for (uint32_t s = 1; s < n_seg; ++s) {
+        v += loopy_ld_act(base + s * seg_stride + idx);
+    }
+    return v;
+}
+
+// Extended-range finite 8-bit float (kv8) encoders/decoders.
+__device__ __forceinline__ uint8_t f32_to_kv8(float x) {
+    if (!(x == x) || x == 0.0f) {
+        return 0u;
+    }
+    x = fmaxf(-480.0f, fminf(480.0f, x));
+    const uint32_t h = __half_as_ushort(__float2half_rn(x));
+    const uint32_t sign = (h >> 8) & 0x80u;
+    const uint32_t hmag = h & 0x7FFFu;
+    const uint32_t exp5 = hmag >> 10;
+    if (exp5 >= 9u) {
+        const uint32_t r = hmag + 0x3Fu + ((hmag >> 7) & 1u);
+        if ((r >> 10) > 23u) {
+            return static_cast<uint8_t>(sign | 0x7Fu);
+        }
+        return static_cast<uint8_t>(sign | ((r >> 7) - 0x40u));
+    }
+    const uint32_t sub = static_cast<uint32_t>(__float2int_rn(fabsf(x) * 512.0f));
+    return sub == 0u ? 0u : static_cast<uint8_t>(sign | min(sub, 8u));
+}
+
+__device__ __forceinline__ uint16_t kv8_to_hbits(uint32_t b) {
+    const uint32_t m = b & 0x7Fu;
+    if (m >= 8u) {
+        return static_cast<uint16_t>(((b & 0x80u) << 8) | ((m + 0x40u) << 7));
+    }
+    if (m == 0u) {
+        return 0u;
+    }
+    const uint16_t h = __half_as_ushort(__float2half_rn(static_cast<float>(m) * (1.0f / 512.0f)));
+    return static_cast<uint16_t>(h | ((b & 0x80u) << 8));
+}
+
+__device__ __forceinline__ unsigned long long unpack_kv8x4(uint32_t w) {
+    const uint32_t h0 = kv8_to_hbits(w & 0xFFu);
+    const uint32_t h1 = kv8_to_hbits((w >> 8) & 0xFFu);
+    const uint32_t h2 = kv8_to_hbits((w >> 16) & 0xFFu);
+    const uint32_t h3 = kv8_to_hbits((w >> 24) & 0xFFu);
+    return static_cast<unsigned long long>(h0 | (h1 << 16))
+        | (static_cast<unsigned long long>(h2 | (h3 << 16)) << 32);
+}
+
+// Non-linear sign-magnitude 4-bit NormalFloat (NF4_64) encoders/decoders for 4-bit Global KV.
+// Magnitudes {0.0, 0.09106445, 0.18481445, 0.28442383, 0.39477539, 0.52490234, 0.69628906, 1.0};
+// bit 3 is sign, code 0 is exact 0.0f so zero-initialized unused tile slots never produce NaN.
+__device__ __forceinline__ uint32_t f32_to_nf4(float x, float inv_s) {
+    const float a = fabsf(x) * inv_s;
+    const uint32_t m = static_cast<uint32_t>(a > 0.04552502f)
+        + static_cast<uint32_t>(a > 0.13791173f)
+        + static_cast<uint32_t>(a > 0.23460741f)
+        + static_cast<uint32_t>(a > 0.33967943f)
+        + static_cast<uint32_t>(a > 0.45999527f)
+        + static_cast<uint32_t>(a > 0.61063293f)
+        + static_cast<uint32_t>(a > 0.84809640f);
+    return (m != 0u && x < 0.0f) ? (m | 8u) : m;
+}
+
+__device__ __forceinline__ void nf4x4_to_h2_unit(uint32_t c16, __half2& h01, __half2& h23) {
+    const uint32_t m4 = c16 & 0x7777u;
+    const uint32_t lo4 = __byte_perm(0x8DEAA400u, 0x00923351u, m4);
+    const uint32_t hi_pos = __byte_perm(0x34312D00u, 0x3C393836u, m4);
+    const uint32_t hi_neg = __byte_perm(0xB4B1AD00u, 0xBCB9B8B6u, m4);
+    const uint32_t hi4 = __byte_perm(hi_pos, hi_neg, 0x3210u | ((c16 & 0x8888u) >> 1));
+    const uint32_t b01 = __byte_perm(lo4, hi4, 0x5140u);
+    const uint32_t b23 = __byte_perm(lo4, hi4, 0x7362u);
+    h01 = *reinterpret_cast<const __half2*>(&b01);
+    h23 = *reinterpret_cast<const __half2*>(&b23);
+}
+
+__device__ __forceinline__ unsigned long long unpack_nf4x4_k(uint32_t c16, __half s) {
+    __half2 h01, h23;
+    nf4x4_to_h2_unit(c16, h01, h23);
+    const __half2 s2 = __half2half2(s);
+    const __half2 r01 = __hmul2(h01, s2);
+    const __half2 r23 = __hmul2(h23, s2);
+    uint32_t u01, u23;
+    __builtin_memcpy(&u01, &r01, 4);
+    __builtin_memcpy(&u23, &r23, 4);
+    return static_cast<unsigned long long>(u01) | (static_cast<unsigned long long>(u23) << 32);
+}
+
+__device__ __forceinline__ unsigned long long unpack_nf4x4_v(uint32_t w32, bool hi_nib, unsigned long long s4_bits) {
+    uint32_t x = (hi_nib ? (w32 >> 4) : w32) & 0x0F0F0F0Fu;
+    x = (x | (x >> 4)) & 0x00FF00FFu;
+    const uint32_t c16 = (x | (x >> 8)) & 0xFFFFu;
+    __half2 h01, h23;
+    nf4x4_to_h2_unit(c16, h01, h23);
+    const uint32_t sb01 = static_cast<uint32_t>(s4_bits);
+    const uint32_t sb23 = static_cast<uint32_t>(s4_bits >> 32);
+    const __half2 r01 = __hmul2(h01, *reinterpret_cast<const __half2*>(&sb01));
+    const __half2 r23 = __hmul2(h23, *reinterpret_cast<const __half2*>(&sb23));
+    uint32_t u01, u23;
+    __builtin_memcpy(&u01, &r01, 4);
+    __builtin_memcpy(&u23, &r23, 4);
+    return static_cast<unsigned long long>(u01) | (static_cast<unsigned long long>(u23) << 32);
+}
+
+__device__ __forceinline__ uint32_t glm_resolve_phys_tile(
+    const uint32_t* page_table, uint32_t max_pages, uint32_t ring_tiles, uint32_t slot, uint32_t lt
+) {
+    if (page_table != nullptr) {
+        const uint32_t pg = loopy_ld_act(page_table + static_cast<uint64_t>(slot) * max_pages + (lt >> 4));
+        return pg * GLM_PAGE_TILES + (lt & 15u);
+    }
+    if (ring_tiles != 0u) {
+        return slot * ring_tiles + (lt % ring_tiles);
+    }
+    return lt;
+}
+
+// Fast multi-query causal FlashAttention-2 prefill arguments (glimmer_fast.cu).
+struct GlmFastPrefillAttnArgs {
+    const GlmStep* st;
+    const float* y;
+    const float* q_norm;
+    const float* freq;
+    const __half* kv_k;
+    const __half* kv_v;
+    const uint8_t* kv_k8;
+    const uint8_t* kv_v8;
+    const uint8_t* kv_k4;
+    const uint8_t* kv_v4;
+    const __half* kv_ks;
+    const __half* kv_vs;
+    const uint32_t* page_table;
+    uint32_t max_pages;
+    uint32_t ring_tiles;
+    float* out;
+    uint64_t y_seg_stride;
+    uint32_t y_seg;
+    uint32_t y_stride;
+    uint32_t q_off;
+    uint32_t gate_off;
+    uint32_t n_tok;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t neox;
+    float eps;
+    float kq_scale;
+};
+
+// Fast FMA tiled INT8 GEMM arguments (glimmer_fast.cu).
+struct GlmFastGemmArgs {
+    const uint8_t* tiles;
+    const int8_t* codes;
+    const float* scale;
+    const int32_t* gsum;
+    float* out;
+    uint64_t out_seg_stride;
+    uint32_t n_rt;
+    uint32_t n_groups;
+    uint32_t k_split;
+    uint32_t n_tok;
+    uint32_t code_stride;
+    uint32_t gsum_stride;
+    uint32_t out_stride;
+};
+
+// Blackwell sm_120a native NVFP4 (mxf4nvf4) activation quantizer & GEMM arguments (glimmer_fast.cu).
+struct GlmNvfp4QuantArgs {
+    const float* h_in;     // [n_tok][k]
+    uint2* q1;             // [n_tok][n_groups][4][4] (step64 m in 0..3, tig in 0..3 -> {b0, b1})
+    uint2* q2;             // second E2M1 plane (when two_term != 0)
+    uint32_t* sf1;         // [n_tok][n_groups][4] packed 4x UE4M3 scales per 64-element step
+    uint32_t* sf2;         // second scale plane (when two_term != 0)
+    float* gscale;         // [n_tok] per-token global FP4 scale G
+    float* usum;           // [n_tok][gsum_stride] sum(h_g) / G for G256 offset correction
+    uint32_t k;
+    uint32_t n_groups;
+    uint32_t group_stride; // kmax / 256
+    uint32_t two_term;
+};
+
+struct GlmNvfp4GemmArgs {
+    const uint8_t* tiles;  // G256 weight tiles (0 extra weight VRAM)
+    const uint2* q1;
+    const uint2* q2;
+    const uint32_t* sf1;
+    const uint32_t* sf2;
+    const float* gscale;
+    const float* usum;
+    float* out;
+    uint64_t out_seg_stride;
+    uint32_t n_rt;
+    uint32_t n_groups;
+    uint32_t group_stride;
+    uint32_t k_split;
+    uint32_t n_tok;
+    uint32_t out_stride;
+    uint32_t two_term_w;
+    uint32_t two_term_a;
+};
+
+bool glm_fast_sm120a_available();
+cudaError_t glm_fast_init_kernels();
+cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const GlmFastPrefillAttnArgs& a);
+cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
+cudaError_t glm_launch_nvfp4_quant(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
+cudaError_t glm_launch_nvfp4_gemm(cudaStream_t stream, bool pdl, const GlmNvfp4GemmArgs& a);
+cudaError_t glm_launch_tp2_publish(
+    cudaStream_t stream, const float* raw, float* my_comm, uint64_t seg_stride, uint32_t n_seg,
+    uint32_t total_floats
+);
+cudaError_t glm_launch_tp2_reduce(
+    cudaStream_t stream, const float* my_comm, const float* peer_comm, float* out,
+    uint32_t total_floats
+);

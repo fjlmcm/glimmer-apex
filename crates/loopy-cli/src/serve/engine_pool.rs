@@ -1801,11 +1801,19 @@ fn encode_glimmer_images(
     if raw_images.is_empty() {
         return Ok(Vec::new());
     }
+    let payloads: Vec<&[u8]> = raw_images.iter().map(|img| img.bytes.as_slice()).collect();
+    let encoded = engine
+        .encode_images_batch(&payloads)
+        .map_err(|e| format!("vision encoding failed: {e}"))?;
+    if encoded.len() != raw_images.len() {
+        return Err(format!(
+            "vision batch count mismatch: expected {}, got {}",
+            raw_images.len(),
+            encoded.len()
+        ));
+    }
     let mut out = Vec::with_capacity(raw_images.len());
-    for img in raw_images {
-        let (n_merged, embeds) = engine
-            .encode_image(&img.bytes)
-            .map_err(|e| format!("vision encoding failed: {e}"))?;
+    for (img, (n_merged, embeds)) in raw_images.iter().zip(encoded) {
         if n_merged != img.n_merged {
             return Err(format!(
                 "vision token count mismatch: header predicted {}, ViT produced {n_merged}",
@@ -1900,6 +1908,7 @@ pub fn spawn_glimmer_worker(
                             &rx,
                             &stop_ids,
                             &tokenizer,
+                            draft_len,
                             &metrics,
                         );
                     }
@@ -1911,6 +1920,7 @@ pub fn spawn_glimmer_worker(
                         &rx,
                         &stop_ids,
                         &tokenizer,
+                        draft_len,
                         &metrics,
                     );
                 }
@@ -2019,7 +2029,7 @@ fn run_glimmer_single_or_handoff<'a>(
     match res {
         Ok((_, stats, engine_reason)) => {
             if let Some(last_tok) = handoff_tok {
-                let _ = engine.invalidate_single_stream_cache();
+                engine.detach_single_stream_slot0();
                 return Some(GlimmerSlotState::Decoding {
                     tx: job.tx,
                     prompt_tokens_len: prompt_len,
@@ -2068,6 +2078,7 @@ fn run_glimmer_single_or_handoff<'a>(
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn run_glimmer_batch_drain<'a>(
     engine: &mut CudaGlimmerEngine,
     initial_slot0: Option<GlimmerSlotState<'a>>,
@@ -2075,6 +2086,7 @@ fn run_glimmer_batch_drain<'a>(
     rx: &mpsc::Receiver<InferenceJob>,
     stop_ids: &[u32],
     tokenizer: &'a Tokenizer,
+    draft_len: usize,
     metrics: &Arc<ServerMetrics>,
 ) {
     let max_slots = engine.max_slots() as usize;
@@ -2088,8 +2100,15 @@ fn run_glimmer_batch_drain<'a>(
     let mut logits_scratch: Vec<f32> = Vec::new();
     let mut batch_slots: Vec<u32> = Vec::with_capacity(max_slots);
     let mut batch_in_toks: Vec<u32> = Vec::with_capacity(max_slots);
+    let mut batch_rooms: Vec<usize> = Vec::with_capacity(max_slots);
     let mut batch_sample_params: Vec<loopy_cuda::glimmer::GlmSampleParam> = Vec::with_capacity(max_slots);
     let mut batch_out_toks: Vec<u32> = Vec::with_capacity(max_slots);
+    let mut batch_spec_out: Vec<Vec<u32>> = Vec::with_capacity(16);
+    let default_spec_c = (engine.dfl_max_slots() as usize).min(16);
+    let batch_spec_max_c: usize = std::env::var("LOOPY_GLIMMER_BATCH_SPEC_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_spec_c);
 
     loop {
         while let Ok(job) = rx.try_recv() {
@@ -2184,11 +2203,14 @@ fn run_glimmer_batch_drain<'a>(
                 .max_tokens
                 .max(1)
                 .min(max_ctx.saturating_sub(prompt_len + 1));
+            let matched_prefix = engine
+                .match_slot_radix_prefix(slot_idx as u32, &job.prompt_tokens, &images)
+                .unwrap_or(0);
             slots[slot_idx] = Some(GlimmerSlotState::Prefilling {
                 tx: job.tx,
                 prompt_tokens: job.prompt_tokens,
                 images,
-                cursor: 0,
+                cursor: matched_prefix,
                 max_tokens: eff_max_tokens,
                 sampling: job.sampling,
                 sampler: Sampler::new(job.sampling),
@@ -2362,21 +2384,30 @@ fn run_glimmer_batch_drain<'a>(
             }
         }
 
-        // Collect all Decoding slots for a single GPU `step_batch_sampled` launch.
+        // Collect all Decoding slots for a single GPU decode launch (`step_batch_spec_auto` for C<=16,
+        // `step_batch_sampled` for C>16).
         batch_slots.clear();
         batch_in_toks.clear();
+        batch_rooms.clear();
         batch_sample_params.clear();
         let mut any_gpu_sample = false;
+        let mut any_has_penalties = false;
         for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
             if let Some(GlimmerSlotState::Decoding {
                 next_tok,
                 sampling,
                 sampler,
+                emitted,
+                max_tokens,
                 ..
             }) = slot_opt
             {
                 batch_slots.push(slot_idx as u32);
                 batch_in_toks.push(*next_tok);
+                batch_rooms.push(max_tokens.saturating_sub(*emitted).max(1));
+                if sampling.has_penalties() {
+                    any_has_penalties = true;
+                }
                 if !sampling.is_greedy() && !sampling.has_penalties() {
                     any_gpu_sample = true;
                     batch_sample_params.push(loopy_cuda::glimmer::GlmSampleParam {
@@ -2405,7 +2436,34 @@ fn run_glimmer_batch_drain<'a>(
             None
         };
 
-        match engine.step_batch_sampled(&batch_slots, &batch_in_toks, sp_slice, &mut batch_out_toks) {
+        let use_batch_spec = draft_len > 0
+            && batch_spec_max_c > 0
+            && batch_slots.len() <= batch_spec_max_c
+            && !any_has_penalties
+            && batch_rooms.iter().any(|&r| r > 1);
+
+        let step_res: Result<(), loopy_engine::EngineError> = if use_batch_spec {
+            let histories: Vec<&[u32]> = batch_slots
+                .iter()
+                .map(|&sl| match slots[sl as usize].as_ref() {
+                    Some(GlimmerSlotState::Decoding { history, .. }) => history.as_slice(),
+                    _ => &[][..],
+                })
+                .collect();
+            engine.step_batch_spec_auto(
+                &batch_slots,
+                &batch_in_toks,
+                &histories,
+                &batch_rooms,
+                sp_slice,
+                draft_len,
+                &mut batch_spec_out,
+            )
+        } else {
+            engine.step_batch_sampled(&batch_slots, &batch_in_toks, sp_slice, &mut batch_out_toks)
+        };
+
+        match step_res {
             Ok(()) => {
                 for (bi, &slot_u32) in batch_slots.iter().enumerate() {
                     let slot_idx = slot_u32 as usize;
@@ -2428,11 +2486,18 @@ fn run_glimmer_batch_drain<'a>(
                         continue;
                     };
 
-                    let tok = if !sampling.has_penalties() {
-                        batch_out_toks[bi]
+                    let single_fallback: [u32; 1];
+                    let emitted_seq: &[u32] = if use_batch_spec {
+                        batch_spec_out[bi].as_slice()
+                    } else if !sampling.has_penalties() {
+                        single_fallback = [batch_out_toks[bi]];
+                        &single_fallback
                     } else {
                         match engine.read_last_logits_into(bi as u32, &mut logits_scratch) {
-                            Ok(()) => sampler.sample_with_history(&logits_scratch, &history),
+                            Ok(()) => {
+                                single_fallback = [sampler.sample_with_history(&logits_scratch, &history)];
+                                &single_fallback
+                            }
                             Err(err) => {
                                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                                 let _ = tx.send(StreamEvent::Error(err.to_string()));
@@ -2442,56 +2507,51 @@ fn run_glimmer_batch_drain<'a>(
                         }
                     };
 
-                    if stop_ids.contains(&tok) {
-                        let stopped = flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, None);
-                        let decode_secs = decode_start.elapsed().as_secs_f64();
-                        let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
-                            ((emitted - 1) as f64) / decode_secs
-                        } else {
-                            0.0
-                        };
-                        let reason = if stopped.is_some() {
-                            StopReason::Stop
-                        } else {
-                            StopReason::Eos
-                        };
-                        metrics.record_completion(prompt_tokens_len, emitted, ttft_ms, decode_tok_s);
-                        let _ = tx.send(StreamEvent::Done {
-                            finish_reason: reason,
-                            prompt_tokens: prompt_tokens_len,
-                            completion_tokens: emitted,
-                            ttft_ms,
-                            decode_tok_s,
-                            stop_sequence: stopped,
-                        });
-                        let _ = engine.reset_slot(slot_u32);
-                        continue;
-                    }
-
-                    emitted += 1;
-                    history.push(tok);
-                    let piece = decoder.push(tok);
-                    let mut stopped: Option<String> = None;
-                    if !piece.is_empty() {
-                        let (emit, hit) = stop_buf.push(&piece);
-                        if !emit.is_empty() {
-                            let _ = tx.send(StreamEvent::Delta(emit));
+                    let mut last_tok = 0u32;
+                    let mut finished_reason: Option<(StopReason, Option<String>)> = None;
+                    for &tok in emitted_seq {
+                        if stop_ids.contains(&tok) {
+                            let stopped = flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, None);
+                            let reason = if stopped.is_some() {
+                                StopReason::Stop
+                            } else {
+                                StopReason::Eos
+                            };
+                            finished_reason = Some((reason, stopped));
+                            break;
                         }
-                        stopped = hit;
+
+                        emitted += 1;
+                        history.push(tok);
+                        last_tok = tok;
+                        let piece = decoder.push(tok);
+                        let mut stopped: Option<String> = None;
+                        if !piece.is_empty() {
+                            let (emit, hit) = stop_buf.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = tx.send(StreamEvent::Delta(emit));
+                            }
+                            stopped = hit;
+                        }
+
+                        if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
+                            let stopped = flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, stopped);
+                            let reason = if stopped.is_some() {
+                                StopReason::Stop
+                            } else {
+                                StopReason::Length
+                            };
+                            finished_reason = Some((reason, stopped));
+                            break;
+                        }
                     }
 
-                    if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
-                        let stopped = flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, stopped);
+                    if let Some((reason, stopped)) = finished_reason {
                         let decode_secs = decode_start.elapsed().as_secs_f64();
                         let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
                             ((emitted - 1) as f64) / decode_secs
                         } else {
                             0.0
-                        };
-                        let reason = if stopped.is_some() {
-                            StopReason::Stop
-                        } else {
-                            StopReason::Length
                         };
                         metrics.record_completion(prompt_tokens_len, emitted, ttft_ms, decode_tok_s);
                         let _ = tx.send(StreamEvent::Done {
@@ -2511,7 +2571,7 @@ fn run_glimmer_batch_drain<'a>(
                             sampling,
                             sampler,
                             history,
-                            next_tok: tok,
+                            next_tok: last_tok,
                             emitted,
                             decoder,
                             stop_buf,

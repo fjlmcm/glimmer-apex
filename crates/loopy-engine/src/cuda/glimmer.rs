@@ -18,13 +18,15 @@ use loopy_cuda::glimmer::{
     GLM_DFL_F32_ATTN_NORM, GLM_DFL_F32_ENC_NORM, GLM_DFL_F32_FFN_CONV_BASE,
     GLM_DFL_F32_FFN_NORM, GLM_DFL_F32_K_NORM, GLM_DFL_F32_OUT_NORM, GLM_DFL_F32_Q_NORM,
     GLM_DFL_MAT_DOWN, GLM_DFL_MAT_FC, GLM_DFL_MAT_GU, GLM_DFL_MAT_KV_ALL, GLM_DFL_MAT_O,
-    GLM_DFL_MAT_QKV, GLM_FLAG_FP8_KV, GLM_FLAG_GRAPH, GLM_FLAG_PAGED_SWA, GLM_FLAG_PDL,
-    GLM_MAT_DOWN, GLM_MAT_GU, GLM_MAT_HEAD, GLM_MAT_O, GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS,
-    GLM_MAX_TOK, GLM_MAX_TOPK, GLM_PAGE_TOKENS, GLM_VEC_ATTN_NORM, GLM_VEC_CVEC,
-    GLM_VEC_FFN_NORM, GLM_VEC_K_NORM, GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN,
-    GLM_VEC_Q_NORM,
+    GLM_DFL_MAT_QKV, GLM_FLAG_FAST_PREFILL, GLM_FLAG_FP8_KV, GLM_FLAG_GRAPH, GLM_FLAG_NVFP4,
+    GLM_FLAG_PAGED_SWA, GLM_FLAG_PDL, GLM_FLAG_Q4_KV, GLM_MAT_DOWN, GLM_MAT_GU, GLM_MAT_HEAD,
+    GLM_MAT_O, GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK,
+    GLM_PAGE_TOKENS, GLM_VEC_ATTN_NORM, GLM_VEC_CVEC, GLM_VEC_FFN_NORM, GLM_VEC_K_NORM,
+    GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
 };
-use loopy_cuda::glimmer_layout::{pack_g256_embedding, pack_g256_tiles, G256Part};
+use loopy_cuda::glimmer_layout::{
+    pack_g256_embedding, pack_g256_tiles, G256Part, Q4K_BLOCK_BYTES,
+};
 use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
 use crate::cuda::glimmer_vision::CudaGlimmerVision;
@@ -77,9 +79,19 @@ pub struct GlimmerCudaOptions {
     pub mmproj_path: Option<PathBuf>,
     /// Store KV caches in 1-byte extended-range finite E4M3 (`kv8`, 2x capacity & bandwidth).
     pub fp8_kv: bool,
+    /// KV cache bit-width (`4` = NF4_64 paged global KV + FP8 SWA ring, `8` = FP8 E4M3, `16` = FP16).
+    pub kv_bits: u8,
+    /// Multi-query causal FlashAttention-2 prefill + FMA tiled prefill GEMMs.
+    pub fast_prefill: bool,
+    /// Blackwell `sm_120a` native `mxf4nvf4` Tensor Core GEMM mode (`0`=off, `1`=1W×2A, `2`=exact 2W×2A, `3`=1W×1A).
+    pub nvfp4: u8,
+    /// 256-token block-hashed Paged Radix Prefix Cache (Copy-on-Write global KV pages + SWA tail snapshots).
+    pub radix_cache: bool,
+    /// Zero-NCCL CUDA P2P tensor-parallel degree across local GPUs (`1` or `2`).
+    pub tp: usize,
     /// Use circular SWA ring buffers (39 target + 5 drafter layers) + 256-token paged global KV.
     pub paged_swa: bool,
-    /// Concurrent request slots supported by paged KV (`1..=32`).
+    /// Concurrent request slots supported by paged KV (`1..=96`).
     pub max_slots: usize,
     /// Explicit shared global KV page pool size (0 = auto-fit up to `ceil(ctx_len / 256)`).
     pub total_pages: usize,
@@ -88,6 +100,19 @@ pub struct GlimmerCudaOptions {
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name) {
         Ok(v) => !matches!(v.trim(), "0" | "false" | "off"),
+        Err(_) => default,
+    }
+}
+
+fn parse_nvfp4_env(default: u8) -> u8 {
+    match std::env::var("LOOPY_GLIMMER_NVFP4") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => 0,
+            "1" | "fast" => 1,
+            "2" | "exact" | "auto" | "true" | "on" => 2,
+            "3" | "turbo" => 3,
+            _ => default,
+        },
         Err(_) => default,
     }
 }
@@ -113,6 +138,11 @@ impl Default for GlimmerCudaOptions {
             cvec_scale: 1.0,
             mmproj_path: None,
             fp8_kv: true,
+            kv_bits: 8,
+            fast_prefill: true,
+            nvfp4: 3,
+            radix_cache: true,
+            tp: 1,
             paged_swa: true,
             max_slots: 1,
             total_pages: 0,
@@ -148,6 +178,12 @@ impl GlimmerCudaOptions {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "none" | "off" | "0" | "false"))
             .map(PathBuf::from);
+        let fp8_kv = env_flag("LOOPY_GLIMMER_FP8_KV", d.fp8_kv);
+        let default_bits = if fp8_kv { d.kv_bits } else { 16 };
+        let kv_bits = std::env::var("LOOPY_GLIMMER_KV_BITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(default_bits);
         Self {
             ctx_len,
             max_tok: num("LOOPY_GLIMMER_MAX_TOK", d.max_tok),
@@ -164,7 +200,12 @@ impl GlimmerCudaOptions {
             cvec_path,
             cvec_scale,
             mmproj_path,
-            fp8_kv: env_flag("LOOPY_GLIMMER_FP8_KV", d.fp8_kv),
+            fp8_kv,
+            kv_bits,
+            fast_prefill: env_flag("LOOPY_GLIMMER_FAST_PREFILL", d.fast_prefill),
+            nvfp4: parse_nvfp4_env(d.nvfp4),
+            radix_cache: env_flag("LOOPY_GLIMMER_RADIX_CACHE", d.radix_cache),
+            tp: num("LOOPY_GLIMMER_TP", d.tp),
             paged_swa: env_flag("LOOPY_GLIMMER_PAGED_SWA", d.paged_swa),
             max_slots: num("LOOPY_GLIMMER_MAX_SLOTS", d.max_slots).clamp(1, GLM_MAX_SLOTS),
             total_pages: num("LOOPY_GLIMMER_TOTAL_PAGES", d.total_pages),
@@ -342,17 +383,36 @@ fn pack(name: &str, parts: &[G256Part<'_>], cols: usize) -> Result<Vec<u8>> {
     pack_g256_tiles(parts, cols).map_err(|e| tensor_err(name, e.to_string()))
 }
 
+/// Slices column range `[col0 .. col0 + col_len)` (`256`-column Q4_K superblock aligned) out of a
+/// row-major `[full_cols, rows]` Q4_K matrix for Row-Parallel `TP=2` sharding.
+fn slice_q4k_cols(raw: &[u8], rows: usize, full_cols: usize, col0: usize, col_len: usize) -> Vec<u8> {
+    debug_assert_eq!(full_cols % 256, 0);
+    debug_assert_eq!(col0 % 256, 0);
+    debug_assert_eq!(col_len % 256, 0);
+    let src_rb = (full_cols / 256) * Q4K_BLOCK_BYTES;
+    let dst_rb = (col_len / 256) * Q4K_BLOCK_BYTES;
+    let off_b = (col0 / 256) * Q4K_BLOCK_BYTES;
+    let mut out = vec![0u8; rows * dst_rb];
+    for r in 0..rows {
+        let src_row = &raw[r * src_rb + off_b..r * src_rb + off_b + dst_rb];
+        out[r * dst_rb..(r + 1) * dst_rb].copy_from_slice(src_row);
+    }
+    out
+}
+
 struct DrafterState {
     dfl: GlmDrafter,
     config: DFlash2Config,
 }
 
-/// Muse Glimmer target (and optional DFlash-2 drafter) on one CUDA device.
+/// Muse Glimmer target (and optional DFlash-2 drafter + TP=2 peer shard) on CUDA.
 pub struct CudaGlimmerEngine {
     vision: Option<CudaGlimmerVision>,
     // Dropped before `ctx`: the drafter uses the target's stream and buffers.
     drafter: Option<DrafterState>,
+    // Dropped before `ctx_shard1`: `ctx` stops & joins the TP=2 worker thread before `ctx_shard1` frees GPU 1.
     ctx: GlmContext,
+    ctx_shard1: Option<GlmContext>,
     config: GlimmerConfig,
     opts: GlimmerCudaOptions,
     tokens: Vec<u32>,
@@ -372,11 +432,28 @@ impl CudaGlimmerEngine {
     /// reads; [`Self::load_with_drafter`] fills it in.
     pub fn load(gguf: &GgufFile, opts: GlimmerCudaOptions, tap_layers: &[usize]) -> Result<Self> {
         let mut opts = opts;
+        if !matches!(opts.tp, 1 | 2) {
+            return Err(EngineError::InvalidConfig(format!(
+                "unsupported Glimmer tensor-parallel degree tp={} (expected 1 or 2)",
+                opts.tp
+            )));
+        }
+        if !matches!(opts.kv_bits, 4 | 8 | 16) {
+            return Err(EngineError::InvalidConfig(format!(
+                "unsupported Glimmer kv_bits={} (expected 4, 8, or 16)",
+                opts.kv_bits
+            )));
+        }
+        if !opts.fp8_kv && opts.kv_bits == 8 {
+            opts.kv_bits = 16;
+        }
+        opts.fp8_kv = opts.kv_bits <= 8;
+
         if let Ok(v) = std::env::var("LOOPY_GLIMMER_MAX_TOK") {
             if let Ok(parsed) = v.trim().parse::<usize>() {
                 opts.max_tok = parsed;
             }
-        } else if opts.max_tok == GLM_MAX_TOK {
+        } else if opts.max_tok == GLM_MAX_TOK && opts.tp == 1 {
             if let Ok(dev) = loopy_cuda::CudaDevice::new(0) {
                 if dev.info().total_global_mem_bytes < (28usize << 30) {
                     opts.max_tok = 256;
@@ -398,21 +475,62 @@ impl CudaGlimmerEngine {
         if tap_layers.len() > GLM_MAX_TAPS || tap_layers.iter().any(|&l| l > config.n_layers) {
             return Err(EngineError::InvalidConfig(format!("tap layers {tap_layers:?} do not fit the target")));
         }
+        if opts.tp == 2 {
+            if config.n_kv_heads < 2 || config.n_kv_heads % 2 != 0 || (q_dim / 2) % 256 != 0 || ff < 512 || ff % 256 != 0 {
+                return Err(EngineError::Unsupported(format!(
+                    "TP=2 requires even n_kv_heads ({}), q_dim/2 % 256 == 0 (q_dim={q_dim}), and ff % 256 == 0 (ff={ff})",
+                    config.n_kv_heads
+                )));
+            }
+        }
         let max_slots = if opts.paged_swa {
             opts.max_slots.clamp(1, GLM_MAX_SLOTS) as u32
         } else {
             1
         };
-        let flags = (if opts.graphs { GLM_FLAG_GRAPH } else { 0 })
+        let kv_flag = match opts.kv_bits {
+            4 => GLM_FLAG_Q4_KV | GLM_FLAG_FP8_KV,
+            8 => GLM_FLAG_FP8_KV,
+            _ => 0,
+        };
+        let flags = (if opts.graphs && opts.tp == 1 { GLM_FLAG_GRAPH } else { 0 })
             | (if opts.pdl { GLM_FLAG_PDL } else { 0 })
-            | (if opts.fp8_kv { GLM_FLAG_FP8_KV } else { 0 })
-            | (if opts.paged_swa { GLM_FLAG_PAGED_SWA } else { 0 });
-        let mut desc = GlmDesc {
+            | kv_flag
+            | (if opts.paged_swa { GLM_FLAG_PAGED_SWA } else { 0 })
+            | (if opts.fast_prefill { GLM_FLAG_FAST_PREFILL } else { 0 })
+            | (if opts.nvfp4 > 0 { GLM_FLAG_NVFP4 } else { 0 });
+
+        // Load multimodal ViT on GPU 0 BEFORE creating/finalizing target shard(s) so `cudaMemGetInfo`
+        // inside `ctx.finalize()` sees exact remaining VRAM on GPU 0.
+        let vision = if let Some(ref mm_path) = opts.mmproj_path {
+            let mm_gguf = GgufFile::open(mm_path)?;
+            let vis = CudaGlimmerVision::load(&mm_gguf, d, config.rms_norm_eps)?;
+            eprintln!(
+                "[glimmer] loaded multimodal vision tower ({:.2} GiB VRAM, max_image_tokens={}) from {}",
+                vis.device_bytes()? as f64 / (1024.0 * 1024.0 * 1024.0),
+                vis.max_image_tokens(),
+                mm_path.display()
+            );
+            Some(vis)
+        } else {
+            None
+        };
+
+        let (n_heads_0, n_kv_0, q_dim_0, kv_dim_0, ff_0, ff_1) = if opts.tp == 2 {
+            let fg = ff / 256;
+            let f0 = fg.div_ceil(2) * 256;
+            let f1 = (fg / 2) * 256;
+            (config.n_heads / 2, config.n_kv_heads / 2, q_dim / 2, kv_dim / 2, f0, f1)
+        } else {
+            (config.n_heads, config.n_kv_heads, q_dim, kv_dim, ff, 0)
+        };
+
+        let mut desc0 = GlmDesc {
             n_layers: config.n_layers as u32,
             d: d as u32,
-            ff: ff as u32,
-            n_heads: config.n_heads as u32,
-            n_kv_heads: config.n_kv_heads as u32,
+            ff: ff_0 as u32,
+            n_heads: n_heads_0 as u32,
+            n_kv_heads: n_kv_0 as u32,
             head_dim: hd as u32,
             vocab: config.vocab_size as u32,
             window: config.sliding_window as u32,
@@ -423,6 +541,8 @@ impl CudaGlimmerEngine {
             flags,
             max_slots,
             total_pages: opts.total_pages as u32,
+            cuda_device: 0,
+            nvfp4_mode: opts.nvfp4 as u32,
             eps: config.rms_norm_eps,
             post_eps: config.post_norm_eps,
             rope_theta: config.rope_theta,
@@ -432,57 +552,73 @@ impl CudaGlimmerEngine {
             ..Default::default()
         };
         for (i, &l) in tap_layers.iter().enumerate() {
-            desc.tap_layers[i] = l as u32;
+            desc0.tap_layers[i] = l as u32;
         }
-        let mut ctx = GlmContext::new(&desc, &config.layer_is_swa)?;
+        let mut ctx = GlmContext::new(&desc0, &config.layer_is_swa)?;
 
         let embd = q4k_matrix(gguf, "token_embd.weight", d, config.vocab_size)?;
-        let rows = pack_g256_embedding(embd, config.vocab_size, d)
+        let embd_rows = pack_g256_embedding(embd, config.vocab_size, d)
             .map_err(|e| tensor_err("token_embd.weight", e.to_string()))?;
-        ctx.set_embd(&rows)?;
-        drop(rows);
+        ctx.set_embd(&embd_rows)?;
 
         let head = q4k_matrix(gguf, "output.weight", d, config.vocab_size)?;
         let tiles = pack("output.weight", &[G256Part { raw: head, rows: config.vocab_size }], d)?;
         ctx.set_matrix(0, GLM_MAT_HEAD, &tiles, config.vocab_size as u32, d as u32)?;
         drop(tiles);
-        ctx.set_vector(0, GLM_VEC_OUT_NORM, &f32_tensor(gguf, "output_norm.weight", d)?)?;
+        let out_norm_vec = f32_tensor(gguf, "output_norm.weight", d)?;
+        ctx.set_vector(0, GLM_VEC_OUT_NORM, &out_norm_vec)?;
 
+        let d_rb = (d / 256) * Q4K_BLOCK_BYTES;
         for il in 0..config.n_layers {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             let l = il as u32;
+            let raw_q = q4k_matrix(gguf, &n("attn_q"), d, q_dim)?;
+            let raw_k = q4k_matrix(gguf, &n("attn_k"), d, kv_dim)?;
+            let raw_v = q4k_matrix(gguf, &n("attn_v"), d, kv_dim)?;
+            let raw_g = q4k_matrix(gguf, &n("attn_gate"), d, q_dim)?;
+            let raw_o = q4k_matrix(gguf, &n("attn_output"), q_dim, d)?;
+            let raw_fg = q4k_matrix(gguf, &n("ffn_gate"), d, ff)?;
+            let raw_fu = q4k_matrix(gguf, &n("ffn_up"), d, ff)?;
+            let raw_fd = q4k_matrix(gguf, &n("ffn_down"), ff, d)?;
+
             let qkvg = pack(
                 &n("attn_q"),
                 &[
-                    G256Part { raw: q4k_matrix(gguf, &n("attn_q"), d, q_dim)?, rows: q_dim },
-                    G256Part { raw: q4k_matrix(gguf, &n("attn_k"), d, kv_dim)?, rows: kv_dim },
-                    G256Part { raw: q4k_matrix(gguf, &n("attn_v"), d, kv_dim)?, rows: kv_dim },
-                    G256Part { raw: q4k_matrix(gguf, &n("attn_gate"), d, q_dim)?, rows: q_dim },
+                    G256Part { raw: &raw_q[..q_dim_0 * d_rb], rows: q_dim_0 },
+                    G256Part { raw: &raw_k[..kv_dim_0 * d_rb], rows: kv_dim_0 },
+                    G256Part { raw: &raw_v[..kv_dim_0 * d_rb], rows: kv_dim_0 },
+                    G256Part { raw: &raw_g[..q_dim_0 * d_rb], rows: q_dim_0 },
                 ],
                 d,
             )?;
-            ctx.set_matrix(l, GLM_MAT_QKVG, &qkvg, (2 * q_dim + 2 * kv_dim) as u32, d as u32)?;
-            let o = pack(
-                &n("attn_output"),
-                &[G256Part { raw: q4k_matrix(gguf, &n("attn_output"), q_dim, d)?, rows: d }],
-                q_dim,
-            )?;
-            ctx.set_matrix(l, GLM_MAT_O, &o, d as u32, q_dim as u32)?;
+            ctx.set_matrix(l, GLM_MAT_QKVG, &qkvg, (2 * q_dim_0 + 2 * kv_dim_0) as u32, d as u32)?;
+
+            let o_packed = if opts.tp == 2 {
+                let o_sh = slice_q4k_cols(raw_o, d, q_dim, 0, q_dim_0);
+                pack(&n("attn_output"), &[G256Part { raw: &o_sh, rows: d }], q_dim_0)?
+            } else {
+                pack(&n("attn_output"), &[G256Part { raw: raw_o, rows: d }], q_dim)?
+            };
+            ctx.set_matrix(l, GLM_MAT_O, &o_packed, d as u32, q_dim_0 as u32)?;
+
             let gu = pack(
                 &n("ffn_gate"),
                 &[
-                    G256Part { raw: q4k_matrix(gguf, &n("ffn_gate"), d, ff)?, rows: ff },
-                    G256Part { raw: q4k_matrix(gguf, &n("ffn_up"), d, ff)?, rows: ff },
+                    G256Part { raw: &raw_fg[..ff_0 * d_rb], rows: ff_0 },
+                    G256Part { raw: &raw_fu[..ff_0 * d_rb], rows: ff_0 },
                 ],
                 d,
             )?;
-            ctx.set_matrix(l, GLM_MAT_GU, &gu, (2 * ff) as u32, d as u32)?;
-            let down = pack(
-                &n("ffn_down"),
-                &[G256Part { raw: q4k_matrix(gguf, &n("ffn_down"), ff, d)?, rows: d }],
-                ff,
-            )?;
-            ctx.set_matrix(l, GLM_MAT_DOWN, &down, d as u32, ff as u32)?;
+            ctx.set_matrix(l, GLM_MAT_GU, &gu, (2 * ff_0) as u32, d as u32)?;
+
+            let down_packed = if opts.tp == 2 {
+                let dn_sh = slice_q4k_cols(raw_fd, d, ff, 0, ff_0);
+                pack(&n("ffn_down"), &[G256Part { raw: &dn_sh, rows: d }], ff_0)?
+            } else {
+                pack(&n("ffn_down"), &[G256Part { raw: raw_fd, rows: d }], ff)?
+            };
+            ctx.set_matrix(l, GLM_MAT_DOWN, &down_packed, d as u32, ff_0 as u32)?;
+
             for (slot, name, len) in [
                 (GLM_VEC_ATTN_NORM, "attn_norm", d),
                 (GLM_VEC_POST_ATTN, "post_attention_norm", d),
@@ -494,6 +630,8 @@ impl CudaGlimmerEngine {
                 ctx.set_vector(l, slot, &f32_tensor(gguf, &n(name), len)?)?;
             }
         }
+
+        let mut cvec_per_layer: Vec<(u32, Vec<f32>)> = Vec::new();
         if let Some(ref cvec_file) = opts.cvec_path {
             if opts.cvec_scale != 0.0 {
                 let cg = GgufFile::open(cvec_file)?;
@@ -516,6 +654,7 @@ impl CudaGlimmerEngine {
                                 *x /= norm;
                             }
                             ctx.set_vector(il as u32, GLM_VEC_CVEC, &v)?;
+                            cvec_per_layer.push((il as u32, v));
                             n_loaded += 1;
                         }
                     }
@@ -527,27 +666,97 @@ impl CudaGlimmerEngine {
                 );
             }
         }
-        // Load multimodal ViT before `ctx.finalize()` so `cudaMemGetInfo` inside finalize sees
-        // the exact remaining VRAM whether Vision is enabled or disabled (`LOOPY_GLIMMER_MMPROJ=off`).
-        let vision = if let Some(ref mm_path) = opts.mmproj_path {
-            let mm_gguf = GgufFile::open(mm_path)?;
-            let vis = CudaGlimmerVision::load(&mm_gguf, d, config.rms_norm_eps)?;
+
+        ctx.finalize()?;
+
+        let ctx_shard1 = if opts.tp == 2 {
+            let mut desc1 = desc0;
+            desc1.cuda_device = 1;
+            desc1.ff = ff_1 as u32;
+            desc1.n_taps = 0;
+            desc1.tap_layers = [0; GLM_MAX_TAPS];
+            desc1.max_slots = ctx.max_slots()?;
+            desc1.total_pages = ctx.total_pages()?;
+
+            let mut ctx1 = GlmContext::new(&desc1, &config.layer_is_swa)?;
+            ctx1.set_embd(&embd_rows)?;
+            ctx1.set_vector(0, GLM_VEC_OUT_NORM, &out_norm_vec)?;
+
+            for il in 0..config.n_layers {
+                let n = |s: &str| format!("blk.{il}.{s}.weight");
+                let l = il as u32;
+                let raw_q = q4k_matrix(gguf, &n("attn_q"), d, q_dim)?;
+                let raw_k = q4k_matrix(gguf, &n("attn_k"), d, kv_dim)?;
+                let raw_v = q4k_matrix(gguf, &n("attn_v"), d, kv_dim)?;
+                let raw_g = q4k_matrix(gguf, &n("attn_gate"), d, q_dim)?;
+                let raw_o = q4k_matrix(gguf, &n("attn_output"), q_dim, d)?;
+                let raw_fg = q4k_matrix(gguf, &n("ffn_gate"), d, ff)?;
+                let raw_fu = q4k_matrix(gguf, &n("ffn_up"), d, ff)?;
+                let raw_fd = q4k_matrix(gguf, &n("ffn_down"), ff, d)?;
+
+                let qkvg1 = pack(
+                    &n("attn_q"),
+                    &[
+                        G256Part { raw: &raw_q[q_dim_0 * d_rb..], rows: q_dim_0 },
+                        G256Part { raw: &raw_k[kv_dim_0 * d_rb..], rows: kv_dim_0 },
+                        G256Part { raw: &raw_v[kv_dim_0 * d_rb..], rows: kv_dim_0 },
+                        G256Part { raw: &raw_g[q_dim_0 * d_rb..], rows: q_dim_0 },
+                    ],
+                    d,
+                )?;
+                ctx1.set_matrix(l, GLM_MAT_QKVG, &qkvg1, (2 * q_dim_0 + 2 * kv_dim_0) as u32, d as u32)?;
+
+                let o_sh1 = slice_q4k_cols(raw_o, d, q_dim, q_dim_0, q_dim_0);
+                let o1 = pack(&n("attn_output"), &[G256Part { raw: &o_sh1, rows: d }], q_dim_0)?;
+                ctx1.set_matrix(l, GLM_MAT_O, &o1, d as u32, q_dim_0 as u32)?;
+
+                let gu1 = pack(
+                    &n("ffn_gate"),
+                    &[
+                        G256Part { raw: &raw_fg[ff_0 * d_rb..], rows: ff_1 },
+                        G256Part { raw: &raw_fu[ff_0 * d_rb..], rows: ff_1 },
+                    ],
+                    d,
+                )?;
+                ctx1.set_matrix(l, GLM_MAT_GU, &gu1, (2 * ff_1) as u32, d as u32)?;
+
+                let dn_sh1 = slice_q4k_cols(raw_fd, d, ff, ff_0, ff_1);
+                let dn1 = pack(&n("ffn_down"), &[G256Part { raw: &dn_sh1, rows: d }], ff_1)?;
+                ctx1.set_matrix(l, GLM_MAT_DOWN, &dn1, d as u32, ff_1 as u32)?;
+
+                for (slot, name, len) in [
+                    (GLM_VEC_ATTN_NORM, "attn_norm", d),
+                    (GLM_VEC_POST_ATTN, "post_attention_norm", d),
+                    (GLM_VEC_FFN_NORM, "ffn_norm", d),
+                    (GLM_VEC_POST_FFN, "post_ffw_norm", d),
+                    (GLM_VEC_Q_NORM, "attn_q_norm", hd),
+                    (GLM_VEC_K_NORM, "attn_k_norm", hd),
+                ] {
+                    ctx1.set_vector(l, slot, &f32_tensor(gguf, &n(name), len)?)?;
+                }
+            }
+            for &(l, ref v) in &cvec_per_layer {
+                ctx1.set_vector(l, GLM_VEC_CVEC, v)?;
+            }
+            ctx1.finalize()?;
+            ctx.enable_tp2(&ctx1)?;
             eprintln!(
-                "[glimmer] loaded multimodal vision tower ({:.2} GiB VRAM, max_image_tokens={}) from {}",
-                vis.device_bytes()? as f64 / (1024.0 * 1024.0 * 1024.0),
-                vis.max_image_tokens(),
-                mm_path.display()
+                "[glimmer] enabled zero-NCCL CUDA P2P TP=2 across GPU 0 ({:.2} GiB) + GPU 1 ({:.2} GiB)",
+                ctx.device_bytes()? as f64 / (1024.0 * 1024.0 * 1024.0),
+                ctx1.device_bytes()? as f64 / (1024.0 * 1024.0 * 1024.0),
             );
-            Some(vis)
+            Some(ctx1)
         } else {
             None
         };
-        ctx.finalize()?;
+        drop(embd_rows);
+
         opts.max_slots = (ctx.max_slots()? as usize).max(1);
         Ok(Self {
             vision,
             drafter: None,
             ctx,
+            ctx_shard1,
             config,
             opts,
             tokens: Vec::new(),
@@ -720,8 +929,22 @@ impl CudaGlimmerEngine {
         &self.tokens
     }
 
-    /// Bytes held on the device by the target, drafter, and optional vision tower.
+    /// Bytes held on the device(s) by the target (including TP=2 Shard 1), drafter, and optional vision tower.
     pub fn device_bytes(&self) -> Result<u64> {
+        let mut total = self.ctx.device_bytes()?;
+        if let Some(c1) = &self.ctx_shard1 {
+            total += c1.device_bytes()?;
+        }
+        if let Some(d) = &self.drafter {
+            total += d.dfl.device_bytes()?;
+        }
+        if let Some(v) = &self.vision {
+            total += v.device_bytes()?;
+        }
+        Ok(total)
+    }
+
+    pub fn device0_bytes(&self) -> Result<u64> {
         let mut total = self.ctx.device_bytes()?;
         if let Some(d) = &self.drafter {
             total += d.dfl.device_bytes()?;
@@ -756,8 +979,25 @@ impl CudaGlimmerEngine {
         vis.encode_image(image_bytes)
     }
 
+    pub fn encode_images_batch(&mut self, payloads: &[&[u8]]) -> Result<Vec<(usize, Vec<f32>)>> {
+        let vis = self.vision.as_mut().ok_or_else(|| {
+            EngineError::Unsupported(
+                "multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)"
+                    .into(),
+            )
+        })?;
+        vis.encode_images_batch(payloads)
+    }
+
     pub fn max_slots(&self) -> u32 {
-        self.ctx.desc().max_slots.max(1)
+        self.ctx.max_slots().unwrap_or_else(|_| self.ctx.desc().max_slots.max(1)).max(1)
+    }
+
+    pub fn dfl_max_slots(&self) -> u32 {
+        self.drafter
+            .as_ref()
+            .and_then(|d| d.dfl.max_slots().ok())
+            .unwrap_or(0)
     }
 
     pub fn free_pages(&self) -> Result<u32> {
@@ -1341,7 +1581,7 @@ impl CudaGlimmerEngine {
             .min(first_img_off)
             .min(prompt.len().saturating_sub(1));
 
-        let common = if reuse_prefix && !self.tokens.is_empty() {
+        let mut common = if reuse_prefix && !self.tokens.is_empty() {
             self.tokens
                 .iter()
                 .zip(prompt.iter())
@@ -1351,7 +1591,20 @@ impl CudaGlimmerEngine {
         } else {
             0
         };
-        if common > 0 {
+        let radix_possible = (reuse_cap / GLM_PAGE_TOKENS) * GLM_PAGE_TOKENS;
+        if reuse_prefix && self.opts.radix_cache && self.opts.paged_swa && common < radix_possible {
+            self.reset()?;
+            let matched = self.ctx.radix_match_and_load(
+                self.drafter.as_mut().map(|d| &mut d.dfl),
+                0,
+                prompt,
+                reuse_cap as u32,
+            )? as usize;
+            if matched > 0 {
+                self.tokens.extend_from_slice(&prompt[..matched]);
+                common = matched;
+            }
+        } else if common > 0 {
             self.truncate(common)?;
         } else {
             self.reset()?;
@@ -1369,10 +1622,38 @@ impl CudaGlimmerEngine {
         }
 
         let t0 = Instant::now();
+        let valid_text_prefix = prompt.len().min(first_img_off);
+        let radix_target = (valid_text_prefix / GLM_PAGE_TOKENS) * GLM_PAGE_TOKENS;
         let greedy_first = if images.is_empty() {
-            self.prefill(suffix)?
+            let g = self.prefill(suffix)?;
+            if self.opts.radix_cache && self.opts.paged_swa && radix_target >= GLM_PAGE_TOKENS {
+                let _ = self.ctx.radix_insert(
+                    self.drafter.as_ref().map(|d| &d.dfl),
+                    0,
+                    prompt,
+                    radix_target as u32,
+                );
+            }
+            g
         } else {
-            self.prefill_with_images(suffix, common, images)?
+            if self.opts.radix_cache
+                && self.opts.paged_swa
+                && radix_target > common
+                && radix_target >= GLM_PAGE_TOKENS
+                && radix_target < prompt.len()
+            {
+                let pre_text = &prompt[common..radix_target];
+                self.prefill(pre_text)?;
+                let _ = self.ctx.radix_insert(
+                    self.drafter.as_ref().map(|d| &d.dfl),
+                    0,
+                    prompt,
+                    radix_target as u32,
+                );
+                self.prefill_with_images(&prompt[radix_target..], radix_target, images)?
+            } else {
+                self.prefill_with_images(suffix, common, images)?
+            }
         };
         let mut anchor = if is_greedy {
             greedy_first
@@ -1638,7 +1919,7 @@ impl CudaGlimmerEngine {
     // ---- Multi-slot Paged Continuous Batching primitives ----
 
     /// Clears Slot 0's single-stream prefix cache and DFlash-2 context before/after multi-slot
-    /// batched execution touches Slot 0.
+    /// batched execution resets Slot 0.
     pub fn invalidate_single_stream_cache(&mut self) -> Result<()> {
         if let Some(d) = &mut self.drafter {
             d.dfl.truncate(0)?;
@@ -1649,13 +1930,54 @@ impl CudaGlimmerEngine {
         Ok(())
     }
 
-    /// Resets `slot` to length 0 and returns all its global KV pages to the shared free pool.
+    /// Detaches Slot 0's host-side single-stream history during `C=1 -> C>=2` live handoff
+    /// while preserving Slot 0's DFlash-2 KV ring so multi-slot speculative decoding stays aligned.
+    pub fn detach_single_stream_slot0(&mut self) {
+        self.tokens.clear();
+        self.unreusable_from = None;
+        self.tree_tokens.clear();
+    }
+
+    /// Resets `slot` to length 0 and returns any unshared global KV pages to the shared free pool.
     pub fn reset_slot(&mut self, slot: u32) -> Result<()> {
         if slot == 0 {
             self.invalidate_single_stream_cache()?;
+        } else if let Some(d) = &mut self.drafter {
+            if slot < d.dfl.max_slots().unwrap_or(0) {
+                let _ = d.dfl.truncate_slot(slot, 0);
+            }
         }
         self.ctx.truncate_slot(slot, 0)?;
         Ok(())
+    }
+
+    /// Matches cached 256-token prefix blocks in the Paged Radix Prefix Cache on empty `slot`,
+    /// binding Copy-on-Write shared global KV pages and restoring SWA ring tails (target + drafter).
+    pub fn match_slot_radix_prefix(
+        &mut self,
+        slot: u32,
+        prompt: &[u32],
+        images: &[GlimmerImageSpan],
+    ) -> Result<usize> {
+        if !self.opts.radix_cache || !self.opts.paged_swa || prompt.len() <= GLM_PAGE_TOKENS {
+            return Ok(0);
+        }
+        let first_img = images
+            .iter()
+            .map(|s| s.token_offset)
+            .min()
+            .unwrap_or(usize::MAX);
+        let cap = prompt.len().saturating_sub(1).min(first_img);
+        if cap < GLM_PAGE_TOKENS {
+            return Ok(0);
+        }
+        let matched = self.ctx.radix_match_and_load(
+            self.drafter.as_mut().map(|d| &mut d.dfl),
+            slot,
+            prompt,
+            cap as u32,
+        )? as usize;
+        Ok(matched)
     }
 
     pub fn slot_seq_len(&self, slot: u32) -> Result<u32> {
@@ -1691,7 +2013,27 @@ impl CudaGlimmerEngine {
         if slot == 0 && !self.tokens.is_empty() {
             self.invalidate_single_stream_cache()?;
         }
-        let end = (offset + self.opts.max_tok).min(prompt.len());
+        let first_img = images
+            .iter()
+            .map(|s| s.token_offset)
+            .min()
+            .unwrap_or(usize::MAX);
+        let valid_text = prompt.len().min(first_img);
+        let radix_target = (valid_text / GLM_PAGE_TOKENS) * GLM_PAGE_TOKENS;
+        // If `radix_target` falls inside `(offset, offset + max_tok)`, end this chunk cleanly at
+        // `radix_target` so the text prefix SWA ring can be snapshotted before image spans run.
+        let raw_end = (offset + self.opts.max_tok).min(prompt.len());
+        let end = if self.opts.radix_cache
+            && self.opts.paged_swa
+            && radix_target >= GLM_PAGE_TOKENS
+            && offset < radix_target
+            && raw_end > radix_target
+            && first_img < prompt.len()
+        {
+            radix_target
+        } else {
+            raw_end
+        };
         let chunk = &prompt[offset..end];
         let is_last = end == prompt.len();
         let head = if is_last { GlmHead::Last } else { GlmHead::None };
@@ -1718,6 +2060,24 @@ impl CudaGlimmerEngine {
             &mut self.out_tok,
             &mut self.out_val,
         )?;
+        if let Some(dfl) = &mut self.drafter {
+            if slot < dfl.dfl.max_slots().unwrap_or(0) {
+                let _ = dfl.dfl.inject_slot(slot, 0, chunk.len() as u32);
+            }
+        }
+        if self.opts.radix_cache
+            && self.opts.paged_swa
+            && radix_target >= GLM_PAGE_TOKENS
+            && offset < radix_target
+            && end >= radix_target
+        {
+            let _ = self.ctx.radix_insert(
+                self.drafter.as_ref().map(|d| &d.dfl),
+                slot,
+                prompt,
+                radix_target as u32,
+            );
+        }
         Ok((end, if is_last { Some(self.out_tok[0]) } else { None }))
     }
 
@@ -1756,6 +2116,161 @@ impl CudaGlimmerEngine {
         )?;
         out_toks.clear();
         out_toks.extend_from_slice(&self.out_tok[..slots.len()]);
+        Ok(())
+    }
+
+    /// Multi-slot batched speculative decode step across `1..=16` active slots:
+    /// runs one batched GPU `DFlash-2` draft pass across all drafter-aligned slots + per-slot
+    /// Copy-Lookup continuation, verifies all candidates in a single target pass, and returns
+    /// `1..=1+K` accepted/emitted tokens per slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_spec_auto(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        histories: &[&[u32]],
+        max_rooms: &[usize],
+        sample_params: Option<&[GlmSampleParam]>,
+        draft_cap: usize,
+        out_per_slot: &mut Vec<Vec<u32>>,
+    ) -> Result<()> {
+        let n_active = slots.len();
+        if n_active == 0
+            || anchors.len() != n_active
+            || histories.len() != n_active
+            || max_rooms.len() != n_active
+        {
+            return Err(EngineError::InvalidArgument(
+                "step_batch_spec_auto slice length mismatch".into(),
+            ));
+        }
+        if slots.contains(&0) && !self.tokens.is_empty() {
+            self.detach_single_stream_slot0();
+        }
+
+        let default_k = match n_active {
+            1 => 15,
+            2 => 7,
+            3..=4 => 5,
+            5..=8 => 3,
+            _ => 2,
+        };
+        let env_k = std::env::var("LOOPY_GLIMMER_BATCH_DRAFT_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let k_dfl = env_k
+            .unwrap_or(default_k)
+            .min(draft_cap)
+            .min(self.max_draft())
+            .min((128usize / n_active.max(1)).saturating_sub(1));
+
+        let dfl_cap = self.dfl_max_slots();
+        let mut slot_seq_lens = vec![0usize; n_active];
+        let mut sub_idx: Vec<usize> = Vec::with_capacity(n_active);
+        let mut sub_slots: Vec<u32> = Vec::with_capacity(n_active);
+        let mut sub_anchors: Vec<u32> = Vec::with_capacity(n_active);
+
+        for i in 0..n_active {
+            let sl = slots[i];
+            let cur_len = self.ctx.seq_len_slot(sl)? as usize;
+            slot_seq_lens[i] = cur_len;
+            if k_dfl > 0 && max_rooms[i] > 1 && sl < dfl_cap && cur_len + 2 <= self.opts.ctx_len {
+                if let Some(d) = &self.drafter {
+                    if d.dfl.ctx_len_slot(sl).ok() == Some(cur_len as u32) {
+                        sub_idx.push(i);
+                        sub_slots.push(sl);
+                        sub_anchors.push(anchors[i]);
+                    }
+                }
+            }
+        }
+
+        let mut dfl_drafts: Vec<u32> = Vec::new();
+        if !sub_slots.is_empty() && k_dfl > 0 {
+            dfl_drafts.resize(sub_slots.len() * k_dfl, 0);
+            if let Some(d) = &mut self.drafter {
+                d.dfl
+                    .draft_batch(&sub_slots, &sub_anchors, k_dfl as u32, &mut dfl_drafts)?;
+            }
+        }
+
+        let max_pass_tok = self.opts.max_tok;
+        let mut cand_tokens: Vec<u32> = Vec::with_capacity(n_active * (k_dfl + 4));
+        let mut cand_offsets: Vec<u32> = Vec::with_capacity(n_active);
+        let mut cand_counts: Vec<u32> = Vec::with_capacity(n_active);
+        let mut sub_pos = 0usize;
+        let mut lkp_scratch: Vec<u32> = Vec::new();
+
+        for i in 0..n_active {
+            let off = cand_tokens.len() as u32;
+            cand_offsets.push(off);
+            cand_tokens.push(anchors[i]);
+
+            let slots_left_after = n_active - 1 - i;
+            let pass_room = max_pass_tok.saturating_sub(cand_tokens.len() + slots_left_after);
+            let ctx_room = self.opts.ctx_len.saturating_sub(slot_seq_lens[i] + 1);
+            let mut draft_budget = max_rooms[i]
+                .saturating_sub(1)
+                .min(ctx_room)
+                .min(pass_room);
+
+            let has_sub = sub_pos < sub_idx.len() && sub_idx[sub_pos] == i;
+            if has_sub {
+                let take = k_dfl.min(draft_budget);
+                let src = &dfl_drafts[sub_pos * k_dfl..sub_pos * k_dfl + take];
+                cand_tokens.extend_from_slice(src);
+                draft_budget -= take;
+                sub_pos += 1;
+            }
+
+            // Fast bounded Copy-Lookup extension on the recent 4096-token suffix of `histories[i]`.
+            if self.opts.lookup > 0 && draft_budget > 0 && n_active <= 8 {
+                let h = histories[i];
+                let tail_start = h.len().saturating_sub(4096);
+                lkp_scratch.clear();
+                lkp_scratch.extend_from_slice(&h[tail_start..]);
+                let added_so_far = (cand_tokens.len() as u32 - off - 1) as usize;
+                if added_so_far > 0 {
+                    let start_d = cand_tokens.len() - added_so_far;
+                    lkp_scratch.extend_from_slice(&cand_tokens[start_d..]);
+                }
+                let lkp_cap = (if n_active <= 4 { 12 } else { 4 })
+                    .min(self.opts.lookup)
+                    .min(draft_budget);
+                if lkp_cap > 0 {
+                    let (more, matched) =
+                        lookup_continuation(&lkp_scratch, self.opts.lookup_min_match.max(4), lkp_cap);
+                    if matched >= self.opts.lookup_strong_match.max(6).min(12) && !more.is_empty() {
+                        cand_tokens.extend_from_slice(&more);
+                    }
+                }
+            }
+
+            let cnt = (cand_tokens.len() as u32) - off;
+            cand_counts.push(cnt);
+        }
+
+        let total_m = cand_tokens.len();
+        self.out_tok.resize(total_m.max(GLM_MAX_TOK), 0);
+        let mut out_counts = vec![0u32; n_active];
+        self.ctx.step_batch_spec(
+            self.drafter.as_mut().map(|d| &mut d.dfl),
+            slots,
+            &cand_tokens,
+            &cand_offsets,
+            &cand_counts,
+            sample_params,
+            &mut self.out_tok[..total_m],
+            &mut out_counts,
+        )?;
+
+        out_per_slot.resize_with(n_active, Vec::new);
+        for i in 0..n_active {
+            let off = cand_offsets[i] as usize;
+            let cnt = out_counts[i] as usize;
+            out_per_slot[i].clear();
+            out_per_slot[i].extend_from_slice(&self.out_tok[off..off + cnt]);
+        }
         Ok(())
     }
 }

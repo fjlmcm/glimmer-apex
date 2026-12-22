@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Glimmer-Apex · Bare-Metal Linux NVIDIA GPU One-Click Launcher
-# Supports: RTX 3090 (24G) | RTX 4090 (24G) | RTX 4090/4090D (48G Modded) | RTX 5090 (32G) | L4 (24G ECC) | A100 | H100 | RTX PRO 6000 (96G)
+# Glimmer-Apex v0.2.0 · Bare-Metal Linux NVIDIA GPU One-Click Launcher
+# Supports: RTX 3090 (24G) | RTX 4090 (24G / 1M+ViT via KV_BITS=4) | 2x RTX 4090 (48G via GLIMMER_TP=2)
+#           RTX 4090/4090D (48G Modded) | RTX 5090 (32G sm_120a NVFP4) | L4 (24G ECC) | A100 | H100 | RTX PRO 6000 (96G)
 # Works on local Ubuntu/Debian workstations, RunPod, Vast.ai, Lambda, or Docker GPU containers.
 set -euo pipefail
 
@@ -11,7 +12,9 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 CTX_SIZE="${CTX_SIZE:-1048576}"
 CVEC_SCALE="${CVEC_SCALE:-0.0}"     # Set CVEC_SCALE=1.0 to fuse 51-layer orthogonal control vectors
-ENABLE_VISION="${ENABLE_VISION:-1}" # Set ENABLE_VISION=0 on 24GB GPUs to unlock ~789K-964K physical KV tokens
+ENABLE_VISION="${ENABLE_VISION:-1}" # Keep 1 for 50-layer ViT; set 0 on 24GB GPUs for extra FP8 KV headroom
+KV_BITS="${KV_BITS:-}"              # Optional: 4 (NF4_64 -> unlocks FULL 1,048,576 1M + ViT + 16 slots on 24GB RTX 4090!), 8 (FP8 default), or 16
+GLIMMER_TP="${GLIMMER_TP:-1}"       # Set GLIMMER_TP=2 for Zero-NCCL CUDA P2P / Mapped-Ring Tensor Parallelism across 2 GPUs
 MEGA_KV_POOL="${MEGA_KV_POOL:-0}"   # Set MEGA_KV_POOL=1 on >=48GB GPUs to expand shared KV pool beyond 1M (e.g. 3.05M-3.80M tokens on 48GB!)
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -19,6 +22,7 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
   exit 1
 fi
 
+GPU_COUNT="$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l | tr -d ' \r\n')"
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | xargs)"
 VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d ' \r\n')"
 CC_RAW="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '. \r\n')"
@@ -27,38 +31,45 @@ if [[ "$CC_RAW" -lt 80 ]]; then
   echo "[glimmer-apex] Error: GPU '$GPU_NAME' (sm_$CC_RAW) is older than Ampere sm_80." >&2
   exit 1
 fi
+if [[ "$GLIMMER_TP" == "2" ]] && (( GPU_COUNT < 2 )); then
+  echo "[glimmer-apex] Error: GLIMMER_TP=2 requested, but only ${GPU_COUNT} GPU detected." >&2
+  exit 1
+fi
+
+EFF_VRAM_MIB="$VRAM_MIB"
+if [[ "$GLIMMER_TP" == "2" ]]; then
+  EFF_VRAM_MIB=$(( VRAM_MIB * 2 ))
+fi
 
 # Auto-select empirically verified slot ceiling based on physical VRAM unless overridden by GLIMMER_PARALLEL.
 if [[ -n "${GLIMMER_PARALLEL:-}" ]]; then
   PARALLEL="$GLIMMER_PARALLEL"
+elif [[ "$GLIMMER_TP" == "2" ]] && (( EFF_VRAM_MIB >= 46000 )); then
+  PARALLEL=64   # 2x 24GB RTX 4090 / 3090 (48GB TP=2) -> 64 slots + ViT-50 + DFlash-2 + full 1,048,576 (1M) FP8 KV
 elif (( VRAM_MIB >= 70000 )); then
-  PARALLEL=64   # 80GB H100 / A100-80G / 96GB RTX PRO 6000 Blackwell -> 64-slot sweet spot (~1,816 tok/s + full 1M KV)
+  PARALLEL=64   # 80GB H100 / A100-80G / 96GB RTX PRO 6000 Blackwell -> 64-slot sweet spot (~1,816+ tok/s + full 1M KV)
 elif (( VRAM_MIB >= 46000 )); then
   PARALLEL=96   # 48GB Modded RTX 4090/4090D / L40S / RTX 6000 Ada -> 96-slot peak (~1,343 tok/s + full 1M or 3.05M-3.80M Mega-KV)
 elif (( VRAM_MIB >= 38000 )); then
   PARALLEL=32   # 40GB A100 -> full 1M context + Q8_32 ViT + 32 slots
 elif (( VRAM_MIB >= 30000 )); then
-  if [[ "$ENABLE_VISION" == "0" ]]; then
-    PARALLEL=64 # 32GB RTX 5090 Text-Only -> 64 slots + full 1,048,576 (1M) KV in 29.1 GiB (~1,785 tok/s)
-  else
-    PARALLEL=48 # 32GB RTX 5090 Multimodal -> 48 slots + Q8_32 ViT-50 + full 1,048,576 (1M) KV in 30.2 GiB
-  fi
+  PARALLEL=64   # 32GB RTX 5090 (v0.2.0) -> 64 slots + Q8_32 ViT-50 + 16-slot DFlash-2 + full 1,048,576 (1M) FP8 KV in 29.3 GiB (2,073 tok/s!)
 else
-  PARALLEL=16   # 24GB RTX 4090 / RTX 3090 / L4 -> 16 slots + Q8_32 ViT-50 + 211K-446K KV (or 581K-816K with ENABLE_VISION=0)
+  PARALLEL=16   # 24GB RTX 4090 / 3090 / L4 -> 16 slots + Q8_32 ViT-50 + 571K FP8 KV (or FULL 1,048,576 1M KV with KV_BITS=4!)
 fi
 
 if [[ "$MEGA_KV_POOL" == "1" ]] && [[ -z "${LOOPY_GLIMMER_TOTAL_PAGES:-}" ]] && (( VRAM_MIB >= 45000 )); then
   VIS_MIB=2260
   [[ "$ENABLE_VISION" == "0" ]] && VIS_MIB=0
-  # Base 30B (16.9G) + DFlash-2 (2.25G) + runtime/CUDA-Graph reserve (2.2G) + SWA rings (78 MiB/slot)
-  AVAIL_KV_MIB=$(( VRAM_MIB - 21900 - VIS_MIB - PARALLEL * 79 ))
+  # Base 30B (16.9G) + DFlash-2 (2.25G) + runtime/CUDA-Graph reserve (2.2G) + compact SWA rings (48 MiB/slot)
+  AVAIL_KV_MIB=$(( VRAM_MIB - 21600 - VIS_MIB - PARALLEL * 49 ))
   if (( AVAIL_KV_MIB > 6656 )); then
     export LOOPY_GLIMMER_TOTAL_PAGES=$(( AVAIL_KV_MIB * 1000 / 1625 ))
     echo "[glimmer-apex] MEGA_KV_POOL=1 enabled: expanding shared Paged FP8 KV pool to ${LOOPY_GLIMMER_TOTAL_PAGES} pages ($(( LOOPY_GLIMMER_TOTAL_PAGES * 256 )) physical tokens)"
   fi
 fi
 
-echo "[glimmer-apex] Detected GPU: $GPU_NAME (${VRAM_MIB} MiB, sm_${CC_RAW}) | CTX=$CTX_SIZE | PARALLEL=$PARALLEL | VISION=$ENABLE_VISION | CVEC_SCALE=$CVEC_SCALE"
+echo "[glimmer-apex] Detected GPU: $GPU_NAME (${VRAM_MIB} MiB x ${GLIMMER_TP}, sm_${CC_RAW}) | CTX=$CTX_SIZE | PARALLEL=$PARALLEL | TP=$GLIMMER_TP | KV_BITS=${KV_BITS:-8} | VISION=$ENABLE_VISION | CVEC_SCALE=$CVEC_SCALE"
 
 resolve_release_url() {
   if [[ -n "${LOOPY_RELEASE_URL:-}" ]]; then
@@ -150,6 +161,12 @@ else
 fi
 if [[ "$CVEC_SCALE" != "0" && "$CVEC_SCALE" != "0.0" ]]; then
   EXTRA_ARGS+=(--cvec "$MODEL_DIR/Muse-Glimmer-1.5-30B-refusal-direction.gguf" --cvec-scale "$CVEC_SCALE")
+fi
+if [[ -n "$KV_BITS" ]]; then
+  EXTRA_ARGS+=(--kv-bits "$KV_BITS")
+fi
+if [[ "$GLIMMER_TP" != "1" && -n "$GLIMMER_TP" ]]; then
+  EXTRA_ARGS+=(--tp "$GLIMMER_TP")
 fi
 
 export LD_LIBRARY_PATH="/usr/local/cuda-13.0/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH:-}"

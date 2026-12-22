@@ -45,6 +45,9 @@ pub const GLM_FLAG_GRAPH: u32 = 1;
 pub const GLM_FLAG_PDL: u32 = 2;
 pub const GLM_FLAG_FP8_KV: u32 = 4;
 pub const GLM_FLAG_PAGED_SWA: u32 = 8;
+pub const GLM_FLAG_Q4_KV: u32 = 16;
+pub const GLM_FLAG_FAST_PREFILL: u32 = 32;
+pub const GLM_FLAG_NVFP4: u32 = 64;
 
 pub const GLM_DFL_MAT_FC: u32 = 0;
 pub const GLM_DFL_MAT_KV_ALL: u32 = 1;
@@ -89,6 +92,7 @@ pub const GLM_VIS_F32_QKV_B: u32 = 8;
 pub const GLM_VIS_F32_OUT_B: u32 = 9;
 pub const GLM_VIS_F32_FFN_UP_B: u32 = 10;
 pub const GLM_VIS_F32_FFN_DN_B: u32 = 11;
+pub const GLM_VIS_F32_POS_TABLE: u32 = 12;
 
 /// LM head work of a forward pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +126,8 @@ pub struct GlmDesc {
     pub flags: u32,
     pub max_slots: u32,
     pub total_pages: u32,
+    pub cuda_device: u32,
+    pub nvfp4_mode: u32,
     pub eps: f32,
     pub post_eps: f32,
     pub rope_theta: f32,
@@ -174,6 +180,16 @@ pub struct GlmVisDesc {
     pub rms_eps: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlmVisRgbItem {
+    pub rgb: *const u8,
+    pub orig_h: u32,
+    pub orig_w: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+}
+
 extern "C" {
     fn loopy_glm_create(desc: *const GlmDesc, layer_is_swa: *const u8, out_handle: *mut u64) -> i32;
     fn loopy_glm_destroy(handle: u64);
@@ -189,6 +205,7 @@ extern "C" {
     ) -> i32;
     fn loopy_glm_set_vector(handle: u64, layer: u32, slot: u32, values: *const f32, n: u32) -> i32;
     fn loopy_glm_finalize(handle: u64) -> i32;
+    fn loopy_glm_enable_tp2(handle0: u64, handle1: u64) -> i32;
     fn loopy_glm_seq_len(handle: u64, out: *mut u32) -> i32;
     fn loopy_glm_seq_len_slot(handle: u64, slot: u32, out: *mut u32) -> i32;
     fn loopy_glm_free_pages(handle: u64, out: *mut u32) -> i32;
@@ -196,6 +213,21 @@ extern "C" {
     fn loopy_glm_max_slots(handle: u64, out: *mut u32) -> i32;
     fn loopy_glm_truncate(handle: u64, len: u32) -> i32;
     fn loopy_glm_truncate_slot(handle: u64, slot: u32, len: u32) -> i32;
+    fn loopy_glm_radix_match_and_load(
+        handle: u64,
+        dfl_handle: u64,
+        slot: u32,
+        tokens: *const u32,
+        max_match_tokens: u32,
+        out_matched: *mut u32,
+    ) -> i32;
+    fn loopy_glm_radix_insert(
+        handle: u64,
+        dfl_handle: u64,
+        slot: u32,
+        tokens: *const u32,
+        n_valid_tokens: u32,
+    ) -> i32;
     fn loopy_glm_forward(
         handle: u64,
         tokens: *const u32,
@@ -204,6 +236,7 @@ extern "C" {
         out_tok: *mut u32,
         out_val: *mut f32,
     ) -> i32;
+    #[allow(dead_code)]
     fn loopy_glm_forward_slot(
         handle: u64,
         slot: u32,
@@ -227,6 +260,7 @@ extern "C" {
         out_tok: *mut u32,
         out_val: *mut f32,
     ) -> i32;
+    #[allow(dead_code)]
     fn loopy_glm_step_batch(
         handle: u64,
         n_active: u32,
@@ -243,6 +277,18 @@ extern "C" {
         sample_params: *const GlmSampleParam,
         out_tok: *mut u32,
         out_val: *mut f32,
+    ) -> i32;
+    fn loopy_glm_step_batch_spec(
+        handle: u64,
+        dfl_handle: u64,
+        n_active: u32,
+        slots: *const u32,
+        cand_tokens: *const u32,
+        cand_offsets: *const u32,
+        cand_counts: *const u32,
+        sample_params: *const GlmSampleParam,
+        out_emitted: *mut u32,
+        out_counts: *mut u32,
     ) -> i32;
     fn loopy_glm_forward_tree(
         handle: u64,
@@ -271,8 +317,12 @@ extern "C" {
     fn loopy_glm_dfl_set_bf16(handle: u64, layer: u32, slot: u32, values: *const u16, n: u64) -> i32;
     fn loopy_glm_dfl_finalize(handle: u64) -> i32;
     fn loopy_glm_dfl_ctx_len(handle: u64, out: *mut u32) -> i32;
+    fn loopy_glm_dfl_ctx_len_slot(handle: u64, slot: u32, out: *mut u32) -> i32;
+    fn loopy_glm_dfl_max_slots(handle: u64, out: *mut u32) -> i32;
     fn loopy_glm_dfl_truncate(handle: u64, len: u32) -> i32;
+    fn loopy_glm_dfl_truncate_slot(handle: u64, slot: u32, len: u32) -> i32;
     fn loopy_glm_dfl_inject(handle: u64, n: u32) -> i32;
+    fn loopy_glm_dfl_inject_slot(handle: u64, slot: u32, tok_off: u32, n: u32) -> i32;
     fn loopy_glm_dfl_lattice(handle: u64, cand: *mut u32, scores: *mut f32, n_slots: u32) -> i32;
     fn loopy_glm_dfl_draft(
         handle: u64,
@@ -282,6 +332,14 @@ extern "C" {
         out_tok: *mut u32,
         out_conf: *mut f32,
         n_out: *mut u32,
+    ) -> i32;
+    fn loopy_glm_dfl_draft_batch(
+        handle: u64,
+        n_active: u32,
+        slots: *const u32,
+        anchors: *const u32,
+        k_draft: u32,
+        out_drafts: *mut u32,
     ) -> i32;
     fn loopy_glm_dfl_read(handle: u64, what: u32, tok: u32, out: *mut f32, n: u32) -> i32;
     fn loopy_glm_dfl_device_bytes(handle: u64, out: *mut u64) -> i32;
@@ -320,6 +378,12 @@ extern "C" {
         pos_emb_f32: *const f32,
         rope_cos: *const f32,
         rope_sin: *const f32,
+        out_embeds_f32: *mut f32,
+    ) -> i32;
+    fn loopy_glm_vis_encode_rgb_batch(
+        handle: u64,
+        n_images: u32,
+        items: *const GlmVisRgbItem,
         out_embeds_f32: *mut f32,
     ) -> i32;
     fn loopy_glm_vis_device_bytes(handle: u64, out: *mut u64) -> i32;
@@ -381,6 +445,12 @@ impl GlmContext {
         check("glimmer finalize", unsafe { loopy_glm_finalize(self.handle) })
     }
 
+    pub fn enable_tp2(&mut self, peer: &GlmContext) -> Result<()> {
+        check("glimmer enable_tp2", unsafe {
+            loopy_glm_enable_tp2(self.handle, peer.handle)
+        })
+    }
+
     pub fn seq_len(&self) -> Result<u32> {
         let mut out = 0u32;
         check("glimmer seq_len", unsafe { loopy_glm_seq_len(self.handle, &mut out) })?;
@@ -418,6 +488,52 @@ impl GlmContext {
 
     pub fn truncate_slot(&mut self, slot: u32, len: u32) -> Result<()> {
         check("glimmer truncate_slot", unsafe { loopy_glm_truncate_slot(self.handle, slot, len) })
+    }
+
+    /// Matches 256-token block-hashed prefix blocks in the Paged Radix Prefix Cache, binds shared
+    /// Copy-on-Write global KV pages + restores the SWA ring tail on `slot`, and returns matched tokens.
+    pub fn radix_match_and_load(
+        &mut self,
+        dfl: Option<&mut GlmDrafter>,
+        slot: u32,
+        tokens: &[u32],
+        max_match_tokens: u32,
+    ) -> Result<u32> {
+        let cap = (tokens.len() as u32).min(max_match_tokens);
+        if cap < GLM_PAGE_TOKENS as u32 {
+            return Ok(0);
+        }
+        let dfl_h = dfl.map_or(0u64, |d| d.handle);
+        let mut matched = 0u32;
+        check("glimmer radix_match_and_load", unsafe {
+            loopy_glm_radix_match_and_load(
+                self.handle,
+                dfl_h,
+                slot,
+                tokens.as_ptr(),
+                cap,
+                &mut matched,
+            )
+        })?;
+        Ok(matched)
+    }
+
+    /// Inserts completed 256-token prefix blocks `[0 .. n_valid_tokens)` of `slot` into the Radix Cache.
+    pub fn radix_insert(
+        &mut self,
+        dfl: Option<&GlmDrafter>,
+        slot: u32,
+        tokens: &[u32],
+        n_valid_tokens: u32,
+    ) -> Result<()> {
+        let valid = (tokens.len() as u32).min(n_valid_tokens);
+        if valid < GLM_PAGE_TOKENS as u32 {
+            return Ok(());
+        }
+        let dfl_h = dfl.map_or(0u64, |d| d.handle);
+        check("glimmer radix_insert", unsafe {
+            loopy_glm_radix_insert(self.handle, dfl_h, slot, tokens.as_ptr(), valid)
+        })
     }
 
     /// Runs `tokens` on `slot` with optional dense embedding overrides (`[tokens.len() * d]` + mask).
@@ -536,6 +652,52 @@ impl GlmContext {
                 sp_ptr,
                 out_tok.as_mut_ptr(),
                 out_val.as_mut_ptr(),
+            )
+        })
+    }
+
+    /// Multi-slot batched speculative verification across `slots.len()` concurrent slots in one pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_spec(
+        &mut self,
+        dfl: Option<&mut GlmDrafter>,
+        slots: &[u32],
+        cand_tokens: &[u32],
+        cand_offsets: &[u32],
+        cand_counts: &[u32],
+        sample_params: Option<&[GlmSampleParam]>,
+        out_emitted: &mut [u32],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        let n = slots.len();
+        if n == 0
+            || cand_offsets.len() < n
+            || cand_counts.len() < n
+            || out_counts.len() < n
+            || cand_tokens.is_empty()
+            || cand_tokens.len() > self.desc.max_tok as usize
+            || out_emitted.len() < cand_tokens.len()
+            || sample_params.is_some_and(|sp| sp.len() < n)
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer step_batch_spec invalid buffers (n_active={n}, total_cands={})",
+                cand_tokens.len()
+            )));
+        }
+        let dfl_h = dfl.map_or(0u64, |d| d.handle);
+        let sp_ptr = sample_params.map_or(std::ptr::null(), |sp| sp.as_ptr());
+        check("glimmer step_batch_spec", unsafe {
+            loopy_glm_step_batch_spec(
+                self.handle,
+                dfl_h,
+                n as u32,
+                slots.as_ptr(),
+                cand_tokens.as_ptr(),
+                cand_offsets.as_ptr(),
+                cand_counts.as_ptr(),
+                sp_ptr,
+                out_emitted.as_mut_ptr(),
+                out_counts.as_mut_ptr(),
             )
         })
     }
@@ -671,6 +833,10 @@ impl GlmDrafter {
         &self.desc
     }
 
+    pub fn raw(&self) -> u64 {
+        self.handle
+    }
+
     pub fn set_matrix(&mut self, layer: u32, slot: u32, tiles: &[u8], n_rows: u32, n_cols: u32) -> Result<()> {
         check("drafter matrix", unsafe {
             loopy_glm_dfl_set_matrix(self.handle, layer, slot, tiles.as_ptr(), tiles.len() as u64, n_rows, n_cols)
@@ -699,13 +865,68 @@ impl GlmDrafter {
         Ok(out)
     }
 
+    pub fn ctx_len_slot(&self, slot: u32) -> Result<u32> {
+        let mut out = 0u32;
+        check("drafter ctx_len_slot", unsafe {
+            loopy_glm_dfl_ctx_len_slot(self.handle, slot, &mut out)
+        })?;
+        Ok(out)
+    }
+
+    pub fn max_slots(&self) -> Result<u32> {
+        let mut out = 0u32;
+        check("drafter max_slots", unsafe { loopy_glm_dfl_max_slots(self.handle, &mut out) })?;
+        Ok(out)
+    }
+
     pub fn truncate(&mut self, len: u32) -> Result<()> {
         check("drafter truncate", unsafe { loopy_glm_dfl_truncate(self.handle, len) })
+    }
+
+    pub fn truncate_slot(&mut self, slot: u32, len: u32) -> Result<()> {
+        check("drafter truncate_slot", unsafe {
+            loopy_glm_dfl_truncate_slot(self.handle, slot, len)
+        })
     }
 
     /// Adds the context of the first `n` tokens of the target's last pass.
     pub fn inject(&mut self, n: u32) -> Result<()> {
         check("drafter inject", unsafe { loopy_glm_dfl_inject(self.handle, n) })
+    }
+
+    /// Adds `n` tap rows starting at `tok_off` of the target's last pass into drafter slot `slot`.
+    pub fn inject_slot(&mut self, slot: u32, tok_off: u32, n: u32) -> Result<()> {
+        check("drafter inject_slot", unsafe {
+            loopy_glm_dfl_inject_slot(self.handle, slot, tok_off, n)
+        })
+    }
+
+    /// Drafts `k_draft` tokens simultaneously across `slots.len()` active slots in one batched GPU pass.
+    pub fn draft_batch(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        k_draft: u32,
+        out_drafts: &mut [u32],
+    ) -> Result<()> {
+        let n = slots.len();
+        let need = n * k_draft as usize;
+        if n == 0 || anchors.len() != n || k_draft == 0 || out_drafts.len() < need {
+            return Err(CudaError::InvalidArgument(format!(
+                "drafter draft_batch mismatch: n={n}, k={k_draft}, out={}",
+                out_drafts.len()
+            )));
+        }
+        check("drafter draft_batch", unsafe {
+            loopy_glm_dfl_draft_batch(
+                self.handle,
+                n as u32,
+                slots.as_ptr(),
+                anchors.as_ptr(),
+                k_draft,
+                out_drafts.as_mut_ptr(),
+            )
+        })
     }
 
     /// Drafts up to `n_block - 1` tokens after `anchor`. Returns how many were written.
@@ -883,6 +1104,58 @@ impl GlmVisionContext {
                 pos_emb_f32.as_ptr(),
                 rope_cos.as_ptr(),
                 rope_sin.as_ptr(),
+                out_embeds_f32.as_mut_ptr(),
+            )
+        })
+    }
+
+    pub fn encode_rgb_batch(
+        &mut self,
+        images: &[(&[u8], u32, u32, u32, u32)],
+        out_embeds_f32: &mut [f32],
+    ) -> Result<()> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let merge_sq = (self.desc.merge_size * self.desc.merge_size) as usize;
+        let mut total_patches = 0usize;
+        let mut total_merged = 0usize;
+        let mut items = Vec::with_capacity(images.len());
+        for &(rgb, orig_h, orig_w, grid_h, grid_w) in images {
+            let need_rgb = (orig_h as usize)
+                .saturating_mul(orig_w as usize)
+                .saturating_mul(3);
+            if rgb.len() != need_rgb || grid_h == 0 || grid_w == 0 {
+                return Err(CudaError::InvalidArgument(format!(
+                    "vision encode_rgb_batch bad RGB slice ({} vs {need_rgb}) or grid {grid_h}x{grid_w}",
+                    rgb.len()
+                )));
+            }
+            let np = (grid_h as usize) * (grid_w as usize);
+            total_patches += np;
+            total_merged += np / merge_sq;
+            items.push(GlmVisRgbItem {
+                rgb: rgb.as_ptr(),
+                orig_h,
+                orig_w,
+                grid_h,
+                grid_w,
+            });
+        }
+        if total_patches > self.desc.max_patches as usize
+            || out_embeds_f32.len() != total_merged * self.desc.llm_dim as usize
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "vision encode_rgb_batch buffer mismatch: total_patches={total_patches} (max {}), out={}",
+                self.desc.max_patches,
+                out_embeds_f32.len()
+            )));
+        }
+        check("glimmer vision encode_rgb_batch", unsafe {
+            loopy_glm_vis_encode_rgb_batch(
+                self.handle,
+                items.len() as u32,
+                items.as_ptr(),
                 out_embeds_f32.as_mut_ptr(),
             )
         })

@@ -114,6 +114,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=LOOPY_NVCC_THREADS");
+    println!("cargo:rerun-if-env-changed=LOOPY_NVCC_WORKERS");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_FMAD");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_TRIG_RUNTIME");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -150,6 +151,7 @@ fn main() {
         "inkling2_mega.cu",
         "inkling2_batch.cu",
         "glimmer.cu",
+        "glimmer_fast.cu",
         "glimmer_vision.cu",
     ];
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
@@ -219,7 +221,12 @@ fn main() {
                 "2".to_string()
             }
         });
-        let workers = stale.len().min(4);
+        let max_workers = env::var("LOOPY_NVCC_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&w| w >= 1)
+            .unwrap_or(4);
+        let workers = stale.len().min(max_workers);
         let next_idx = AtomicUsize::new(0);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);

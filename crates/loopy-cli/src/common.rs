@@ -79,6 +79,18 @@ pub struct RuntimeOpts {
     /// Optional multimodal vision projector GGUF (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`; auto-discovered next to model or via `LOOPY_GLIMMER_MMPROJ`).
     #[arg(long)]
     pub mmproj: Option<std::path::PathBuf>,
+
+    /// KV cache quantization bit-width for Muse Glimmer (`4` = NF4_64 paged global KV for 1M+ViT on 24GB GPUs, `8` = default FP8 E4M3, `16` = FP16; falls back to `LOOPY_GLIMMER_KV_BITS`).
+    #[arg(long)]
+    pub kv_bits: Option<u8>,
+
+    /// Zero-NCCL CUDA P2P tensor-parallel degree across local GPUs for Muse Glimmer (`1` or `2`; falls back to `LOOPY_GLIMMER_TP`).
+    #[arg(long)]
+    pub tp: Option<usize>,
+
+    /// Blackwell `sm_120a` native `mxf4nvf4` Tensor Core GEMM mode (`0` = off/INT8, `1` = 1W×2A, `2` = exact 2W×2A, `3` = 1W×1A; falls back to `LOOPY_GLIMMER_NVFP4`).
+    #[arg(long)]
+    pub nvfp4: Option<u8>,
 }
 
 impl RuntimeOpts {
@@ -106,6 +118,9 @@ impl Default for RuntimeOpts {
             cvec: None,
             cvec_scale: None,
             mmproj: None,
+            kv_bits: None,
+            tp: None,
+            nvfp4: None,
         }
     }
 }

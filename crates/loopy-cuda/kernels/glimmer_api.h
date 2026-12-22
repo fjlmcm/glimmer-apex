@@ -1,4 +1,4 @@
-// C ABI of the Muse Glimmer CUDA engine (glimmer.cu + glimmer_vision.cu).
+// C ABI of the Muse Glimmer CUDA engine (glimmer.cu + glimmer_fast.cu + glimmer_vision.cu).
 // Mirrored in crates/loopy-cuda/src/glimmer.rs.
 #pragma once
 
@@ -47,10 +47,13 @@ extern "C" {
 #define GLM_READ_HIDDEN 1u
 #define GLM_READ_TAPS 2u
 
-#define GLM_FLAG_GRAPH 1u      // replay passes from captured CUDA graphs
-#define GLM_FLAG_PDL 2u        // programmatic dependent launch
-#define GLM_FLAG_FP8_KV 4u     // 1-byte finite E4M3 KV cache (2x capacity & bandwidth)
-#define GLM_FLAG_PAGED_SWA 8u  // circular SWA ring buffer + 256-token dynamic paged global KV
+#define GLM_FLAG_GRAPH 1u         // replay passes from captured CUDA graphs
+#define GLM_FLAG_PDL 2u           // programmatic dependent launch
+#define GLM_FLAG_FP8_KV 4u        // 1-byte finite E4M3 KV cache (2x capacity & bandwidth)
+#define GLM_FLAG_PAGED_SWA 8u     // circular SWA ring buffer + 256-token dynamic paged global KV
+#define GLM_FLAG_Q4_KV 16u        // 4-bit non-linear NF4_64 block-scaled paged global KV (~4x capacity)
+#define GLM_FLAG_FAST_PREFILL 32u // multi-query causal FlashAttention-2 prefill + FMA tiled prefill GEMM
+#define GLM_FLAG_NVFP4 64u        // Blackwell sm_120a native mxf4nvf4 block-scaled FP4 Tensor Core GEMM
 
 typedef struct {
     uint32_t n_layers;
@@ -70,6 +73,8 @@ typedef struct {
     uint32_t flags;
     uint32_t max_slots;   // 0 or 1 = single slot; up to GLM_MAX_SLOTS
     uint32_t total_pages; // 0 = ceil(kv_cap / 256); shared global KV page pool across slots
+    uint32_t cuda_device; // CUDA device ordinal for this context (0 by default; 0 and 1 for TP=2)
+    uint32_t nvfp4_mode;  // 0 = auto (2-term exact on sm_120a when GLM_FLAG_NVFP4), 1 = fast 1-term, 2 = exact 2-term
     float eps;
     float post_eps;
     float rope_theta;
@@ -88,6 +93,10 @@ int32_t loopy_glm_set_vector(
     uint64_t handle, uint32_t layer, uint32_t slot, const float* values, uint32_t n);
 int32_t loopy_glm_finalize(uint64_t handle);
 
+// Links Shard 0 (`handle0` on GPU 0) and Shard 1 (`handle1` on GPU 1) for zero-NCCL CUDA P2P TP=2.
+// Ownership of `handle1` remains with the caller (destroy `handle0` before `handle1`).
+int32_t loopy_glm_enable_tp2(uint64_t handle0, uint64_t handle1);
+
 int32_t loopy_glm_seq_len(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_seq_len_slot(uint64_t handle, uint32_t slot, uint32_t* out);
 int32_t loopy_glm_free_pages(uint64_t handle, uint32_t* out);
@@ -95,6 +104,18 @@ int32_t loopy_glm_total_pages(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_max_slots(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_truncate(uint64_t handle, uint32_t len);
 int32_t loopy_glm_truncate_slot(uint64_t handle, uint32_t slot, uint32_t len);
+
+// 256-token block-hashed Paged Radix Prefix Cache (Copy-on-Write shared global KV pages + SWA tail snapshot).
+// Matches up to `max_match_tokens` (rounded down to a multiple of 256, leaving >=1 token to prefill),
+// binds shared physical pages into `slot`, restores the SWA ring tail (and optional `dfl_handle` SWA tail),
+// sets `slot_len[slot] = *out_matched`, and returns `cudaSuccess`.
+int32_t loopy_glm_radix_match_and_load(
+    uint64_t handle, uint64_t dfl_handle, uint32_t slot, const uint32_t* tokens,
+    uint32_t max_match_tokens, uint32_t* out_matched);
+// Inserts any newly completed 256-token prefix blocks `[0 .. n_valid_tokens)` of `slot` into the Radix Cache.
+int32_t loopy_glm_radix_insert(
+    uint64_t handle, uint64_t dfl_handle, uint32_t slot, const uint32_t* tokens,
+    uint32_t n_valid_tokens);
 
 typedef struct {
     float temp;
@@ -120,6 +141,17 @@ int32_t loopy_glm_step_batch(
 int32_t loopy_glm_step_batch_sampled(
     uint64_t handle, uint32_t n_active, const uint32_t* slots, const uint32_t* tokens,
     const GlmSampleParam* sample_params, uint32_t* out_tok, float* out_val);
+
+// Multi-slot batched speculative verification across `n_active` concurrent slots.
+// For slot `i`, `cand_offsets[i] .. cand_offsets[i] + cand_counts[i]` in `cand_tokens` holds
+// `[anchor_i, draft_{i,0}, ..., draft_{i,K_i-1}]` (`cand_counts[i] >= 1`).
+// Verifies all `M = sum(cand_counts[i])` tokens in one target pass, writes `1 <= out_counts[i] <= cand_counts[i]`
+// accepted/emitted tokens for slot `i` starting at `out_emitted + cand_offsets[i]`, advances `slot_len[slots[i]]`
+// by `out_counts[i]`, and (if `dfl_handle != 0`) injects the accepted tap rows into the drafter.
+int32_t loopy_glm_step_batch_spec(
+    uint64_t handle, uint64_t dfl_handle, uint32_t n_active, const uint32_t* slots,
+    const uint32_t* cand_tokens, const uint32_t* cand_offsets, const uint32_t* cand_counts,
+    const GlmSampleParam* sample_params, uint32_t* out_emitted, uint32_t* out_counts);
 
 int32_t loopy_glm_forward_tree(
     uint64_t handle, const uint32_t* tokens, const uint8_t* parent, uint32_t n, uint32_t* out_tok,
@@ -192,11 +224,20 @@ int32_t loopy_glm_dfl_set_bf16(
     uint64_t handle, uint32_t layer, uint32_t slot, const uint16_t* values, uint64_t n);
 int32_t loopy_glm_dfl_finalize(uint64_t handle);
 int32_t loopy_glm_dfl_ctx_len(uint64_t handle, uint32_t* out);
+int32_t loopy_glm_dfl_ctx_len_slot(uint64_t handle, uint32_t slot, uint32_t* out);
+int32_t loopy_glm_dfl_max_slots(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_dfl_truncate(uint64_t handle, uint32_t len);
+int32_t loopy_glm_dfl_truncate_slot(uint64_t handle, uint32_t slot, uint32_t len);
 int32_t loopy_glm_dfl_inject(uint64_t handle, uint32_t n);
+int32_t loopy_glm_dfl_inject_slot(uint64_t handle, uint32_t slot, uint32_t tok_off, uint32_t n);
 int32_t loopy_glm_dfl_draft(
     uint64_t handle, uint32_t anchor, uint32_t n_block, float p_min, uint32_t* out_tok,
     float* out_conf, uint32_t* n_out);
+// Drafts `k_draft` tokens (`1 <= k_draft < block_size`) simultaneously across `n_active` slots in a single GPU pass.
+// `out_drafts` receives `[n_active * k_draft]` token IDs (`slot i` at `out_drafts + i * k_draft`).
+int32_t loopy_glm_dfl_draft_batch(
+    uint64_t handle, uint32_t n_active, const uint32_t* slots, const uint32_t* anchors,
+    uint32_t k_draft, uint32_t* out_drafts);
 int32_t loopy_glm_dfl_lattice(uint64_t handle, uint32_t* cand, float* scores, uint32_t n_slots);
 int32_t loopy_glm_dfl_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_dfl_device_bytes(uint64_t handle, uint64_t* out);
@@ -224,6 +265,7 @@ int32_t loopy_glm_dfl_device_bytes(uint64_t handle, uint64_t* out);
 #define GLM_VIS_F32_OUT_B 9u    // [hidden]
 #define GLM_VIS_F32_FFN_UP_B 10u// [ff]
 #define GLM_VIS_F32_FFN_DN_B 11u// [hidden]
+#define GLM_VIS_F32_POS_TABLE 12u // [32 * 32 * hidden]
 
 typedef struct {
     uint32_t n_layers;          // 50
@@ -240,6 +282,14 @@ typedef struct {
     float rms_eps;              // 1e-6 (perception_emb_norm)
 } GlmVisDesc;
 
+typedef struct {
+    const uint8_t* rgb;         // host RGB8 pixels [orig_h * orig_w * 3]
+    uint32_t orig_h;
+    uint32_t orig_w;
+    uint32_t grid_h;            // target_h / 14 (multiple of merge_size)
+    uint32_t grid_w;            // target_w / 14 (multiple of merge_size)
+} GlmVisRgbItem;
+
 int32_t loopy_glm_vis_create(const GlmVisDesc* desc, const uint8_t* layer_is_full, uint64_t* out_handle);
 void loopy_glm_vis_destroy(uint64_t handle);
 int32_t loopy_glm_vis_set_bf16_mat(
@@ -247,18 +297,15 @@ int32_t loopy_glm_vis_set_bf16_mat(
 int32_t loopy_glm_vis_set_f32_vec(
     uint64_t handle, uint32_t layer, uint32_t slot, const float* values, uint32_t n);
 int32_t loopy_glm_vis_finalize(uint64_t handle);
-// Encodes one image already ordered in sparse window order (`n_patches`, `n_windows`, `win_offsets` of length `n_windows + 1`).
-// `patches_bf16`: [n_patches, patch_in_pad] BF16
-// `pos_emb_f32`: [n_patches, hidden] F32 (bilinearly interpolated on host in sparse order)
-// `rope_cos`, `rope_sin`: [n_patches, head_dim / 2] F32 (in sparse order)
-// `inv_perm`: [n_patches] uint32_t mapping unpermuted patch index -> sparse index
-// `grid_h`, `grid_w`: patch grid dimensions (multiples of merge_size)
-// `out_embeds_f32`: host output [(grid_h / merge_size) * (grid_w / merge_size) * llm_dim] F32
 int32_t loopy_glm_vis_encode(
     uint64_t handle, uint32_t n_patches, uint32_t grid_h, uint32_t grid_w,
     uint32_t n_windows, const uint32_t* win_offsets, const uint32_t* inv_perm,
     const uint16_t* patches_bf16, const float* pos_emb_f32,
     const float* rope_cos, const float* rope_sin, float* out_embeds_f32);
+// GPU-accelerated Lanczos3 resize + normalization + 32x32 sparse patch extraction + 2D RoPE +
+// multi-image batched 50-layer ViT execution across `n_images` (`sum(n_patches) <= max_patches`) in one pass.
+int32_t loopy_glm_vis_encode_rgb_batch(
+    uint64_t handle, uint32_t n_images, const GlmVisRgbItem* items, float* out_embeds_f32);
 int32_t loopy_glm_vis_device_bytes(uint64_t handle, uint64_t* out);
 
 #ifdef __cplusplus

@@ -4,16 +4,17 @@ use half::bf16;
 use loopy_cuda::glimmer::{
     GlmVisDesc, GlmVisionContext, GLM_VIS_F32_FFN_DN_B, GLM_VIS_F32_FFN_UP_B, GLM_VIS_F32_LN1_B,
     GLM_VIS_F32_LN1_W, GLM_VIS_F32_LN2_B, GLM_VIS_F32_LN2_W, GLM_VIS_F32_OUT_B,
-    GLM_VIS_F32_POST_LN_B, GLM_VIS_F32_POST_LN_W, GLM_VIS_F32_PRE_LN_B, GLM_VIS_F32_PRE_LN_W,
-    GLM_VIS_F32_QKV_B, GLM_VIS_MAT_FFN_DN, GLM_VIS_MAT_FFN_UP, GLM_VIS_MAT_MM0, GLM_VIS_MAT_MM1,
-    GLM_VIS_MAT_MM2, GLM_VIS_MAT_OUT, GLM_VIS_MAT_PATCH, GLM_VIS_MAT_QKV,
+    GLM_VIS_F32_POS_TABLE, GLM_VIS_F32_POST_LN_B, GLM_VIS_F32_POST_LN_W, GLM_VIS_F32_PRE_LN_B,
+    GLM_VIS_F32_PRE_LN_W, GLM_VIS_F32_QKV_B, GLM_VIS_MAT_FFN_DN, GLM_VIS_MAT_FFN_UP,
+    GLM_VIS_MAT_MM0, GLM_VIS_MAT_MM1, GLM_VIS_MAT_MM2, GLM_VIS_MAT_OUT, GLM_VIS_MAT_PATCH,
+    GLM_VIS_MAT_QKV,
 };
 use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_mm::{
-    default_glimmer_max_image_tokens, prepare_glimmer_image, GLIMMER_MERGE_SIZE,
-    GLIMMER_PATCH_IN_PAD, GLIMMER_PATCH_IN_RAW, GLIMMER_POS_GRID,
+    decode_glimmer_rgb_batch, default_glimmer_max_image_tokens, prepare_glimmer_image,
+    GLIMMER_MERGE_SIZE, GLIMMER_PATCH_IN_PAD, GLIMMER_PATCH_IN_RAW, GLIMMER_POS_GRID,
 };
 
 fn vis_tensor_err(name: &str, reason: impl Into<String>) -> EngineError {
@@ -68,6 +69,7 @@ pub struct CudaGlimmerVision {
     head_dim: usize,
     llm_dim: usize,
     max_image_tokens: u32,
+    max_patches: u32,
 }
 
 impl CudaGlimmerVision {
@@ -108,7 +110,12 @@ impl CudaGlimmerVision {
         }
         let proj_dim = mm0_info.dims[1] as usize;
         let max_image_tokens = default_glimmer_max_image_tokens();
-        let max_patches = max_image_tokens * merge_size * merge_size;
+        let batch_tokens = std::env::var("LOOPY_GLIMMER_VIS_BATCH_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(max_image_tokens)
+            .max(max_image_tokens);
+        let max_patches = batch_tokens * merge_size * merge_size;
 
         let desc = GlmVisDesc {
             n_layers: n_layers as u32,
@@ -169,6 +176,7 @@ impl CudaGlimmerVision {
 
         let pos_elems = (GLIMMER_POS_GRID as usize) * (GLIMMER_POS_GRID as usize) * hidden;
         let pos_table = read_f32_vec(mmproj, "v.position_embd.weight", pos_elems)?;
+        ctx.set_f32_vec(0, GLM_VIS_F32_POS_TABLE, &pos_table)?;
 
         ctx.set_f32_vec(0, GLM_VIS_F32_PRE_LN_W, &read_f32_vec(mmproj, "v.pre_ln.weight", hidden)?)?;
         ctx.set_f32_vec(0, GLM_VIS_F32_PRE_LN_B, &read_f32_vec(mmproj, "v.pre_ln.bias", hidden)?)?;
@@ -273,6 +281,7 @@ impl CudaGlimmerVision {
             head_dim,
             llm_dim,
             max_image_tokens,
+            max_patches,
         })
     }
 
@@ -284,8 +293,7 @@ impl CudaGlimmerVision {
         Ok(self.ctx.device_bytes()?)
     }
 
-    /// Preprocesses and encodes `image_bytes` on the GPU, returning `(n_merged, embeds_f32)`.
-    pub fn encode_image(&mut self, image_bytes: &[u8]) -> Result<(usize, Vec<f32>)> {
+    fn encode_image_cpu_prep(&mut self, image_bytes: &[u8]) -> Result<(usize, Vec<f32>)> {
         let prep = prepare_glimmer_image(
             image_bytes,
             &self.pos_table,
@@ -308,5 +316,64 @@ impl CudaGlimmerVision {
             &mut out,
         )?;
         Ok((prep.n_merged, out))
+    }
+
+    /// Preprocesses and encodes `image_bytes` on the GPU, returning `(n_merged, embeds_f32)`.
+    pub fn encode_image(&mut self, image_bytes: &[u8]) -> Result<(usize, Vec<f32>)> {
+        let mut batch = self.encode_images_batch(&[image_bytes])?;
+        Ok(batch.pop().expect("single image batch result"))
+    }
+
+    /// Preprocesses (GPU Lanczos3 + patch extraction + 2D RoPE) and batch-encodes `payloads`
+    /// through the 50-layer ViT in minimal passes (`sum(n_patches) <= max_patches` per pass).
+    /// Setting `LOOPY_GLIMMER_VIS_SERIAL=1` forces the legacy CPU-prep + serial single-image path.
+    pub fn encode_images_batch(&mut self, payloads: &[&[u8]]) -> Result<Vec<(usize, Vec<f32>)>> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let force_serial = std::env::var("LOOPY_GLIMMER_VIS_SERIAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        if force_serial {
+            return payloads
+                .iter()
+                .map(|b| self.encode_image_cpu_prep(b))
+                .collect();
+        }
+
+        let decoded = decode_glimmer_rgb_batch(payloads, self.max_image_tokens)?;
+        let mut results = Vec::with_capacity(decoded.len());
+        let mut batch_buf: Vec<f32> = Vec::new();
+        let mut idx = 0usize;
+        while idx < decoded.len() {
+            let mut end = idx;
+            let mut sum_patches = 0u32;
+            let mut sum_merged = 0usize;
+            while end < decoded.len() {
+                let np = decoded[end].n_patches;
+                if end > idx && sum_patches.saturating_add(np) > self.max_patches {
+                    break;
+                }
+                sum_patches = sum_patches.saturating_add(np);
+                sum_merged += decoded[end].n_merged;
+                end += 1;
+            }
+            let slice = &decoded[idx..end];
+            let items: Vec<(&[u8], u32, u32, u32, u32)> = slice
+                .iter()
+                .map(|d| (d.rgb.as_slice(), d.orig_h, d.orig_w, d.grid_h, d.grid_w))
+                .collect();
+            batch_buf.resize(sum_merged * self.llm_dim, 0.0);
+            self.ctx.encode_rgb_batch(&items, &mut batch_buf)?;
+
+            let mut m_off = 0usize;
+            for d in slice {
+                let len = d.n_merged * self.llm_dim;
+                results.push((d.n_merged, batch_buf[m_off..m_off + len].to_vec()));
+                m_off += len;
+            }
+            idx = end;
+        }
+        Ok(results)
     }
 }

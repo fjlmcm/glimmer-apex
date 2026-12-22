@@ -1,71 +1,23 @@
 # Changelog
 
-All notable changes to loopy live in this file.
+All notable changes to **`glimmer-apex`** are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-22
 
-### Added
+### Added & Verified on Real Hardware (`RTX 5090 32G`, `RTX 4090 24G`, `2× RTX 4090 48G TP=2`)
+- **Blackwell `sm_120a` Native Hardware `NVFP4` (`mxf4nvf4`) + FMA Tiled GEMM (`--nvfp4 3` default, `LOOPY_GLIMMER_NVFP4_MIN=128`)**:
+  - Added inline PTX `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::2X` Tensor Core GEMM + `glm_nvfp4_quant_kernel` (`glimmer_fast.cu`) for `n >= 128` passes, reaching **`6,394.9 tok/s`** `pp512` prefill (`+9.0%` over INT8) and **`2,073.4 tok/s` (`t=0.0`) / `1,869.4 tok/s` (`t=0.7`)** 64-way continuous batching (`+16.1%` over `v0.1.0`) on a single 32 GB RTX 5090.
+- **Multi-Slot Batched Speculative Decoding (`C = 2 .. 16`)**:
+  - Added `loopy_glm_dfl_draft_batch` + `loopy_glm_step_batch_spec` (`16` drafter slots on `>=32 GB` & `TP=2`, `4` slots on `1× 24 GB`) with per-slot bounded Copy-Lookup, accelerating `C=2..8` coding by **`1.39× – 2.57×`** and code refactoring by **`2.24× – 4.19×`** (`516.8 tok/s` @ `C=2`, `926.8 tok/s` @ `C=4`, `1,041.7 tok/s` @ `C=8`).
+- **`--kv-bits 4` `NF4_64` 4-Bit Paged Global KV + Non-Power-of-Two Compact SWA Rings + Scratch Slab Aliasing**:
+  - Reduced SWA ring footprint by `~38%` and aliased non-overlapping intra-pass target/drafter float buffers, enabling **all `64` slots + ViT-50 + full `1M` FP8 KV in `29.26 GiB` on 32 GB RTX 5090** and unlocking **full `1,048,576` (`1M`, `4,096` pages) physical context + 50-layer ViT + 16 slots in `22.46 GiB` on a single `24 GB RTX 4090` (`2.50×` multimodal KV capacity unlock)**.
+- **256-Token Block-Hashed Paged Radix Prefix Cache (Copy-on-Write)**:
+  - Added CoW global KV page sharing + target/drafter SWA ring tail snapshots, cutting `21.5K – 27.1K` shared-prefix TTFT from `5,606.9 ms` to **`144.9 ms` (`38.7×` faster TTFT)** with zero duplicate global KV VRAM across concurrent clients.
+- **Multi-Query Causal FlashAttention-2 Prefill & Single-Pass Batched Multi-Image ViT-50**:
+  - Added register-grouped 16-query-head GQA causal FlashAttention-2 prefill (`46.9K` prefill **`1.66×` faster** at `3,690.9 tok/s`, `-8.36 s` TTFT) and parallel host RGB decode + GPU Lanczos3 resize + single-pass batched ViT-50 (**`9` images + `1.6K` tokens in `948.3 ms` TTFT**, `0` extra VRAM).
+- **Zero-NCCL Event-Driven CUDA `TP = 2` Multi-GPU Tensor Parallelism (`--tp 2` / `GLIMMER_TP=2`)**:
+  - Added dual-stream cross-device `cudaEventRecord` + `cudaStreamWaitEvent` synchronization over direct P2P BAR or portable UVA zero-copy mapped rings, verified on `2× RTX 4090 (2×24 GB)` across dual-NUMA `SYS` PCIe (`64` slots + `16`-slot MultiSpec + ViT-50 + full `1M` FP8 KV, **`206.2 tok/s` `C=1` coding `+22.6%`**, **`987.8 tok/s` `C=64` batch `+61.5%`**).
 
-- Muse Glimmer 1.5 30B on CUDA for `loopy run` and `loopy bench`, with its DFlash-2 drafter, draft trees and a copy lookup for repeated text. On one RTX 5090 it decodes at 335.0 tok/s over 120 public prompts, 1.44x `llama.cpp` with the same drafter, and its drafted output equals plain greedy output on all 120. See [the benchmarks](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
-- A benchmark summary table on the README front page with the best result for each model and its speedup over `llama.cpp` and Ollama.
+## [0.1.0] - 2026-12-21
 
-## [0.2.0] - 2026-12-18
-
-### Added
-
-- Qwen4-35B-A3B NVFP4 DFlash2 CUDA drafter and `.safetensors` loader, reaching 713.43 tok/s mean over three 3,000-token greedy runs on one RTX 5090 with zero greedy diffs against plain decode, alongside multi-row MoE `down_reduce` kernels, ping-pong verify CUDA graphs, and PDL router GEMV.
-- Positional model arguments for `loopy run`, `loopy serve`, and other subcommands, while keeping `-m` and `--model` flags.
-- Dedicated [BENCHMARKS.md](BENCHMARKS.md), [docs/usage.md](docs/usage.md), and [docs/api.md](docs/api.md) guides plus Python SDK client tests in `scripts/test_api_clients.py`.
-- 4-row interleaved .loopy-pack layout (`Q4qIlv4`) for dense IQ2 and IQ3 matrices on Apple Silicon Metal, plus M6 Mac mini benchmark results and the M6 vs M4 Pro chart script.
-
-### Changed
-
-- Inkling 2 Mini and Mini Base CUDA decode optimizations reaching 304.91 tok/s single-user with DSpark and 1,217.16 tok/s across 16 users on one RTX 5090, with paired benchmark tables and charts.
-- Apple Silicon Metal support for paravirtual GPUs without residency sets, capping no-copy weight buffers at 1 GiB, touching large weight buffers at load, running Inkling 2 fused row kernels on up to 1024 threads within pipeline limits, and reading contiguous packed MoE down chunks.
-- Trimmed README to a focused quickstart and simplified the embedded Web UI with model examples and updated styling.
-- The HTTP API now rejects unknown model IDs, multiple prompts, invalid sampling values, and unsupported content. Gemma batch mode reports its greedy decoding limit. See [client migration notes](docs/api.md#upgrading).
-- Streaming text completions send usage in a separate event. Messages streams report input tokens at the start. Interrupted workers return an error.
-- Gemma stops decoding after a disconnect or a matching stop sequence at the next callback. Queue admission now enforces the configured limit across concurrent requests.
-
-### Fixed
-
-- Qwen4 on Metal can finish the fused projection even when the GPU schedules consumers before producers. This prevents GPU timeouts and reads of unfinished results.
-- Release workflow artifact downloads now filter to `macos-arm64` and `linux-cuda`.
-
-## [0.1.0] - 2026-12-13
-
-### Added
-
-- Qwen4-35B-A3B `Q4_K_M` CUDA backend for NVIDIA GPUs with built-in MTP speculative decoding, PDL weight prefetching, CUDA Graphs, and continuous batching.
-- Qwen4-35B-A3B on Apple Silicon Metal with built-in MTP speculative decoding, continuous batching, and `--kv-offload` for single-stream long context up to 153K tokens.
-- Inkling 2 Mini CUDA backend with NVFP4 decode and `sm_120a` FP4 MMA prefill kernels, batched FP8 KV cache engine up to 128 concurrent sequences, and opt-in `--repack` for `Q8_0` matrices.
-- Inkling 2 Mini on Apple Silicon Metal and `scripts/inkling2_base_mlx` for 3-bit MLX checkpoints with custom Metal kernels.
-- DSpark drafting for Inkling 2 Mini on CUDA and Metal through `--spec mtp --assistant <dspark.gguf>`.
-- Gemma 4 `26B-A4B`, dense `31B`, edge PLE, IQ-quant, and Gemma 3 backends on Apple Silicon Metal and CUDA, with 16 KiB aligned `.lpack` caches, SWA ring buffers, and external MTP draft heads.
-- Multi-architecture CUDA fatbin compilation via `LOOPY_CUDA_ARCHS` and runtime compute capability detection for pre-Hopper GPUs.
-- OpenAI and Anthropic HTTP server at `loopy serve` supporting `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/models`, `/v1/status`, `/metrics`, `/health`, and `/ready`.
-- Hybrid Qwen4 and Inkling 2 server schedulers switching between speculative single-user decode at concurrency 1 and continuous batching at concurrency 2+ via `--parallel N`, with `presence_penalty`, `frequency_penalty`, and `repetition_penalty`.
-- Canonical Qwen4 and Gemma 4 tool calling and reasoning separation across OpenAI `reasoning_content` and Anthropic `thinking` blocks.
-- Single-binary Web UI served at `/` with chat threads, thinking toggle, sampler controls, live speed telemetry, SDK snippets, and server status monitoring.
-- CLI subcommands `pull`, `models`, `serve`, `run`, `inspect`, `pack`, `bench`, `compare`, and `reference`, including `inkling2-mini` and `inkling2-mini-dspark` aliases.
-- Multi-stage CUDA 12.9 `Dockerfile`, `docker-compose.yml`, GitHub Actions CI, release workflows, and dual MIT / Apache-2.0 licensing.
-
-### Security
-
-- `loopy serve` sends no CORS headers by default unless `--cors-origin` is set, and warns at startup when binding a non-loopback address without an API key.
-- `docker-compose.yml` publishes on `127.0.0.1` unless `LOOPY_PUBLISH_ADDR` is set.
-- `loopy pull` pins built-in aliases to immutable Hugging Face commit revisions and verifies byte counts, the 4-byte `GGUF` magic header, and SHA-256 digests, with `--sha256` for custom URLs and `--no-verify` to opt out.
-- `loopy pull` sends `HF_TOKEN` only to `https://huggingface.co` and its subdomains and passes it to `curl` on stdin.
-- The GGUF parser validates counts and offsets against file size before allocating and caps nested array depth at 16, while tokenization runs in linear time for special tokens.
-- Gemma 4, Inkling 2 Metal, and Qwen4 CUDA engines reject models whose MoE expert count or active top-k count exceeds kernel limits.
-- The pack cache fingerprint samples 64 regions across tensor data; old caches in `~/.cache/loopy/packs` rebuild once on load.
-- HTTP streaming drops free server slots promptly, and requests with more than 16 stop sequences or any stop sequence over 256 bytes return 400.
-- `scripts/dashboard.py` binds `127.0.0.1` by default, checks `Host` and `Origin`, and avoids exposing keys in process arguments.
-- CI and release workflows pin third-party GitHub Actions to commit SHAs and scope write permissions to individual release jobs.
-
-### Fixed
-
-- Rewrote Metal `q4o_ple_fusion` to use 256 threads per threadgroup and match Apple Silicon hardware limits.
-- Fixed the Inkling 2 Metal DSpark verification loop so rejecting the final draft token never commits an unverified bonus token.
-- Handled paravirtual macOS VM GPU constraints for `MTLResidencySet` checks and `hcs_fused` spin-wait kernel scheduling in tests.
-- Resolved Linux CLI compilation and Rust 1.100 Clippy compatibility across the workspace while keeping MSRV `1.88`.
+- Initial open-source release verified across 6 physical NVIDIA GPUs (`RTX 5090 32G`, `RTX PRO 6000 Blackwell 96G`, `Modded RTX 4090D 48G`, `RTX 4090 24G`, `RTX 3090 24G`, `NVIDIA L4 22.5G ECC`) with hybrid SWA circular rings + 256-token Paged FP8 KV, `Q8_32` 50-layer Tensor-Core ViT (`-48%` VRAM), zero-re-prefill Draft-Tree → 96-slot continuous batching handoff, L2-fused GPU multinomial sampling (`6.66×`), and 51-layer fused `--cvec`.

@@ -92,8 +92,9 @@ pub use cuda::{
 
 pub use error::{EngineError, Result};
 pub use glimmer_mm::{
-    decode_data_url_image, default_glimmer_max_image_tokens, inspect_glimmer_image_tokens,
-    prepare_glimmer_image, smart_resize, sparse_window_permutation, GlimmerImageSpan,
+    decode_data_url_image, decode_glimmer_rgb, decode_glimmer_rgb_batch,
+    default_glimmer_max_image_tokens, inspect_glimmer_image_tokens, prepare_glimmer_image,
+    smart_resize, sparse_window_permutation, GlimmerDecodedRgb, GlimmerImageSpan,
     GlimmerPreparedImage, GlimmerRawImage,
 };
 pub use profiler::{EngineProfile, StageProfile};

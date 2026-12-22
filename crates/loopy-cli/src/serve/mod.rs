@@ -638,6 +638,15 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     if let Some(scale) = args.runtime_opts.cvec_scale {
                         gopts.cvec_scale = scale;
                     }
+                    if let Some(bits) = args.runtime_opts.kv_bits {
+                        gopts.kv_bits = bits;
+                    }
+                    if let Some(tp) = args.runtime_opts.tp {
+                        gopts.tp = tp;
+                    }
+                    if let Some(fp4) = args.runtime_opts.nvfp4 {
+                        gopts.nvfp4 = fp4;
+                    }
                     gopts.mmproj_path = mmproj;
                     let engine = match drafter.as_deref().filter(|_| use_drafter) {
                         Some(p) => {
@@ -655,14 +664,17 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let phys_toks = engine.physical_kv_tokens().unwrap_or(eff_ctx);
                     let tot_pages = engine.total_pages().unwrap_or(0);
                     eprintln!(
-                        "[glimmer] hybrid runtime ready: {:.2} GiB VRAM, logical_ctx={}, physical_kv_tokens={} ({} pages, fp8_kv={}, paged_swa={}, max_slots={}, vision={})",
+                        "[glimmer] hybrid runtime ready: {:.2} GiB VRAM (GPU0 {:.2} GiB, tp={}), logical_ctx={}, physical_kv_tokens={} ({} pages, kv_bits={}, paged_swa={}, max_slots={}, dfl_slots={}, vision={})",
                         engine.device_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
+                        engine.device0_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
+                        engine.options().tp,
                         eff_ctx,
                         phys_toks,
                         tot_pages,
-                        engine.options().fp8_kv,
+                        engine.options().kv_bits,
                         engine.options().paged_swa,
                         engine.max_slots(),
+                        engine.dfl_max_slots(),
                         has_vis
                     );
                     let stop_ids = crate::glimmer::glimmer_stop_ids(engine.config(), &tokenizer);

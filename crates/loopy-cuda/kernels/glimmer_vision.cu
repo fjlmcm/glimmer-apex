@@ -387,14 +387,25 @@ __global__ void __launch_bounds__(256, 2) vis_attn_window_kernel(
 
 // 2x2 interleaved pixel shuffle: [grid_h, grid_w, hidden] -> [n_merged, hidden * merge_sq]
 // matching .view(-1, merge_sq, hidden).permute(0, 2, 1).reshape(-1, hidden * merge_sq).
+// When `merge_desc != nullptr`, `merge_desc[m_idx] = {patch_offset, local_m_idx, grid_w, 0}`
+// supports multi-image batched shuffling in a single kernel launch.
 __global__ void __launch_bounds__(256) vis_pixel_shuffle_kernel(
-    const float* post_f32, uint16_t* shuf_bf16,
-    uint32_t grid_w, uint32_t merge_size, uint32_t hidden
+    const float* post_f32, const uint4* merge_desc, uint16_t* shuf_bf16,
+    uint32_t single_grid_w, uint32_t merge_size, uint32_t hidden
 ) {
     const uint32_t m_idx = blockIdx.x;
+    uint32_t p_off = 0u;
+    uint32_t local_m = m_idx;
+    uint32_t grid_w = single_grid_w;
+    if (merge_desc != nullptr) {
+        const uint4 md = merge_desc[m_idx];
+        p_off = md.x;
+        local_m = md.y;
+        grid_w = md.z;
+    }
     const uint32_t mw = grid_w / merge_size;
-    const uint32_t mr = m_idx / mw;
-    const uint32_t mc = m_idx - mr * mw;
+    const uint32_t mr = local_m / mw;
+    const uint32_t mc = local_m - mr * mw;
     const uint32_t merge_sq = merge_size * merge_size;
     const uint64_t dst_base = static_cast<uint64_t>(m_idx) * hidden * merge_sq;
 
@@ -404,11 +415,204 @@ __global__ void __launch_bounds__(256) vis_pixel_shuffle_kernel(
                 const uint32_t sub = dy * merge_size + dx;
                 const uint32_t pr = mr * merge_size + dy;
                 const uint32_t pc = mc * merge_size + dx;
-                const uint32_t p_idx = pr * grid_w + pc;
+                const uint32_t p_idx = p_off + pr * grid_w + pc;
                 shuf_bf16[dst_base + c * merge_sq + sub] =
                     f32_to_bf16(post_f32[static_cast<uint64_t>(p_idx) * hidden + c]);
             }
         }
+    }
+}
+
+__device__ __forceinline__ float vis_lanczos3(float x) {
+    const float ax = fabsf(x);
+    if (ax < 1e-6f) {
+        return 1.0f;
+    }
+    if (ax >= 3.0f) {
+        return 0.0f;
+    }
+    constexpr float kPi = 3.14159265358979323846f;
+    const float px = kPi * x;
+    const float px3 = px * (1.0f / 3.0f);
+    return (sinf(px) * sinf(px3)) / (px * px3);
+}
+
+// Separable anti-aliased Lanczos3 horizontal pass: RGB8 [src_h, src_w, 3] -> F32 [src_h, dst_w, 3].
+__global__ void __launch_bounds__(256) vis_lanczos3_h_kernel(
+    const uint8_t* __restrict__ src_rgb, float* __restrict__ tmp_f32,
+    uint32_t src_h, uint32_t src_w, uint32_t dst_w
+) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t total = src_h * dst_w;
+    if (idx >= total) {
+        return;
+    }
+    const uint32_t y = idx / dst_w;
+    const uint32_t dx = idx - y * dst_w;
+    const float ratio = static_cast<float>(src_w) / static_cast<float>(dst_w);
+    const float center = (static_cast<float>(dx) + 0.5f) * ratio - 0.5f;
+    const float fscale = fmaxf(ratio, 1.0f);
+    const float inv_fscale = 1.0f / fscale;
+    const float support = 3.0f * fscale;
+    int left = static_cast<int>(ceilf(center - support));
+    int right = static_cast<int>(floorf(center + support));
+    if (left < 0) left = 0;
+    if (right >= static_cast<int>(src_w)) right = static_cast<int>(src_w) - 1;
+
+    const uint8_t* row = src_rgb + static_cast<uint64_t>(y) * src_w * 3u;
+    float r_acc = 0.0f, g_acc = 0.0f, b_acc = 0.0f, w_sum = 0.0f;
+    for (int sx = left; sx <= right; ++sx) {
+        const float w = vis_lanczos3((static_cast<float>(sx) - center) * inv_fscale);
+        const uint32_t p = static_cast<uint32_t>(sx) * 3u;
+        r_acc += static_cast<float>(row[p]) * w;
+        g_acc += static_cast<float>(row[p + 1u]) * w;
+        b_acc += static_cast<float>(row[p + 2u]) * w;
+        w_sum += w;
+    }
+    const float inv_w = w_sum != 0.0f ? (1.0f / w_sum) : 0.0f;
+    const uint64_t out_p = static_cast<uint64_t>(idx) * 3u;
+    tmp_f32[out_p] = r_acc * inv_w;
+    tmp_f32[out_p + 1u] = g_acc * inv_w;
+    tmp_f32[out_p + 2u] = b_acc * inv_w;
+}
+
+// Separable anti-aliased Lanczos3 vertical pass: F32 [src_h, dst_w, 3] -> RGB8 [dst_h, dst_w, 3].
+__global__ void __launch_bounds__(256) vis_lanczos3_v_kernel(
+    const float* __restrict__ tmp_f32, uint8_t* __restrict__ dst_rgb,
+    uint32_t src_h, uint32_t dst_h, uint32_t dst_w
+) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t total = dst_h * dst_w;
+    if (idx >= total) {
+        return;
+    }
+    const uint32_t dy = idx / dst_w;
+    const uint32_t dx = idx - dy * dst_w;
+    const float ratio = static_cast<float>(src_h) / static_cast<float>(dst_h);
+    const float center = (static_cast<float>(dy) + 0.5f) * ratio - 0.5f;
+    const float fscale = fmaxf(ratio, 1.0f);
+    const float inv_fscale = 1.0f / fscale;
+    const float support = 3.0f * fscale;
+    int top = static_cast<int>(ceilf(center - support));
+    int bot = static_cast<int>(floorf(center + support));
+    if (top < 0) top = 0;
+    if (bot >= static_cast<int>(src_h)) bot = static_cast<int>(src_h) - 1;
+
+    float r_acc = 0.0f, g_acc = 0.0f, b_acc = 0.0f, w_sum = 0.0f;
+    for (int sy = top; sy <= bot; ++sy) {
+        const float w = vis_lanczos3((static_cast<float>(sy) - center) * inv_fscale);
+        const uint64_t p = (static_cast<uint64_t>(sy) * dst_w + dx) * 3u;
+        r_acc += tmp_f32[p] * w;
+        g_acc += tmp_f32[p + 1u] * w;
+        b_acc += tmp_f32[p + 2u] * w;
+        w_sum += w;
+    }
+    const float inv_w = w_sum != 0.0f ? (1.0f / w_sum) : 0.0f;
+    auto to_u8 = [](float v) -> uint8_t {
+        const float c = fminf(fmaxf(v, 0.0f), 255.0f);
+        return static_cast<uint8_t>(__float2int_rn(c));
+    };
+    const uint64_t out_p = static_cast<uint64_t>(idx) * 3u;
+    dst_rgb[out_p] = to_u8(r_acc * inv_w);
+    dst_rgb[out_p + 1u] = to_u8(g_acc * inv_w);
+    dst_rgb[out_p + 2u] = to_u8(b_acc * inv_w);
+}
+
+// One CTA (256 threads) per 14x14 patch of an image: computes closed-form 32x32 sparse-window
+// index, writes normalized CHW BF16 patch (padded to `patch_in_pad=640`), bilinearly interpolates
+// `pos_table` [32, 32, hidden] (rounded through BF16), builds 1-indexed 2D RoPE cos/sin, and
+// records `inv_perm[p_off + orig_idx] = p_off + sparse_idx`.
+__global__ void __launch_bounds__(256) vis_prep_patches_kernel(
+    const uint8_t* __restrict__ rgb, const float* __restrict__ pos_table,
+    uint16_t* __restrict__ out_patches, float* __restrict__ out_pos_emb,
+    float* __restrict__ out_cos, float* __restrict__ out_sin, uint32_t* __restrict__ out_inv_perm,
+    uint32_t p_off, uint32_t grid_h, uint32_t grid_w, uint32_t patch_in_pad,
+    uint32_t hidden, uint32_t head_dim
+) {
+    const uint32_t orig_idx = blockIdx.x;
+    const uint32_t pr = orig_idx / grid_w;
+    const uint32_t pc = orig_idx - pr * grid_w;
+
+    const uint32_t bh = pr >> 5;
+    const uint32_t bw = pc >> 5;
+    const uint32_t lr = pr & 31u;
+    const uint32_t lc = pc & 31u;
+    const uint32_t bh_rem = grid_h - (bh << 5);
+    const uint32_t bw_rem = grid_w - (bw << 5);
+    const uint32_t bh_h = bh_rem < 32u ? bh_rem : 32u;
+    const uint32_t bw_w = bw_rem < 32u ? bw_rem : 32u;
+    const uint32_t sparse_idx = (bh << 5) * grid_w + (bw << 5) * bh_h + lr * bw_w + lc;
+    const uint32_t g_sparse = p_off + sparse_idx;
+
+    if (threadIdx.x == 0u) {
+        out_inv_perm[p_off + orig_idx] = g_sparse;
+    }
+
+    // 1. CHW normalized BF16 14x14 patch extraction + zero pad [588..patch_in_pad).
+    const uint32_t target_w = grid_w * 14u;
+    uint16_t* p_dst = out_patches + static_cast<uint64_t>(g_sparse) * patch_in_pad;
+    constexpr float kNormScale = 2.0f / 255.0f;
+    if (threadIdx.x < 196u) {
+        const uint32_t dy = threadIdx.x / 14u;
+        const uint32_t dx = threadIdx.x - dy * 14u;
+        const uint64_t px = (static_cast<uint64_t>(pr * 14u + dy) * target_w + (pc * 14u + dx)) * 3u;
+        p_dst[threadIdx.x] = f32_to_bf16(static_cast<float>(rgb[px]) * kNormScale - 1.0f);
+        p_dst[196u + threadIdx.x] = f32_to_bf16(static_cast<float>(rgb[px + 1u]) * kNormScale - 1.0f);
+        p_dst[392u + threadIdx.x] = f32_to_bf16(static_cast<float>(rgb[px + 2u]) * kNormScale - 1.0f);
+    }
+    for (uint32_t z = 588u + threadIdx.x; z < patch_in_pad; z += 256u) {
+        p_dst[z] = 0u;
+    }
+
+    // 2. Bilinear 32x32 position embedding interpolation (rounded through BF16).
+    const float gh = (static_cast<float>(pr) + 0.5f) * (32.0f / static_cast<float>(grid_h)) - 0.5f;
+    const float gw = (static_cast<float>(pc) + 0.5f) * (32.0f / static_cast<float>(grid_w)) - 0.5f;
+    const int hf_raw = static_cast<int>(floorf(gh));
+    const int wf_raw = static_cast<int>(floorf(gw));
+    const int hc_raw = hf_raw + 1;
+    const int wc_raw = wf_raw + 1;
+    const float fh = gh - static_cast<float>(hf_raw);
+    const float fw = gw - static_cast<float>(wf_raw);
+    const float wh0 = 1.0f - fh, wh1 = fh;
+    const float ww0 = 1.0f - fw, ww1 = fw;
+    const bool hf_ok = (hf_raw >= 0 && hf_raw < 32);
+    const bool hc_ok = (hc_raw >= 0 && hc_raw < 32);
+    const bool wf_ok = (wf_raw >= 0 && wf_raw < 32);
+    const bool wc_ok = (wc_raw >= 0 && wc_raw < 32);
+    const uint32_t hf = static_cast<uint32_t>(hf_raw < 0 ? 0 : (hf_raw > 31 ? 31 : hf_raw));
+    const uint32_t hc = static_cast<uint32_t>(hc_raw < 0 ? 0 : (hc_raw > 31 ? 31 : hc_raw));
+    const uint32_t wf = static_cast<uint32_t>(wf_raw < 0 ? 0 : (wf_raw > 31 ? 31 : wf_raw));
+    const uint32_t wc = static_cast<uint32_t>(wc_raw < 0 ? 0 : (wc_raw > 31 ? 31 : wc_raw));
+    const float w00 = (hf_ok && wf_ok) ? (wh0 * ww0) : 0.0f;
+    const float w01 = (hf_ok && wc_ok) ? (wh0 * ww1) : 0.0f;
+    const float w10 = (hc_ok && wf_ok) ? (wh1 * ww0) : 0.0f;
+    const float w11 = (hc_ok && wc_ok) ? (wh1 * ww1) : 0.0f;
+
+    const float* r00 = pos_table + static_cast<uint64_t>(hf * 32u + wf) * hidden;
+    const float* r01 = pos_table + static_cast<uint64_t>(hf * 32u + wc) * hidden;
+    const float* r10 = pos_table + static_cast<uint64_t>(hc * 32u + wf) * hidden;
+    const float* r11 = pos_table + static_cast<uint64_t>(hc * 32u + wc) * hidden;
+    float* pe_dst = out_pos_emb + static_cast<uint64_t>(g_sparse) * hidden;
+    for (uint32_t d = threadIdx.x; d < hidden; d += 256u) {
+        const float v = r00[d] * w00 + r01[d] * w01 + r10[d] * w10 + r11[d] * w11;
+        pe_dst[d] = bf16_to_f32(f32_to_bf16(v));
+    }
+
+    // 3. 1-indexed 2D RoPE cos/sin.
+    const uint32_t half_hd = head_dim >> 1;
+    const uint32_t quarter = half_hd >> 1;
+    if (threadIdx.x < quarter) {
+        const uint32_t k = threadIdx.x;
+        const float inv_freq = powf(10000.0f, -static_cast<float>(2u * k) / static_cast<float>(half_hd));
+        float sn_w = 0.0f, cs_w = 1.0f, sn_h = 0.0f, cs_h = 1.0f;
+        sincosf(static_cast<float>(pc + 1u) * inv_freq, &sn_w, &cs_w);
+        sincosf(static_cast<float>(pr + 1u) * inv_freq, &sn_h, &cs_h);
+        float* cs_dst = out_cos + static_cast<uint64_t>(g_sparse) * half_hd;
+        float* sn_dst = out_sin + static_cast<uint64_t>(g_sparse) * half_hd;
+        cs_dst[k] = cs_w;
+        sn_dst[k] = sn_w;
+        cs_dst[quarter + k] = cs_h;
+        sn_dst[quarter + k] = sn_h;
     }
 }
 
@@ -463,16 +667,20 @@ struct VisCtx {
     float* pre_ln_b = nullptr;
     float* post_ln_w = nullptr;
     float* post_ln_b = nullptr;
+    float* pos_table = nullptr;
     std::vector<VisLayer> layers;
 
     // Scratch buffers for up to max_patches.
     uint16_t* d_patches = nullptr;
     float* d_pos_emb = nullptr;
+    uint8_t* d_stage0_tail = nullptr;
+    uint64_t stage0_tail_bytes = 0;
     float* d_cos = nullptr;
     float* d_sin = nullptr;
     uint32_t* d_inv_perm = nullptr;
     VisAttnTile* d_tiles_win = nullptr;
     VisAttnTile* d_tiles_full = nullptr;
+    uint4* d_merge_desc = nullptr;
     uint32_t max_tiles = 0;
 
     float* d_x = nullptr;
@@ -720,6 +928,10 @@ int32_t loopy_glm_vis_set_f32_vec(
             if (layer >= d.n_layers) return cudaErrorInvalidValue;
             dst = &c->layers[layer].ffn_dn_b;
             break;
+        case GLM_VIS_F32_POS_TABLE:
+            dst = &c->pos_table;
+            want = 32u * 32u * d.hidden;
+            break;
         default:
             return cudaErrorInvalidValue;
     }
@@ -759,7 +971,8 @@ int32_t loopy_glm_vis_finalize(uint64_t handle) {
     VIS_TRY(ar.alloc(&c->d_sin, mp * (d.head_dim / 2u)));
     VIS_TRY(ar.alloc(&c->d_inv_perm, mp));
     VIS_TRY(ar.alloc(&c->d_tiles_win, c->max_tiles));
-    VIS_TRY(ar.alloc(&c->d_tiles_full, (d.max_patches + 7u) / 8u));
+    VIS_TRY(ar.alloc(&c->d_tiles_full, c->max_tiles));
+    VIS_TRY(ar.alloc(&c->d_merge_desc, mm));
     VIS_TRY(ar.alloc(&c->d_x, mp * d.hidden));
     VIS_TRY(ar.alloc(&c->d_ln, mp * d.hidden));
 
@@ -792,9 +1005,11 @@ int32_t loopy_glm_vis_finalize(uint64_t handle) {
     uint8_t* slab = nullptr;
     VIS_TRY(ar.alloc(&slab, scratch_b));
 
-    // Stage 0 pointers (Patch Embed -> d_x)
+    // Stage 0 pointers (Patch Embed -> d_x), plus unused Stage 1/2 tail for 0-extra-VRAM RGB Lanczos3 prep.
     c->d_patches = reinterpret_cast<uint16_t*>(slab);
     c->d_pos_emb = reinterpret_cast<float*>(slab + s0_patches);
+    c->d_stage0_tail = slab + stage0_b;
+    c->stage0_tail_bytes = scratch_b > stage0_b ? (scratch_b - stage0_b) : 0ull;
 
     // Stage 1A pointers (Attention sub-block)
     c->d_qkv = reinterpret_cast<float*>(slab);
@@ -930,7 +1145,7 @@ int32_t loopy_glm_vis_encode(
     const uint32_t merge_sq = d.merge_size * d.merge_size;
     const uint32_t n_merged = n_patches / merge_sq;
     vis_pixel_shuffle_kernel<<<dim3(n_merged), dim3(256), 0, s>>>(
-        c->d_post, c->d_shuf, grid_w, d.merge_size, d.hidden);
+        c->d_post, nullptr, c->d_shuf, grid_w, d.merge_size, d.hidden);
 
     // 4. Vision adapter (mm.0 + GELU -> mm.1 + GELU) -> vision projection (mm.2) -> perception_emb_norm.
     launch_vis_gemm(s, c->mm0, c->d_shuf, n_merged, nullptr, nullptr, 1u, nullptr, c->d_mm0);
@@ -944,6 +1159,210 @@ int32_t loopy_glm_vis_encode(
         cudaMemcpyDeviceToHost, s));
     VIS_TRY(cudaStreamSynchronize(s));
     return cudaSuccess;
+}
+
+int32_t loopy_glm_vis_encode_rgb_batch(
+    uint64_t handle, uint32_t n_images, const GlmVisRgbItem* items, float* out_embeds_f32
+) {
+    VisCtx* c = as_vis(handle);
+    if (c == nullptr || !c->finalized || c->pos_table == nullptr || n_images == 0
+        || items == nullptr || out_embeds_f32 == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const GlmVisDesc& d = c->d;
+    const uint32_t merge_sq = d.merge_size * d.merge_size;
+
+    uint32_t total_patches = 0u;
+    uint32_t total_merged = 0u;
+    uint64_t max_img_scratch = 0ull;
+    for (uint32_t i = 0; i < n_images; ++i) {
+        const GlmVisRgbItem& it = items[i];
+        if (it.rgb == nullptr || it.orig_h == 0 || it.orig_w == 0
+            || it.grid_h == 0 || it.grid_w == 0
+            || it.grid_h % d.merge_size != 0u || it.grid_w % d.merge_size != 0u) {
+            return cudaErrorInvalidValue;
+        }
+        const uint64_t np64 = static_cast<uint64_t>(it.grid_h) * it.grid_w;
+        if (np64 == 0 || total_patches + np64 > d.max_patches) {
+            return cudaErrorInvalidValue;
+        }
+        total_patches += static_cast<uint32_t>(np64);
+        total_merged += static_cast<uint32_t>(np64 / merge_sq);
+
+        const uint32_t th = it.grid_h * 14u;
+        const uint32_t tw = it.grid_w * 14u;
+        const uint64_t raw_b = align256(static_cast<uint64_t>(it.orig_h) * it.orig_w * 3ull);
+        uint64_t need_b = raw_b;
+        if (it.orig_h != th || it.orig_w != tw) {
+            const uint64_t tmp_b = align256(static_cast<uint64_t>(it.orig_h) * tw * 3ull * sizeof(float));
+            const uint64_t dst_b = align256(static_cast<uint64_t>(th) * tw * 3ull);
+            need_b += tmp_b + dst_b;
+        }
+        if (need_b > max_img_scratch) {
+            max_img_scratch = need_b;
+        }
+    }
+
+    uint8_t* dyn_scratch = nullptr;
+    uint8_t* img_scratch = c->d_stage0_tail;
+    if (max_img_scratch > c->stage0_tail_bytes) {
+        VIS_TRY(cudaMalloc(reinterpret_cast<void**>(&dyn_scratch), static_cast<size_t>(max_img_scratch)));
+        img_scratch = dyn_scratch;
+    }
+
+    auto cleanup_and_ret = [&](cudaError_t err) -> int32_t {
+        if (dyn_scratch != nullptr) {
+            cudaStreamSynchronize(c->stream);
+            cudaFree(dyn_scratch);
+        }
+        return err;
+    };
+
+    std::vector<VisAttnTile> win_tiles;
+    std::vector<VisAttnTile> full_tiles;
+    std::vector<uint4> merge_desc;
+    win_tiles.reserve((total_patches + 7u) / 8u + n_images * 16u);
+    full_tiles.reserve((total_patches + 7u) / 8u + n_images);
+    merge_desc.reserve(total_merged);
+
+    const cudaStream_t s = c->stream;
+    uint32_t p_off = 0u;
+    for (uint32_t i = 0; i < n_images; ++i) {
+        const GlmVisRgbItem& it = items[i];
+        const uint32_t np = it.grid_h * it.grid_w;
+        const uint32_t nm = np / merge_sq;
+        const uint32_t th = it.grid_h * 14u;
+        const uint32_t tw = it.grid_w * 14u;
+        const uint64_t raw_len = static_cast<uint64_t>(it.orig_h) * it.orig_w * 3ull;
+        const uint64_t raw_b = align256(raw_len);
+
+        uint8_t* d_raw = img_scratch;
+        const cudaError_t ce = cudaMemcpyAsync(
+            d_raw, it.rgb, static_cast<size_t>(raw_len), cudaMemcpyHostToDevice, s);
+        if (ce != cudaSuccess) {
+            return cleanup_and_ret(ce);
+        }
+
+        const uint8_t* d_resized = d_raw;
+        if (it.orig_h != th || it.orig_w != tw) {
+            float* d_tmp = reinterpret_cast<float*>(img_scratch + raw_b);
+            const uint64_t tmp_b = align256(static_cast<uint64_t>(it.orig_h) * tw * 3ull * sizeof(float));
+            uint8_t* d_dst = img_scratch + raw_b + tmp_b;
+            const uint32_t n_h = it.orig_h * tw;
+            const uint32_t n_v = th * tw;
+            vis_lanczos3_h_kernel<<<dim3((n_h + 255u) / 256u), dim3(256), 0, s>>>(
+                d_raw, d_tmp, it.orig_h, it.orig_w, tw);
+            vis_lanczos3_v_kernel<<<dim3((n_v + 255u) / 256u), dim3(256), 0, s>>>(
+                d_tmp, d_dst, it.orig_h, th, tw);
+            d_resized = d_dst;
+        }
+
+        vis_prep_patches_kernel<<<dim3(np), dim3(256), 0, s>>>(
+            d_resized, c->pos_table, c->d_patches, c->d_pos_emb,
+            c->d_cos, c->d_sin, c->d_inv_perm,
+            p_off, it.grid_h, it.grid_w, d.patch_in_pad, d.hidden, d.head_dim);
+
+        // Append 32x32 sparse windows for image `i` shifted by `p_off`.
+        const uint32_t nb_h = (it.grid_h + 31u) >> 5;
+        const uint32_t nb_w = (it.grid_w + 31u) >> 5;
+        uint32_t w_cursor = p_off;
+        for (uint32_t bh = 0; bh < nb_h; ++bh) {
+            const uint32_t bh_rem = it.grid_h - (bh << 5);
+            const uint32_t bh_h = bh_rem < 32u ? bh_rem : 32u;
+            for (uint32_t bw = 0; bw < nb_w; ++bw) {
+                const uint32_t bw_rem = it.grid_w - (bw << 5);
+                const uint32_t bw_w = bw_rem < 32u ? bw_rem : 32u;
+                const uint32_t w0 = w_cursor;
+                const uint32_t w1 = w0 + bh_h * bw_w;
+                for (uint32_t q0 = w0; q0 < w1; q0 += 8u) {
+                    win_tiles.push_back(VisAttnTile{w0, w1, q0});
+                }
+                w_cursor = w1;
+            }
+        }
+        // Append per-image full-attention tiles isolated to `[p_off, p_off + np)`.
+        for (uint32_t q0 = p_off; q0 < p_off + np; q0 += 8u) {
+            full_tiles.push_back(VisAttnTile{p_off, p_off + np, q0});
+        }
+        for (uint32_t lm = 0; lm < nm; ++lm) {
+            merge_desc.push_back(make_uint4(p_off, lm, it.grid_w, 0u));
+        }
+        p_off += np;
+    }
+
+    if (win_tiles.empty() || win_tiles.size() > c->max_tiles || full_tiles.size() > c->max_tiles) {
+        return cleanup_and_ret(cudaErrorInvalidValue);
+    }
+
+    {
+        const cudaError_t e1 = cudaMemcpyAsync(
+            c->d_tiles_win, win_tiles.data(), win_tiles.size() * sizeof(VisAttnTile),
+            cudaMemcpyHostToDevice, s);
+        if (e1 != cudaSuccess) return cleanup_and_ret(e1);
+        const cudaError_t e2 = cudaMemcpyAsync(
+            c->d_tiles_full, full_tiles.data(), full_tiles.size() * sizeof(VisAttnTile),
+            cudaMemcpyHostToDevice, s);
+        if (e2 != cudaSuccess) return cleanup_and_ret(e2);
+        const cudaError_t e3 = cudaMemcpyAsync(
+            c->d_merge_desc, merge_desc.data(), merge_desc.size() * sizeof(uint4),
+            cudaMemcpyHostToDevice, s);
+        if (e3 != cudaSuccess) return cleanup_and_ret(e3);
+    }
+
+    // 1. Single batched Patch linear projection + position embedding -> pre_ln -> d_x.
+    launch_vis_gemm(s, c->patch, c->d_patches, total_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
+    vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
+        c->d_x, nullptr, c->pre_ln_w, c->pre_ln_b, c->d_x, nullptr, d.hidden, d.ln_eps);
+
+    // 2. Single batched 50-layer ViT pass reading the 2.06 GiB ViT weights ONCE across all `n_images`.
+    const float attn_scale = 1.0f / sqrtf(static_cast<float>(d.head_dim));
+    const uint32_t n_win_tiles = static_cast<uint32_t>(win_tiles.size());
+    const uint32_t n_full_tiles = static_cast<uint32_t>(full_tiles.size());
+    for (uint32_t il = 0; il < d.n_layers; ++il) {
+        const VisLayer& l = c->layers[il];
+
+        vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
+            c->d_x, nullptr, l.ln1_w, l.ln1_b, nullptr, c->d_ln, d.hidden, d.ln_eps);
+        launch_vis_gemm(s, l.qkv, c->d_ln, total_patches, l.qkv_b, nullptr, 0u, c->d_qkv, nullptr);
+        vis_apply_rope_bf16_kernel<<<dim3(d.n_heads, total_patches), dim3(64), 0, s>>>(
+            c->d_qkv, c->d_cos, c->d_sin, c->d_q, c->d_k, c->d_v, total_patches, d.n_heads, d.head_dim);
+
+        const VisAttnTile* tiles = l.is_full ? c->d_tiles_full : c->d_tiles_win;
+        const uint32_t n_tiles = l.is_full ? n_full_tiles : n_win_tiles;
+        vis_attn_window_kernel<<<dim3(n_tiles, d.n_heads), dim3(256), 0, s>>>(
+            c->d_q, c->d_k, c->d_v, tiles, c->d_attn, total_patches, d.n_heads, d.head_dim, attn_scale);
+        launch_vis_gemm(s, l.out, c->d_attn, total_patches, l.out_b, c->d_x, 2u, c->d_x, nullptr);
+
+        vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
+            c->d_x, nullptr, l.ln2_w, l.ln2_b, nullptr, c->d_ln, d.hidden, d.ln_eps);
+        launch_vis_gemm(s, l.ffn_up, c->d_ln, total_patches, l.ffn_up_b, nullptr, 1u, nullptr, c->d_ffn);
+        launch_vis_gemm(s, l.ffn_dn, c->d_ffn, total_patches, l.ffn_dn_b, c->d_x, 2u, c->d_x, nullptr);
+    }
+
+    // 3. Unpermute all images back to per-image raster order + post_ln + multi-image 2x2 pixel shuffle.
+    vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
+        c->d_x, c->d_inv_perm, c->post_ln_w, c->post_ln_b, c->d_post, nullptr, d.hidden, d.ln_eps);
+    vis_pixel_shuffle_kernel<<<dim3(total_merged), dim3(256), 0, s>>>(
+        c->d_post, c->d_merge_desc, c->d_shuf, 0u, d.merge_size, d.hidden);
+
+    // 4. Single batched MLP adapter (mm.0 -> mm.1 -> mm.2) + perception_emb_norm.
+    launch_vis_gemm(s, c->mm0, c->d_shuf, total_merged, nullptr, nullptr, 1u, nullptr, c->d_mm0);
+    launch_vis_gemm(s, c->mm1, c->d_mm0, n_images > 0 ? total_merged : 0u, nullptr, nullptr, 1u, nullptr, c->d_mm1);
+    launch_vis_gemm(s, c->mm2, c->d_mm1, total_merged, nullptr, nullptr, 0u, c->d_mm2, nullptr);
+    vis_rms_norm_kernel<<<dim3(total_merged), dim3(256), 0, s>>>(c->d_mm2, d.llm_dim, d.rms_eps);
+
+    {
+        const cudaError_t e4 = cudaMemcpyAsync(
+            out_embeds_f32, c->d_mm2,
+            static_cast<size_t>(total_merged) * d.llm_dim * sizeof(float),
+            cudaMemcpyDeviceToHost, s);
+        if (e4 != cudaSuccess) return cleanup_and_ret(e4);
+    }
+    const cudaError_t es = cudaStreamSynchronize(s);
+    if (dyn_scratch != nullptr) {
+        cudaFree(dyn_scratch);
+    }
+    return es;
 }
 
 int32_t loopy_glm_vis_device_bytes(uint64_t handle, uint64_t* out) {
