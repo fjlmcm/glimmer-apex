@@ -80,6 +80,20 @@ flowchart LR
 
 ---
 
+## Which GPU Should I Pick? (Plain-English Scenario Guide)
+
+No CUDA background needed—pick the card that matches how you actually plan to use the model:
+
+| Your Everyday Scenario | Best GPU Match | Why It Fits (In Plain Words) | Command to Run |
+| :--- | :--- | :--- | :--- |
+| **Personal daily driver or small team (1–15 people)**<br>*Coding, multi-image Q&A, reading an entire codebase or book-length PDF with instant replies* | **`RTX 5090 (32 GB)`** | **Best overall experience.** Replies appear almost instantly and stream faster than you can skim; handles a dozen teammates chatting with images at once while keeping full million-token memory turned on by default. | `./scripts/deploy_local_gpu.sh` |
+| **Heavy automated pipelines (20–80 concurrent tasks)**<br>*Batch document/prompt rewriting, contract review, or content moderation with 3–9 images per request* | **`48 GB GPUs`**<br>*(`48GB RTX 4090 / 4090D`, `L40S`, `RTX 6000 Ada`)* | **Built for heavy traffic.** Holds over 3× as many long documents in memory at the same time as a 32 GB card, so dozens of long text + multi-image jobs can run side-by-side without waiting in line. | `MEGA_KV_POOL=1 ./scripts/deploy_local_gpu.sh` |
+| **Home PC or indie studio (1–5 people) with a standard `24 GB` card**<br>*Everyday chat, coding, vision OCR, and occasional huge documents* | **Single `RTX 4090 (24 GB)` or `RTX 3090 (24 GB)`** | **More than fast enough without buying new hardware.** Generates text several times faster than human reading speed, and adding one memory-saving switch unlocks the full million-token memory + image understanding on a single 24 GB card. | Everyday: `./scripts/deploy_local_gpu.sh`<br>Huge docs: `KV_BITS=4 ./scripts/deploy_local_gpu.sh` |
+| **Workstation that already has two `24 GB` cards installed**<br>*Putting an existing dual-card rig to full use* | **`2× RTX 4090` or `2× RTX 3090` (Dual-Card Mode)** | **Combines two 24 GB cards into one 48 GB workspace**—faster single-user replies and room for dozens of concurrent requests. *(Tip: if setting up fresh hardware, a single 32 GB or 48 GB card is simpler and faster than two 24 GB cards.)* | `GLIMMER_TP=2 ./scripts/deploy_local_gpu.sh` |
+| **Quiet 24/7 low-power office bot vs. 100+ user company server** | **`NVIDIA L4 (24 GB)`** *(low power)*<br>**`80–96 GB Datacenter GPU`** *(company-wide)* | **`L4`** sips power like a desk lamp for light 24/7 internal bots. **`H100 / A100-80G / PRO 6000 96G`** are only needed when scores of employees share massive document pools at once (overkill for solo or small-team use). | `./scripts/deploy_local_gpu.sh` |
+
+---
+
 ## Quickstart
 
 ### 1. One-Command Launch on Any Linux NVIDIA GPU (`sm_80+`)
