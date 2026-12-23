@@ -54,7 +54,7 @@
 
   <!-- Header -->
   <text x="32" y="36" class="font title">Glimmer-Apex v0.5.0 · 8-Config Cross-Architecture Real-Hardware Matrix</text>
-  <text x="32" y="55" class="font sub">All 8 physical GPU tiers (16 GB → 96 GB) verified end-to-end over HTTP (0 errors · 100% exact FA2 ViT &amp; MP4 Video OCR · 100% Needle recall)</text>
+  <text x="32" y="55" class="font sub">All 8 GPU tiers (16G → 96G) verified end-to-end over HTTP (0 errors · 100% exact FA2 ViT &amp; MP4 Video OCR · 100% Needle recall)</text>
 
   <!-- Column Containers -->
   <rect x="210" y="72" width="234" height="498" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
@@ -62,23 +62,23 @@
   <rect x="698" y="72" width="240" height="498" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
 
   <text x="224" y="94" class="font col-hdr">Single &amp; MultiSpec (tok/s)</text>
-  <text x="224" y="109" class="font col-sub">C=1 Lookup | C=1 Code | C=4 Spec</text>
+  <text x="224" y="109" class="font col-sub">C=1 Lookup | Code | C=4 Spec</text>
 
   <text x="468" y="94" class="font col-hdr">Peak Batch &amp; Decide</text>
   <text x="468" y="109" class="font col-sub">Chat tok/s &amp; /v1/decide Rate</text>
 
   <text x="712" y="94" class="font col-hdr">Physical Paged KV Pool</text>
-  <text x="712" y="109" class="font col-sub">Solid: ViT-50 ON | Outline: Max Pool</text>
+  <text x="712" y="109" class="font col-sub">Solid: ViT ON | Dashed: Max Pool</text>
 
   <!-- ==================== ROW 1: GeForce RTX 5090 (32 GB) ==================== -->
   <text x="26" y="140" class="font gpu-name" fill="#34d399">GeForce RTX 5090</text>
-  <text x="26" y="156" class="mono gpu-meta">32 GB · sm_120a · QAT NVFP4</text>
+  <text x="26" y="156" class="mono gpu-meta">32 GB · sm_120a · NVFP4</text>
   <rect x="224" y="128" width="196" height="12" rx="3" fill="url(#g5090)"/>
   <text x="224" y="155" class="mono val" fill="#34d399">1,392 | 314.0 (502 math) | 555</text>
   <rect x="468" y="128" width="197" height="12" rx="3" fill="url(#g5090)"/>
   <text x="468" y="155" class="mono val" fill="#34d399">2,073.4 tok/s · 151.4 dec/s</text>
   <rect x="712" y="128" width="160" height="12" rx="3" fill="url(#g5090)"/>
-  <text x="712" y="155" class="mono val" fill="#34d399">1,048.6K (26.8G C1 · 29.3G 64s)</text>
+  <text x="712" y="155" class="mono val" fill="#34d399">1M (26.8G C1 · 29.3G 64s)</text>
 
   <line x1="26" y1="167" x2="928" y2="167" stroke="#1e293b" stroke-width="1"/>
 
@@ -117,7 +117,7 @@
   <text x="468" y="317" class="mono val" fill="#99f6e4">987.8 (t=0) · 958.5 (t=0.7)</text>
   <rect x="712" y="290" width="184" height="12" rx="3" fill="none" stroke="#2dd4bf" stroke-width="1.3" stroke-dasharray="3,2"/>
   <rect x="712" y="290" width="160" height="12" rx="3" fill="url(#gTP2)"/>
-  <text x="712" y="317" class="mono val" fill="#99f6e4">1,048.6K (1M FP8 @ 64s · 2.5M+)</text>
+  <text x="712" y="317" class="mono val" fill="#99f6e4">1M FP8 (64s · 2.5M+ Max)</text>
 
   <line x1="26" y1="329" x2="928" y2="329" stroke="#1e293b" stroke-width="1"/>
 
@@ -130,7 +130,7 @@
   <text x="468" y="371" class="mono val" fill="#ddd6fe">611.7 (t=0) · 573.4 (t=0.7)</text>
   <rect x="712" y="344" width="160" height="12" rx="3" fill="none" stroke="#a78bfa" stroke-width="1.3" stroke-dasharray="3,2"/>
   <rect x="712" y="344" width="88" height="12" rx="3" fill="url(#g4090)"/>
-  <text x="712" y="371" class="mono val" fill="#ddd6fe">571.1K FP8 · 1,048.6K (1M NF4!)</text>
+  <text x="712" y="371" class="mono val" fill="#ddd6fe">571K FP8 · Full 1M (NF4!)</text>
 
   <line x1="26" y1="383" x2="928" y2="383" stroke="#1e293b" stroke-width="1"/>
 
@@ -169,7 +169,7 @@
   <text x="468" y="533" class="mono val" fill="#c7d2fe">65.6 tok/s (C=8, UD-IQ3_M)</text>
   <rect x="712" y="506" width="76" height="12" rx="3" fill="none" stroke="#818cf8" stroke-width="1.3" stroke-dasharray="3,2"/>
   <rect x="712" y="506" width="22" height="12" rx="3" fill="url(#g16G)"/>
-  <text x="712" y="533" class="mono val" fill="#c7d2fe">128K ViT+MP4 · 487.2K Text NF4!</text>
+  <text x="712" y="533" class="mono val" fill="#c7d2fe">128K ViT+MP4 · 487K Text NF4!</text>
 
   <text x="480" y="584" text-anchor="middle" class="mono" font-size="10.6" fill="#94a3b8">v0.5.0 Unlocks: 16GB 30B+Video · 24GB Full 1M+ViT · 32GB 5090 8,241 tok/s QAT NVFP4 &amp; 545K dec/h · 48GB 7.06M KV</text>
 </svg>

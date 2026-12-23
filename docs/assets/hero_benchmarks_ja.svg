@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 596" width="960" height="596" role="img" aria-label="Glimmer-Apex v0.5.0 実機 GPU ベンチマーク比較">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1019"/>
+      <stop offset="100%" stop-color="#111927"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="pinkGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#db2777"/>
+      <stop offset="100%" stop-color="#f472b6"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Yu Gothic", "Meiryo", "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Hiragino Sans", "Yu Gothic", monospace; }
+    .title { font-size: 18.8px; font-weight: 700; fill: #f8fafc; }
+    .subtitle { font-size: 11.4px; fill: #94a3b8; }
+    .panel-title { font-size: 13.5px; font-weight: 700; fill: #e2e8f0; }
+    .panel-sub { font-size: 10.7px; fill: #94a3b8; }
+    .lbl { font-size: 11.3px; font-weight: 600; fill: #cbd5e1; }
+    .lbl-dim { font-size: 11.0px; fill: #94a3b8; }
+    .val { font-size: 11.4px; font-weight: 700; fill: #f8fafc; }
+    .val-hi { font-size: 11.7px; font-weight: 700; fill: #34d399; }
+    .val-cy { font-size: 11.7px; font-weight: 700; fill: #38bdf8; }
+    .badge { font-size: 9.8px; font-weight: 700; fill: #052e16; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="956" height="592" rx="14" fill="url(#bgGrad)" stroke="#263244" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="36" class="font title">Glimmer-Apex v0.5.0 · Muse Glimmer 1.5 (30B) 実機 GPU ベンチマーク比較</text>
+  <text x="32" y="55" class="font subtitle">全8構成の実機検証済 (16G A4000 → 96G PRO 6000) · 24G/32G フル 1M · 公式 QAT NVFP4 · 96-CTA 投機ツリー FA2 · 100% 決定的</text>
+
+  <!-- ==================== PANEL 1: Single-Stream & Multi-Slot Speculative Speed ==================== -->
+  <rect x="24" y="72" width="912" height="182" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="95" class="font panel-title">1. 単一ストリーム＆マルチスロット投機生成速度 (tok/s · 高いほど高速)</text>
+  <text x="918" y="95" text-anchor="end" class="font panel-sub">96-CTA ツリー FA2 + ロスレス 131K Shortlist + 16スロット MultiSpec</text>
+
+  <!-- Scale: 0..1400 tok/s -> 301px (0.215 px / tok/s), x0 = 338 -->
+  <text x="42" y="121" class="font lbl">glimmer-apex · 5090 単一 コード改修 / 検索</text>
+  <rect x="338" y="108" width="299" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="646" y="121" class="mono val-hi">1,392.0 tok/s (8並列 MultiSpec: 1,041.7)</text>
+
+  <text x="42" y="144" class="font lbl">glimmer-apex · 5090 4並列 コード MultiSpec</text>
+  <rect x="338" y="131" width="119" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="466" y="144" class="mono val-cy">555.0 tok/s (4並列改修: 926.8 · 2並列: 390.2)</text>
+
+  <text x="42" y="167" class="font lbl">glimmer-apex · 5090 単一 数学 / JSON (t=0)</text>
+  <rect x="338" y="154" width="108" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="455" y="167" class="mono val-hi">502.1 tok/s (6課題 HTTP 単一平均: 538.1 tok/s!)</text>
+
+  <text x="42" y="190" class="font lbl">glimmer-apex · 5090 単一 Rust 開発 (t=0)</text>
+  <rect x="338" y="177" width="68" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="415" y="190" class="mono val-cy">314.0 tok/s (Python: 284.9 · 30/30 完全一致!)</text>
+
+  <text x="42" y="213" class="font lbl-dim">最適化済 vLLM · NVFP4 + Humming 単一 (t=0)</text>
+  <rect x="338" y="200" width="33" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="380" y="213" class="mono val">154.0 tok/s (TTFT 41.6ms)</text>
+
+  <text x="42" y="236" class="font lbl-dim">最適化 vLLM · 16-bit BF16 単一 (PRO 6000)</text>
+  <rect x="338" y="224" width="11" height="15" rx="4" fill="#334155"/>
+  <text x="358" y="236" class="mono lbl-dim">51.0 tok/s (TTFT 100.7ms)</text>
+
+  <!-- ==================== PANEL 2: 1M Context + ViT Total GPU VRAM ==================== -->
+  <rect x="24" y="266" width="446" height="310" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="289" class="font panel-title">2. フル 1M コンテキスト + 50層 ViT 合計 VRAM (GiB)</text>
+  <text x="42" y="305" class="font panel-sub">低いほど省メモリ · 30B + DFlash-2 + FA2 ViT-50 + 1,048,576 KV</text>
+
+  <!-- Scale: 0..96 GiB -> 326px (3.40 px / GiB), x0 = 42 -->
+  <line x1="124" y1="316" x2="124" y2="542" stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <line x1="151" y1="316" x2="151" y2="542" stroke="#34d399" stroke-width="1.4" stroke-dasharray="5,4"/>
+  <rect x="42" y="314" width="78" height="17" rx="4" fill="#38bdf8"/>
+  <text x="47" y="326" class="font badge">24G 4090枠</text>
+  <rect x="156" y="314" width="118" height="17" rx="4" fill="#34d399"/>
+  <text x="163" y="326" class="font badge">32G 5090 上限</text>
+
+  <text x="42" y="354" class="font lbl">glimmer-apex v0.5 · 24G 構成 (ViT + 1M NF4_64 KV)</text>
+  <rect x="42" y="361" width="76" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="134" y="375" class="mono val-cy">22.5 GiB (単一 24GB 4090 に収容!)</text>
+
+  <text x="42" y="406" class="font lbl">glimmer-apex v0.5 · 32G 構成 (ViT + 1M FP8 KV)</text>
+  <rect x="42" y="413" width="91" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="148" y="427" class="mono val-hi">26.8 GiB (単一 · 64並列でも 29.3 GiB!)</text>
+
+  <text x="42" y="458" class="font lbl-dim">llama.cpp (1M コンテキスト, Q4_K + Q8 KV)</text>
+  <rect x="42" y="465" width="145" height="18" rx="4" fill="url(#amberGrad)"/>
+  <text x="196" y="479" class="mono val">42.7 GiB (24G / 32G / 40G 超過)</text>
+
+  <text x="42" y="510" class="font lbl-dim">vLLM (NVFP4 + 事前確保 9.59M FP8 プール)</text>
+  <rect x="42" y="517" width="300" height="18" rx="4" fill="url(#slateGrad)"/>
+  <text x="350" y="531" class="mono val">88.2 GiB</text>
+
+  <text x="42" y="562" class="mono" font-size="10.0" fill="#94a3b8">16G A4000: 128K+ViT+動画 (15.4G) / 487K文脈 · 48G 4090: 706万 KV</text>
+
+  <!-- ==================== PANEL 3: High-Concurrency Batch & v0.5.0 Accelerators ==================== -->
+  <rect x="486" y="266" width="450" height="310" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="504" y="289" class="font panel-title">3. 高並列連続バッチング最大スループット (tok/s)</text>
+  <text x="504" y="305" class="font panel-sub">sm_120a NVFP4 + FMA GEMM + L2 サンプル + ゼロ NCCL TP=2</text>
+
+  <!-- Scale: 0..2200 -> 209px (0.095 px / tok/s), x0 = 504 -->
+  <text x="504" y="331" class="font lbl">glimmer-apex · RTX 5090 64並列 (32 GB)</text>
+  <rect x="504" y="337" width="197" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="709" y="349" class="mono val-hi">2,073.4 tok/s (t=0.7 で 1,869)</text>
+
+  <text x="504" y="370" class="font lbl">glimmer-apex · PRO 6000 64並列 (96 GB)</text>
+  <rect x="504" y="376" width="173" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="685" y="388" class="mono val-cy">1,815.9 tok/s (t=0.7 で 1,706)</text>
+
+  <text x="504" y="409" class="font lbl">glimmer-apex · RTX 4090 / 4090D 48G 96並列</text>
+  <rect x="504" y="415" width="128" height="16" rx="4" fill="url(#pinkGrad)"/>
+  <text x="640" y="427" class="mono val" fill="#fbcfe8">1,343.2 tok/s (単機 24G 4090 比 2.20倍)</text>
+
+  <text x="504" y="448" class="font lbl">glimmer-apex · 2× RTX 4090 64並列 (TP=2)</text>
+  <rect x="504" y="454" width="94" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="606" y="466" class="mono val" fill="#e9d5ff">987.8 tok/s (単機 4090 比 +61.5%)</text>
+
+  <text x="504" y="487" class="font lbl-dim">llama.cpp · 256並列バッチ (96 GB PRO 6000)</text>
+  <rect x="504" y="493" width="171" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="683" y="505" class="mono val">1,802.5 tok/s</text>
+
+  <!-- Footer Highlight Pill -->
+  <rect x="504" y="524" width="416" height="38" rx="6" fill="#0f2922" stroke="#10b981" stroke-width="0.9"/>
+  <text x="514" y="539" class="mono" font-size="9.5" fill="#6ee7b7">QAT NVFP4 pp512: 8,241.4 tok/s (最大8,706) · /v1/decide: 54.5万件/時</text>
+  <text x="514" y="555" class="mono" font-size="9.5" fill="#a7f3d0">21.5K CoW Radix: 144.9ms (38.7倍高速) · JSON Schema C=32: 1,262 tok/s</text>
+</svg>

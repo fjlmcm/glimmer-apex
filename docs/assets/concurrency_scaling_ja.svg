@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 432" width="960" height="432" role="img" aria-label="Glimmer-Apex v0.5.0 マルチ GPU 並列スケーリング曲線">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1019"/>
+      <stop offset="100%" stop-color="#111927"/>
+    </linearGradient>
+    <linearGradient id="area5090" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.01"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Yu Gothic", "Meiryo", "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Hiragino Sans", "Yu Gothic", monospace; }
+    .title { font-size: 18.2px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 11.4px; fill: #94a3b8; }
+    .axis { font-size: 10.7px; fill: #64748b; }
+    .pt-hi { font-size: 10.9px; font-weight: 700; fill: #34d399; }
+    .pt-cy { font-size: 10.9px; font-weight: 700; fill: #38bdf8; }
+    .pt-pk { font-size: 10.9px; font-weight: 700; fill: #f472b6; }
+    .pt-tl { font-size: 10.8px; font-weight: 700; fill: #2dd4bf; }
+    .pt-pu { font-size: 10.7px; font-weight: 700; fill: #c4b5fd; }
+    .pt-am { font-size: 10.7px; font-weight: 700; fill: #fcd34d; }
+    .leg { font-size: 10.8px; fill: #cbd5e1; }
+  </style>
+
+  <rect x="2" y="2" width="956" height="428" rx="14" fill="url(#bg2)" stroke="#263244" stroke-width="1.5"/>
+
+  <text x="32" y="34" class="font title">Glimmer-Apex v0.5.0 · マルチスロット投機＆連続バッチング並列スケーリング (C = 1 → 96)</text>
+  <text x="32" y="53" class="font sub">HTTP エンドツーエンド実測合計スループット (tok/s, エラー 0) · RTX 5090 単一コード生成 314 tok/s・64並列 2,073.4 tok/s 達成!</text>
+
+  <!-- Legend -->
+  <line x1="28" y1="73" x2="46" y2="73" stroke="#34d399" stroke-width="3"/><circle cx="37" cy="73" r="3.6" fill="#34d399"/>
+  <text x="52" y="77" class="font leg">RTX 5090 (32G v0.5)</text>
+
+  <line x1="186" y1="73" x2="204" y2="73" stroke="#38bdf8" stroke-width="2.7"/><circle cx="195" cy="73" r="3.5" fill="#38bdf8"/>
+  <text x="210" y="77" class="font leg">PRO 6000 (96G)</text>
+
+  <line x1="348" y1="73" x2="366" y2="73" stroke="#f472b6" stroke-width="2.7"/><circle cx="357" cy="73" r="3.5" fill="#f472b6"/>
+  <text x="372" y="77" class="font leg">4090 / 4090D 48G</text>
+
+  <line x1="494" y1="73" x2="512" y2="73" stroke="#2dd4bf" stroke-width="2.6"/><circle cx="503" cy="73" r="3.5" fill="#2dd4bf"/>
+  <text x="518" y="77" class="font leg">2× 4090 (48G TP=2)</text>
+
+  <line x1="650" y1="73" x2="668" y2="73" stroke="#a78bfa" stroke-width="2.4"/><circle cx="659" cy="73" r="3.4" fill="#a78bfa"/>
+  <text x="674" y="77" class="font leg">1× 4090 (24G)</text>
+
+  <line x1="776" y1="73" x2="794" y2="73" stroke="#fbbf24" stroke-width="2.2"/><circle cx="785" cy="73" r="3.4" fill="#fbbf24"/>
+  <text x="800" y="77" class="font leg">RTX 3090 (24G)</text>
+
+  <!-- Grid: y=354 is 0, y=101 is 2200 (0.115 px per tok/s) -->
+  <line x1="86" y1="354.0" x2="914" y2="354.0" stroke="#1e293b" stroke-width="1"/><text x="76" y="358.0" text-anchor="end" class="mono axis">0</text>
+  <line x1="86" y1="296.5" x2="914" y2="296.5" stroke="#1e293b" stroke-width="1"/><text x="76" y="300.5" text-anchor="end" class="mono axis">500</text>
+  <line x1="86" y1="239.0" x2="914" y2="239.0" stroke="#1e293b" stroke-width="1"/><text x="76" y="243.0" text-anchor="end" class="mono axis">1000</text>
+  <line x1="86" y1="181.5" x2="914" y2="181.5" stroke="#1e293b" stroke-width="1"/><text x="76" y="185.5" text-anchor="end" class="mono axis">1500</text>
+  <line x1="86" y1="124.0" x2="914" y2="124.0" stroke="#1e293b" stroke-width="1"/><text x="76" y="128.0" text-anchor="end" class="mono axis">2000</text>
+
+  <!-- X Ticks -->
+  <line x1="110" y1="354" x2="110" y2="360" stroke="#475569" stroke-width="1"/><text x="110" y="378" text-anchor="middle" class="mono" font-size="11.0" fill="#94a3b8">C=1 (単一)</text>
+  <line x1="215" y1="354" x2="215" y2="360" stroke="#475569" stroke-width="1"/><text x="215" y="378" text-anchor="middle" class="mono" font-size="11.0" fill="#34d399">C=4 (投機)</text>
+  <line x1="320" y1="354" x2="320" y2="360" stroke="#475569" stroke-width="1"/><text x="320" y="378" text-anchor="middle" class="mono" font-size="11.0" fill="#34d399">C=8 (投機)</text>
+  <line x1="445" y1="354" x2="445" y2="360" stroke="#475569" stroke-width="1"/><text x="445" y="378" text-anchor="middle" class="mono" font-size="11.0" fill="#c4b5fd">C=16 (24G最適)</text>
+  <line x1="585" y1="354" x2="585" y2="360" stroke="#475569" stroke-width="1"/><text x="585" y="378" text-anchor="middle" class="mono" font-size="11.0" fill="#94a3b8">C=32</text>
+  <line x1="740" y1="354" x2="740" y2="360" stroke="#475569" stroke-width="1"/><text x="740" y="378" text-anchor="middle" class="mono" font-size="11.0" font-weight="700" fill="#34d399">C=64 (5090/TP2)</text>
+  <line x1="885" y1="354" x2="885" y2="360" stroke="#475569" stroke-width="1"/><text x="885" y="378" text-anchor="middle" class="mono" font-size="11.0" font-weight="700" fill="#f472b6">C=96 (48G)</text>
+
+  <!-- Area for RTX 5090 v0.5.0 -->
+  <polygon points="110,354 110,317.9 215,290.2 320,268.1 445,242.1 585,202.3 740,115.6 740,354" fill="url(#area5090)"/>
+
+  <!-- Lines -->
+  <polyline points="110,339.4 215,336.1 320,323.5 445,308.3 585,309.0" fill="none" stroke="#fbbf24" stroke-width="2.2"/>
+  <polyline points="110,334.7 215,316.1 320,312.8 445,283.9 585,283.7" fill="none" stroke="#a78bfa" stroke-width="2.4"/>
+  <polyline points="110,330.3 215,318.4 320,300.2 445,281.8 585,260.0 740,240.4" fill="none" stroke="#2dd4bf" stroke-width="2.6"/>
+  <polyline points="110,332.2 320,312.0 445,285.3 585,254.7 740,208.9 885,199.5" fill="none" stroke="#f472b6" stroke-width="2.7"/>
+  <polyline points="110,324.2 320,304.0 445,262.1 585,209.1 740,145.2 885,155.5" fill="none" stroke="#38bdf8" stroke-width="2.7"/>
+  <polyline points="110,317.9 215,290.2 320,268.1 445,242.1 585,202.3 740,115.6" fill="none" stroke="#34d399" stroke-width="3.1"/>
+
+  <!-- RTX 5090 Points & Labels -->
+  <circle cx="110" cy="317.9" r="4" fill="#34d399" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="110" y="306" text-anchor="middle" class="mono pt-hi">314</text>
+
+  <circle cx="215" cy="290.2" r="4.1" fill="#34d399" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="215" y="279" text-anchor="middle" class="mono pt-hi">555 (改修927)</text>
+
+  <circle cx="320" cy="268.1" r="4.1" fill="#34d399" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="320" y="257" text-anchor="middle" class="mono pt-hi">747 (改修1042)</text>
+
+  <circle cx="445" cy="242.1" r="4.1" fill="#34d399" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="440" y="231" text-anchor="middle" class="mono pt-hi">973</text>
+
+  <circle cx="585" cy="202.3" r="4.2" fill="#34d399" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="576" y="191" text-anchor="middle" class="mono pt-hi">1,319</text>
+
+  <circle cx="740" cy="115.6" r="4.8" fill="#34d399" stroke="#0b1019" stroke-width="1.5"/>
+  <text x="740" y="103" text-anchor="middle" class="mono pt-hi">2,073.4 (RTX 5090!)</text>
+
+  <!-- PRO 6000 Points -->
+  <circle cx="740" cy="145.2" r="4.3" fill="#38bdf8" stroke="#0b1019" stroke-width="1.3"/>
+  <text x="760" y="162" text-anchor="start" class="mono pt-cy">1,816 (PRO)</text>
+  <circle cx="885" cy="155.5" r="4.2" fill="#38bdf8" stroke="#0b1019" stroke-width="1.3"/>
+  <text x="885" y="144" text-anchor="middle" class="mono pt-cy">1,726</text>
+
+  <!-- 4090D 48G & 2x4090 TP=2 Points -->
+  <circle cx="740" cy="208.9" r="4.1" fill="#f472b6" stroke="#0b1019" stroke-width="1.2"/>
+  <circle cx="885" cy="199.5" r="4.5" fill="#f472b6" stroke="#0b1019" stroke-width="1.4"/>
+  <text x="875" y="188" text-anchor="end" class="mono pt-pk">1,343 (4090-48G)</text>
+
+  <circle cx="740" cy="240.4" r="4.4" fill="#2dd4bf" stroke="#0b1019" stroke-width="1.3"/>
+  <text x="740" y="257" text-anchor="middle" class="mono pt-tl">988 (2×4090 TP=2)</text>
+
+  <!-- 1x 4090 & 3090 -->
+  <circle cx="445" cy="283.9" r="3.8" fill="#a78bfa" stroke="#0b1019" stroke-width="1.2"/>
+  <circle cx="585" cy="283.7" r="3.8" fill="#a78bfa" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="585" y="299" text-anchor="middle" class="mono pt-pu">612 (単機4090)</text>
+
+  <circle cx="445" cy="308.3" r="3.6" fill="#fbbf24" stroke="#0b1019" stroke-width="1.2"/>
+  <circle cx="585" cy="309.0" r="3.6" fill="#fbbf24" stroke="#0b1019" stroke-width="1.2"/>
+  <text x="585" y="325" text-anchor="middle" class="mono pt-am">397 (3090)</text>
+
+  <text x="480" y="408" text-anchor="middle" class="font axis">v0.5.0: 96-CTA ツリー FA2 · 16G–96G 対応 · JSON Schema C=32 1,262 tok/s (100% 準拠) · 21.5K CoW Radix TTFT 38.7倍高速</text>
+</svg>

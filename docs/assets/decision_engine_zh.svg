@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 558" width="960" height="558" role="img" aria-label="Glimmer-Apex v0.5.0 原生 30B 多模态与视频闪帧决策引擎实测">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1019"/>
+      <stop offset="100%" stop-color="#111927"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; }
+    .title { font-size: 18.8px; font-weight: 700; fill: #f8fafc; }
+    .subtitle { font-size: 11.4px; fill: #94a3b8; }
+    .panel-title { font-size: 13.5px; font-weight: 700; fill: #e2e8f0; }
+    .panel-sub { font-size: 10.7px; fill: #94a3b8; }
+    .lbl { font-size: 11.3px; font-weight: 600; fill: #cbd5e1; }
+    .lbl-dim { font-size: 11.0px; fill: #94a3b8; }
+    .val { font-size: 11.4px; font-weight: 700; fill: #cbd5e1; }
+    .val-hi { font-size: 11.7px; font-weight: 700; fill: #34d399; }
+    .val-cy { font-size: 11.7px; font-weight: 700; fill: #38bdf8; }
+    .val-pu { font-size: 11.7px; font-weight: 700; fill: #c084fc; }
+    .val-am { font-size: 11.7px; font-weight: 700; fill: #fbbf24; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="956" height="554" rx="14" fill="url(#bgGrad)" stroke="#263244" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="35" class="font title">Glimmer-Apex v0.5.0 · 原生 30B 多模态图文与视频闪帧决策引擎 (POST /v1/decide)</text>
+  <text x="32" y="54" class="font subtitle">RTX 5090 实测: 545,040 次/h QAT NVFP4 决策 &amp; 10,288 条/h MP4 闪帧视频审 · RTX 4090 48G: 206,971 次/h 长规则审 &amp; 706万 KV 池</text>
+
+  <!-- ==================== PANEL 1: Rapid Policy Audit Throughput ==================== -->
+  <rect x="24" y="70" width="912" height="154" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="93" class="font panel-title">1. 高速策略审核与意图路由吞吐量 (每小时裁决次数 · 越高越强)</text>
+  <text x="918" y="93" text-anchor="end" class="font panel-sub">0-Decode 通道快进 + 16-tok CoW Radix (99.0% 命中) + 参差拼批 FA2</text>
+
+  <!-- Scale: 0..560,000 /h -> 252px, x0 = 336 -->
+  <text x="42" y="120" class="font lbl">POST /v1/decide · 5090 C=32 QAT NVFP4</text>
+  <rect x="336" y="107" width="245" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="590" y="120" class="mono val-hi">545,040 次/h (151.4/s · 约 1,308万次/天!)</text>
+
+  <text x="42" y="144" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K规则)</text>
+  <rect x="336" y="131" width="93" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="438" y="144" class="mono val-cy">206,971 次/h (57.49/s · 约 497万/天 · 快 9.52倍!)</text>
+
+  <text x="42" y="168" class="font lbl">POST /v1/decide · 4090 48G C=1 极低延迟</text>
+  <rect x="336" y="155" width="27" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="372" y="168" class="mono val-hi">60,374 次/h (16.77/s · 最快 53.4ms · 快 13.42倍!)</text>
+
+  <text x="42" y="192" class="font lbl-dim">传统 /v1/chat JSON · 4090 48G C=96 基线</text>
+  <rect x="336" y="179" width="10" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="355" y="192" class="mono val">21,750 次/h (6.04/s · P50 15,336ms · 单流 816ms)</text>
+
+  <!-- ==================== PANEL 2: Content, Video Flash-Frame & Multimodal Moderation ==================== -->
+  <rect x="24" y="236" width="912" height="156" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="259" class="font panel-title">2. 标准帖子、MP4 短视频 1 秒闪帧暗桩与多图重度审核 (文本 / 3–9 图 / H.264 视频)</text>
+  <text x="918" y="259" text-anchor="end" class="font panel-sub">彻底免疫 96 并发前缀驱逐雪崩 · 1微秒零重算 System-2 灰区级联</text>
+
+  <!-- Scale: 0..36,000 /h -> 225px, x0 = 336 -->
+  <text x="42" y="286" class="font lbl">POST /v1/decide · C=64 双系统自适应级联</text>
+  <rect x="336" y="273" width="202" height="16" rx="4" fill="url(#amberGrad)"/>
+  <text x="547" y="286" class="mono val-am">32,316 次/h (8.98/s · 等效 43.9K tok/s · 1µs回退)</text>
+
+  <text x="42" y="310" class="font lbl">POST /v1/decide · C=96 标准帖子 (420 tok)</text>
+  <rect x="336" y="297" width="177" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="522" y="310" class="mono val-cy">28,361 次/h (7.88/s · 较 Chat 快 10.0倍 · 单流 136ms)</text>
+
+  <text x="42" y="334" class="font lbl">POST /v1/decide · 5090 MP4 视频 1秒闪帧审</text>
+  <rect x="336" y="321" width="64" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="409" y="334" class="mono val-hi">10,288 条视频/h (约 24.7万条/天 · 单条 440.6ms · 8/8全中!)</text>
+
+  <text x="42" y="358" class="font lbl">POST /v1/decide · 3图 + 1.8K tok 图文审</text>
+  <rect x="336" y="345" width="35" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="380" y="358" class="mono val-pu">5,468 次/h (较 Chat 快 1.96倍 · 3图隐藏暗桩仅 218ms!)</text>
+
+  <!-- ==================== PANEL 3: 48 GB Mega-Pool Physical KV Capacity ==================== -->
+  <rect x="24" y="404" width="912" height="134" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="427" class="font panel-title">3. 单张 RTX 4090 48 GB 物理分页 KV 容量池 (--parallel 96 + 50层 ViT 常驻开启)</text>
+  <text x="918" y="427" text-anchor="end" class="font panel-sub">稀疏末位 Gather LM Head + L2 内 202K 全词表 LogSumExp 与香农熵校准</text>
+
+  <!-- Scale: 0..7.5M tokens -> 240px, x0 = 336 -->
+  <text x="42" y="454" class="font lbl">专职决策极限池 (--spec off --kv-bits 4)</text>
+  <rect x="336" y="441" width="226" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="571" y="454" class="mono val-pu">7,059,712 tokens (706万 · 27,577页 · 46.6G)</text>
+
+  <text x="42" y="478" class="font lbl">专职决策 FP8 池 (--spec off FP8 KV)</text>
+  <rect x="336" y="465" width="120" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="465" y="478" class="mono val-cy">3,750,400 tokens (375万 · 14,650页 · 46.6G)</text>
+
+  <text x="42" y="502" class="font lbl">审核+改写双模混跑池 (DFlash-2 + FP8)</text>
+  <rect x="336" y="489" width="109" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="454" y="502" class="mono val-hi">3,399,424 tokens (340万 · 同进程跑 Chat + /v1/decide)</text>
+</svg>

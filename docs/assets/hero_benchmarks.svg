@@ -50,42 +50,42 @@
 
   <!-- Header -->
   <text x="32" y="36" class="font title">Glimmer-Apex v0.5.0 · Muse Glimmer 1.5 (30B) Empirical GPU Benchmarks</text>
-  <text x="32" y="55" class="font subtitle">8 Verified Hardware Configs (16G A4000 → 96G PRO 6000) · 1M on 24G/32G · Direct QAT NVFP4 · 96-CTA Tree FA2 · 100% Deterministic</text>
+  <text x="32" y="55" class="font subtitle">8 Verified GPU Tiers (16G A4000 → 96G PRO 6000) · 1M on 24G/32G · Direct QAT NVFP4 · 96-CTA Tree FA2 · 100% Deterministic</text>
 
   <!-- ==================== PANEL 1: Single-Stream & Multi-Slot Speculative Speed ==================== -->
   <rect x="24" y="72" width="912" height="182" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="42" y="95" class="font panel-title">1. Single-Stream &amp; Multi-Slot Speculative Speed (tok/s · Higher is Better)</text>
   <text x="918" y="95" text-anchor="end" class="font panel-sub">96-CTA Tree FA2 + Lossless 131K Shortlist + 16-Slot MultiSpec</text>
 
-  <!-- Scale: 0..1400 tok/s -> 301px (0.215 px / tok/s), x0 = 338 -->
-  <text x="42" y="121" class="font lbl">glimmer-apex · 5090 C=1 Refactor / Copy-Lookup</text>
-  <rect x="338" y="108" width="299" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="646" y="121" class="mono val-hi">1,392.0 tok/s (C=8 MultiSpec: 1,041.7)</text>
+  <!-- Scale: 0..1400 tok/s -> 273px (0.195 px / tok/s), x0 = 338 -->
+  <text x="42" y="121" class="font lbl">glimmer-apex · 5090 C=1 Refactor / Lookup</text>
+  <rect x="338" y="108" width="271" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="618" y="121" class="mono val-hi">1,392.0 tok/s (C=8 MultiSpec: 1,041.7)</text>
 
   <text x="42" y="144" class="font lbl">glimmer-apex · 5090 C=4 Coding MultiSpec</text>
-  <rect x="338" y="131" width="119" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="466" y="144" class="mono val-cy">555.0 tok/s (C=4 Refactor: 926.8 · C=2: 390.2)</text>
+  <rect x="338" y="131" width="108" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="455" y="144" class="mono val-cy">555.0 tok/s (C=4 Refactor: 926.8 · C=2: 390.2)</text>
 
-  <text x="42" y="167" class="font lbl">glimmer-apex · 5090 C=1 Math / JSON (temp=0)</text>
-  <rect x="338" y="154" width="108" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="455" y="167" class="mono val-hi">502.1 tok/s (6-Prompt HTTP Mean: 538.1 tok/s!)</text>
+  <text x="42" y="167" class="font lbl">glimmer-apex · 5090 C=1 Math / JSON (t=0)</text>
+  <rect x="338" y="154" width="98" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="445" y="167" class="mono val-hi">502.1 tok/s (6-Prompt HTTP Mean: 538.1 tok/s!)</text>
 
-  <text x="42" y="190" class="font lbl">glimmer-apex · 5090 C=1 Rust Coding (temp=0)</text>
-  <rect x="338" y="177" width="68" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="415" y="190" class="mono val-cy">314.0 tok/s (Python: 284.9 · 30/30 Deterministic!)</text>
+  <text x="42" y="190" class="font lbl">glimmer-apex · 5090 C=1 Rust Coding (t=0)</text>
+  <rect x="338" y="177" width="61" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="408" y="190" class="mono val-cy">314.0 tok/s (Python: 284.9 · 30/30 Deterministic!)</text>
 
-  <text x="42" y="213" class="font lbl-dim">Tuned vLLM · NVFP4 + Humming C=1 (temp=0)</text>
-  <rect x="338" y="200" width="33" height="16" rx="4" fill="url(#slateGrad)"/>
-  <text x="380" y="213" class="mono val">154.0 tok/s (TTFT 41.6ms)</text>
+  <text x="42" y="213" class="font lbl-dim">Tuned vLLM · NVFP4 + Humming C=1 (t=0)</text>
+  <rect x="338" y="200" width="30" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="377" y="213" class="mono val">154.0 tok/s (TTFT 41.6ms)</text>
 
-  <text x="42" y="236" class="font lbl-dim">Tuned vLLM · Full 16-bit BF16 C=1 (PRO 6000)</text>
-  <rect x="338" y="224" width="11" height="15" rx="4" fill="#334155"/>
-  <text x="358" y="236" class="mono lbl-dim">51.0 tok/s (TTFT 100.7ms)</text>
+  <text x="42" y="236" class="font lbl-dim">Tuned vLLM · 16-bit BF16 C=1 (PRO 6000)</text>
+  <rect x="338" y="224" width="10" height="15" rx="4" fill="#334155"/>
+  <text x="357" y="236" class="mono lbl-dim">51.0 tok/s (TTFT 100.7ms)</text>
 
   <!-- ==================== PANEL 2: 1M Context + ViT Total GPU VRAM ==================== -->
   <rect x="24" y="266" width="446" height="310" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="42" y="289" class="font panel-title">2. Full 1M-Token + ViT-50 Total VRAM (GiB)</text>
-  <text x="42" y="305" class="font panel-sub">Lower is Better · 30B + DFlash-2 + FA2 ViT-50 + Full 1,048,576 KV</text>
+  <text x="42" y="305" class="font panel-sub">Lower is Better · 30B + DFlash-2 + ViT-50 + Full 1M KV</text>
 
   <!-- Scale: 0..96 GiB -> 326px (3.40 px / GiB), x0 = 42 -->
   <line x1="124" y1="316" x2="124" y2="542" stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="4,3"/>
@@ -116,7 +116,7 @@
   <!-- ==================== PANEL 3: High-Concurrency Batch & v0.5.0 Accelerators ==================== -->
   <rect x="486" y="266" width="450" height="310" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="504" y="289" class="font panel-title">3. Peak Concurrent Batch Throughput (tok/s)</text>
-  <text x="504" y="305" class="font panel-sub">sm_120a Hardware NVFP4 + FMA GEMM + L2 GPU Sampling + Zero-NCCL TP=2</text>
+  <text x="504" y="305" class="font panel-sub">sm_120a NVFP4 + FMA GEMM + L2 Sampling + Zero-NCCL TP=2</text>
 
   <!-- Scale: 0..2200 -> 209px (0.095 px / tok/s), x0 = 504 -->
   <text x="504" y="331" class="font lbl">glimmer-apex · RTX 5090 64-Way (32 GB)</text>

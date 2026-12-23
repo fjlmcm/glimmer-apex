@@ -88,14 +88,14 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 
 ### エンジン 1：汎用生成・マルチモーダル動画・`JSON Schema`（`POST /v1/chat/completions`）
 
-![Glimmer-Apex 汎用生成＆マルチスロット投機ベンチマーク](docs/assets/hero_benchmarks.svg)
+![Glimmer-Apex 汎用生成＆マルチスロット投機ベンチマーク](docs/assets/hero_benchmarks_ja.svg)
 
 - **96-CTA マルチノード GQA-16 投機ツリー FlashAttention-2 ＋ ロスレス `131K` Shortlist Head**：`16` GQA ヘッド × 最大 `48` ツリーノード間で K/V タイル読込を共有（CUDA Graph 位置不変 8分割 Split-KV、**アトミック演算ゼロ**、`30/30 = 100%` `temperature=0` 完全一致）。ドラフタ LM Head を `131,072` 語彙に GPU 再パックしつつターゲット検証は全 `202,048` 語彙でロスレス保証（RTX 5090 で **Rust `314.0 tok/s`・数学 `502.1 tok/s`・改修 `1,392.0 tok/s`**）。
 - **公式 QAT `NVFP4` 直結 ＆ `2,073.4 tok/s` バッチング ＆ `100%` `JSON Schema` / Multi-LoRA**：`pp512` **`8,241.4 tok/s`**、64並列 **`2,073.4 tok/s`**、`C=32` `json_schema` **`1,262.4 tok/s`（`100%` 準拠、オーバーヘッド `3.58%`）**、`< 0.05 ms` 同一バッチ Multi-LoRA、`17.05倍` Tier-2 ホスト DRAM KV キャッシュに対応。
 
 ### エンジン 2：ネイティブ `0-Decode` マルチモーダル＆動画意思決定エンジン（`POST /v1/decide`）
 
-![Glimmer-Apex ネイティブ意思決定エンジン実測](docs/assets/decision_engine.svg)
+![Glimmer-Apex ネイティブ意思決定エンジン実測](docs/assets/decision_engine_ja.svg)
 
 - **`0-Decode` チャネル早送り ＋ Sparse Gather LM Head ＋ GPU L2 内 `202K` 全語彙校正**：生成トークン `0` で任意 `2..=16` ラベルの確率分布・シャノンエントロピー $H_{\text{vocab}}$・校正済信頼度を単一パス出力。`cascade_threshold` 未満のグレーゾーン案件のみ **`< 1 µs` で `7` トークン巻き戻し（再プレフィル一切不要）**、`to=self` 深い推論へ移行。
 - **実機スループット**：単一 RTX 5090 で **`545,040 件/時`（`151.4 件/秒`）** および **MP4 1秒フラッシュ動画審査 `10,288 本/時`（`440.6 ms`、`8/8 = 100%`）**；単一 RTX 4090 48G（`4.6K` 企業規約＋ViT 有効）で **`206,971 件/時`（最短 `53.4 ms`、従来 `/v1/chat` 比 `9.52×–13.42×`）** と **`706万` NF4 KV プール**を実現。
@@ -104,9 +104,9 @@ docker run --gpus all -p 8000:8000 -v ./models:/models \
 
 ## 8構成マルチ世代 GPU 実機マトリクス（`16 GB – 96 GB`）
 
-![Glimmer-Apex マルチ世代GPU実機ベンチマーク](docs/assets/multi_gpu_matrix.svg)
+![Glimmer-Apex マルチ世代GPU実機ベンチマーク](docs/assets/multi_gpu_matrix_ja.svg)
 
-![Glimmer-Apex 並列スケーリング曲線](docs/assets/concurrency_scaling.svg)
+![Glimmer-Apex 並列スケーリング曲線](docs/assets/concurrency_scaling_ja.svg)
 
 全 8 構成の詳細ベンチマーク・Roofline 解析・アブレーション実験は [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)、CLI・モデル一覧・Docker ガイドは [`docs/usage.md`](docs/usage.md)、更新履歴は [`CHANGELOG.md`](CHANGELOG.md) を参照してください。
 

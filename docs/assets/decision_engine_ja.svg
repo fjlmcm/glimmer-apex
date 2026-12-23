@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 558" width="960" height="558" role="img" aria-label="Glimmer-Apex v0.5.0 ネイティブ 30B マルチモーダル＆動画意思決定エンジン実測">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1019"/>
+      <stop offset="100%" stop-color="#111927"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Yu Gothic", "Meiryo", "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Hiragino Sans", "Yu Gothic", monospace; }
+    .title { font-size: 18.5px; font-weight: 700; fill: #f8fafc; }
+    .subtitle { font-size: 11.2px; fill: #94a3b8; }
+    .panel-title { font-size: 13.4px; font-weight: 700; fill: #e2e8f0; }
+    .panel-sub { font-size: 10.6px; fill: #94a3b8; }
+    .lbl { font-size: 11.2px; font-weight: 600; fill: #cbd5e1; }
+    .lbl-dim { font-size: 10.9px; fill: #94a3b8; }
+    .val { font-size: 11.3px; font-weight: 700; fill: #cbd5e1; }
+    .val-hi { font-size: 11.6px; font-weight: 700; fill: #34d399; }
+    .val-cy { font-size: 11.6px; font-weight: 700; fill: #38bdf8; }
+    .val-pu { font-size: 11.6px; font-weight: 700; fill: #c084fc; }
+    .val-am { font-size: 11.6px; font-weight: 700; fill: #fbbf24; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="956" height="554" rx="14" fill="url(#bgGrad)" stroke="#263244" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="35" class="font title">Glimmer-Apex v0.5.0 · 30B マルチモーダル＆動画意思決定エンジン (POST /v1/decide)</text>
+  <text x="32" y="54" class="font subtitle">RTX 5090 実測: 545,040 件/時 QAT NVFP4 判定 ＆ 10,288 本/時 MP4 動画審査 · RTX 4090 48G: 206,971 件/時 規約審査 ＆ 706万 KV</text>
+
+  <!-- ==================== PANEL 1: Rapid Policy Audit Throughput ==================== -->
+  <rect x="24" y="70" width="912" height="154" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="93" class="font panel-title">1. 高速ポリシー審査・ルーティング処理能力 (時間あたり判定件数 · 高いほど高速)</text>
+  <text x="918" y="93" text-anchor="end" class="font panel-sub">0-Decode チャネル直行 + 16-tok CoW Radix (99.0% 命中) + Ragged FA2</text>
+
+  <!-- Scale: 0..560,000 /h -> 252px, x0 = 336 -->
+  <text x="42" y="120" class="font lbl">POST /v1/decide · 5090 C=32 QAT NVFP4</text>
+  <rect x="336" y="107" width="245" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="590" y="120" class="mono val-hi">545,040 件/時 (151.4/s · 約1,308万件/日!)</text>
+
+  <text x="42" y="144" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K規約)</text>
+  <rect x="336" y="131" width="93" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="438" y="144" class="mono val-cy">206,971 件/時 (57.49/s · 約497万件/日 · 9.52倍!)</text>
+
+  <text x="42" y="168" class="font lbl">POST /v1/decide · 4090 48G C=1 低遅延応答</text>
+  <rect x="336" y="155" width="27" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="372" y="168" class="mono val-hi">60,374 件/時 (16.77/s · 最短 53.4ms · 13.42倍!)</text>
+
+  <text x="42" y="192" class="font lbl-dim">従来 /v1/chat JSON · 4090 48G C=96 比較</text>
+  <rect x="336" y="179" width="10" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="355" y="192" class="mono val">21,750 件/時 (6.04/s · P50 15,336ms · 単一 816ms)</text>
+
+  <!-- ==================== PANEL 2: Content, Video Flash-Frame & Multimodal Moderation ==================== -->
+  <rect x="24" y="236" width="912" height="156" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="259" class="font panel-title">2. 標準投稿・MP4 動画 1秒フラッシュフレーム・複数画像の高度審査</text>
+  <text x="918" y="259" text-anchor="end" class="font panel-sub">96並列時のキャッシュ追い出し崩壊を完全排除 · 1µs 再計算ゼロ System-2 カスケード</text>
+
+  <!-- Scale: 0..36,000 /h -> 225px, x0 = 336 -->
+  <text x="42" y="286" class="font lbl">POST /v1/decide · C=64 S1+S2 カスケード</text>
+  <rect x="336" y="273" width="202" height="16" rx="4" fill="url(#amberGrad)"/>
+  <text x="547" y="286" class="mono val-am">32,316 件/時 (8.98/s · 実効 43.9K tok/s · 1µs巻戻し)</text>
+
+  <text x="42" y="310" class="font lbl">POST /v1/decide · C=96 標準投稿 (420 tok)</text>
+  <rect x="336" y="297" width="177" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="522" y="310" class="mono val-cy">28,361 件/時 (7.88/s · Chat 比 10.0倍 · 単一 136ms)</text>
+
+  <text x="42" y="334" class="font lbl">POST /v1/decide · 5090 MP4 フラッシュ審査</text>
+  <rect x="336" y="321" width="64" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="409" y="334" class="mono val-hi">10,288 本/時 (約24.7万本/日 · 単本 440.6ms · 8/8検知!)</text>
+
+  <text x="42" y="358" class="font lbl">POST /v1/decide · 画像3枚 + 1.8K tok 審査</text>
+  <rect x="336" y="345" width="46" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="391" y="358" class="mono val-pu">5,468 件/時 (Chat 比 1.96倍 · 隠し広告検知 218ms!)</text>
+
+  <!-- ==================== PANEL 3: 48 GB Mega-Pool Physical KV Capacity ==================== -->
+  <rect x="24" y="404" width="912" height="134" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <text x="42" y="427" class="font panel-title">3. 単一 RTX 4090 48 GB 物理ページド KV 容量プール (--parallel 96 + 50層 ViT 常時有効)</text>
+  <text x="918" y="427" text-anchor="end" class="font panel-sub">Sparse Gather LM Head + GPU L2 内 202K 語彙 LogSumExp＆エントロピー校正</text>
+
+  <!-- Scale: 0..7.5M tokens -> 240px, x0 = 336 -->
+  <text x="42" y="454" class="font lbl">専任意思決定 Mega-Pool (--kv-bits 4)</text>
+  <rect x="336" y="441" width="226" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="571" y="454" class="mono val-pu">7,059,712 トークン (706万 · 27,577頁 · 46.6G)</text>
+
+  <text x="42" y="478" class="font lbl">専任意思決定 FP8 プール (--spec off FP8)</text>
+  <rect x="336" y="465" width="120" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="465" y="478" class="mono val-cy">3,750,400 トークン (375万 · 14,650頁 · 46.6G)</text>
+
+  <text x="42" y="502" class="font lbl">審査＋リライト併用プール (DFlash-2 + FP8)</text>
+  <rect x="336" y="489" width="109" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="454" y="502" class="mono val-hi">3,399,424 トークン (340万 · Chat ＆ /v1/decide)</text>
+</svg>

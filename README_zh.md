@@ -92,7 +92,7 @@ docker build --build-arg BUILD_MODE=prebuilt -t glimmer-apex .
 
 ### 引擎一：通用生成、多模态视频与结构化改写（`POST /v1/chat/completions`）
 
-![Glimmer-Apex 通用生成与多槽投机性能对标](docs/assets/hero_benchmarks.svg)
+![Glimmer-Apex 通用生成与多槽投机性能对标](docs/assets/hero_benchmarks_zh.svg)
 
 1. **96-CTA 多节点 GQA-16 投机树 FlashAttention-2 + 无损 `131K` 草稿 Shortlist 头**：单次 K/V 分块在 `16` 个 GQA 查询头 × 最高 `48` 个投机树节点间协同复用（CUDA Graph 位置无关 8 路 Split-KV，**零 `atomicAdd`/`atomicMax`**），配合 GPU 原地重排 `131,072` 草稿词表与目标模型全量 `202,048` 词表无损校验，在 RTX 5090 上跑出 **Rust `314.0 tok/s`、数学 `502.1 tok/s`、重构 `1,392.0 tok/s`** 且 **`30/30 = 100%` `temperature=0` 逐字符一致**。
 2. **官方 QAT `NVFP4.gguf` 原生直载 Blackwell `sm_120a` & `2,073.4 tok/s` 连续批处理**：零重算量化直驱 `mxf4nvf4` Tensor Core（`pp512` **`8,241.4 tok/s`**、`pp2048` **`7,238.6 tok/s`**），64 并发连续批处理达 **`2,073.4 tok/s`（`t=0`）/ `1,869.4 tok/s`（`t=0.7`）**，16 槽批量投机 `MultiSpec`（`C=2..16`）达 **`555.0 tok/s`（编程）/ `1,041.7 tok/s`（重构）**。
@@ -106,7 +106,7 @@ docker build --build-arg BUILD_MODE=prebuilt -t glimmer-apex .
 
 传统拿聊天接口做审核/路由，85%～95% 的算力都浪费在逐字解码 JSON 字符串和反复重算规则库上。**`glimmer-apex` 在内核与调度层将 Glimmer 1.5 (30B + 50 层 ViT) 深度重写为原生 `0-Decode` + `< 1 µs` System-2 级联决策引擎**：
 
-![Glimmer-Apex 原生多模态与视频决策引擎实测](docs/assets/decision_engine.svg)
+![Glimmer-Apex 原生多模态与视频决策引擎实测](docs/assets/decision_engine_zh.svg)
 
 - **`0-Decode` 通道快进 + 稀疏 Gather LM Head + L2 内 `202K` 全词表精确校准**：直接闭合空 `to=self` 块切入 `to=user`（生成 token 数为 `0`），从 Ragged FA2 拼批隐藏状态中仅抽取末位向量进 LM Head（省最高 `50×` 算力），在 GPU L2 缓存内算出 `202,048` 全词表 `LogSumExp`、香农熵 $H_{\text{vocab}}$、`label_mass` 与校准置信度（仅回传 `152 B/请求`）。
 - **System 区铆钉规则库 + `< 1 µs` 零重算 System-1 $\to$ System-2 自适应级联**：`4.6K` 企业规则库在 16-token CoW Radix 缓存中命中 **`99.0%`**（单次短审核仅算 `~45` 个新 token，彻底免疫 `C=96` 驱逐雪崩）。明确样本 `0` 解码秒出；灰区样本在原槽位 **`< 1 µs` 原地回退 `7` 个后缀游标（零 Prompt / ViT 重算）**，无缝切入 `to=self` 慢思考输出完整审计依据。
@@ -136,7 +136,7 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 以下 **8 套物理显卡配置**均在真机上通过 HTTP 端到端实测验证（**`0` 错误率**、**50 层 FA2 ViT 图文与 MP4 视频 OCR `100%` 精确匹配**、**`28.7K – 56.9K` 大海捞针 `100%` 召回**；完整 Roofline 推导与消融实验见 [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)）。
 
-![Glimmer-Apex 跨代真机实测矩阵](docs/assets/multi_gpu_matrix.svg)
+![Glimmer-Apex 跨代真机实测矩阵](docs/assets/multi_gpu_matrix_zh.svg)
 
 | 显卡配置 | 架构 (`SM`) | 显存 / 功耗 | 单流与中小并发 (`tok/s`)<br>*`C=1` 重构 \| `C=1` 代码 \| `C=4` 批量投机* | 高并发生成与决策峰值<br>*生成 `tok/s` · `/v1/decide` 审核* | 物理分页 KV 池<br>*多模态 ViT-50 开启* | 极限物理 KV 容量<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -149,7 +149,7 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 | **NVIDIA L4 (ECC)** | `sm_89` | `22.5 GiB` / `72W` | **`105.0`** \| **`49.8`** (`75.2ms`) \| *4槽批量投机* | **`180.8`** / **`169.9`** (`16槽`) | **`21.1万+` (`FP8`)** · **`~70万+` (`NF4`)** | **`728,832+` (`FP8` 纯文本)** |
 | **RTX A4000 (`16 GB` 档)**<br>*(4060Ti / 4080 / 5060Ti 16G)* | `sm_86` | `16 GB` / `140W` | **`26.2`** (`Q2_K_XL`+ViT+视频) \| **`25.0`** (`IQ3_M` `82%`带宽) | **`65.6`** (`C=8`, `UD-IQ3_M`) | **`131,072` (`128K` `NF4` + ViT + MP4)**<br>*(`15.42 / 16.0 GiB`)* | **`487,168` (`48.7万` `IQ3_M` `NF4`)** |
 
-![Glimmer-Apex 多卡并发吞吐扩展曲线](docs/assets/concurrency_scaling.svg)
+![Glimmer-Apex 多卡并发吞吐扩展曲线](docs/assets/concurrency_scaling_zh.svg)
 
 | 对比指标 | **`glimmer-apex v0.5.0` (CUDA + Rust)** | 深度调优 `vLLM`<br>*(NVFP4 + Humming + Full Graph)* | `llama.cpp`<br>*(Q4_K + Q8 KV)* | 上游原版 `loopy`<br>*(未修改基线)* |
 | :--- | :---: | :---: | :---: | :---: |

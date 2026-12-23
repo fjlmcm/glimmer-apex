@@ -127,5 +127,5 @@
   <circle cx="585" cy="309.0" r="3.6" fill="#fbbf24" stroke="#0b1019" stroke-width="1.2"/>
   <text x="585" y="325" text-anchor="middle" class="mono pt-am">397 (3090)</text>
 
-  <text x="490" y="408" text-anchor="middle" class="font axis">v0.5.0 Highlights: 96-CTA Tree FA2 · 16G–96G Support · JSON Schema C=32 1,262 tok/s (100% Valid) · 21.5K CoW Radix 38.7x TTFT</text>
+  <text x="480" y="408" text-anchor="middle" class="font axis">v0.5.0: 96-CTA Tree FA2 · 16G–96G Support · JSON Schema C=32 1,262 tok/s (100% Valid) · 21.5K CoW Radix 38.7x TTFT</text>
 </svg>

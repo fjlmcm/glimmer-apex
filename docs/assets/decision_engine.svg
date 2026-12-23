@@ -54,40 +54,40 @@
   <text x="42" y="93" class="font panel-title">1. Rapid Policy Audit Throughput (Decisions / Hour · Higher is Better)</text>
   <text x="918" y="93" text-anchor="end" class="font panel-sub">0-Decode Channel Jump + 16-tok CoW Radix (99.0% Hit) + Ragged Multi-Slot FA2</text>
 
-  <!-- Scale: 0..560,000 /h -> 308px (0.00055 px per decision/h), x0 = 336 -->
-  <text x="42" y="120" class="font lbl">POST /v1/decide · RTX 5090 C=32 QAT NVFP4</text>
-  <rect x="336" y="107" width="300" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="645" y="120" class="mono val-hi">545,040 /h (151.4/s · ~13.1M/day on 1x 5090!)</text>
+  <!-- Scale: 0..560,000 /h -> 252px (0.00045 px per decision/h), x0 = 336 -->
+  <text x="42" y="120" class="font lbl">POST /v1/decide · 5090 C=32 QAT NVFP4</text>
+  <rect x="336" y="107" width="245" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="590" y="120" class="mono val-hi">545,040 /h (151.4/s · ~13.1M/day!)</text>
 
-  <text x="42" y="144" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K Policy)</text>
-  <rect x="336" y="131" width="114" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="459" y="144" class="mono val-cy">206,971 /h (57.49/s · ~4.97M/day · 9.52x vs Chat!)</text>
+  <text x="42" y="144" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K)</text>
+  <rect x="336" y="131" width="93" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="438" y="144" class="mono val-cy">206,971 /h (57.49/s · ~4.97M/day · 9.52x!)</text>
 
-  <text x="42" y="168" class="font lbl">POST /v1/decide · 4090 48G C=1 Low-Latency</text>
-  <rect x="336" y="155" width="33" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="378" y="168" class="mono val-hi">60,374 /h (16.77/s · 53.4ms min · 13.42x!)</text>
+  <text x="42" y="168" class="font lbl">POST /v1/decide · 4090 48G C=1 Latency</text>
+  <rect x="336" y="155" width="27" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="372" y="168" class="mono val-hi">60,374 /h (16.77/s · 53.4ms min · 13.42x!)</text>
 
-  <text x="42" y="192" class="font lbl-dim">POST /v1/chat JSON · 4090 48G C=96 Baseline</text>
-  <rect x="336" y="179" width="12" height="16" rx="4" fill="url(#slateGrad)"/>
-  <text x="357" y="192" class="mono val">21,750 /h (6.04/s · p50 15,336ms · C=1: 816ms)</text>
+  <text x="42" y="192" class="font lbl-dim">POST /v1/chat JSON · 4090 48G C=96</text>
+  <rect x="336" y="179" width="10" height="16" rx="4" fill="url(#slateGrad)"/>
+  <text x="355" y="192" class="mono val">21,750 /h (6.04/s · p50 15,336ms · C=1: 816ms)</text>
 
   <!-- ==================== PANEL 2: Content, Video Flash-Frame & Multimodal Moderation ==================== -->
   <rect x="24" y="236" width="912" height="156" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="42" y="259" class="font panel-title">2. Content, MP4 Flash-Frame Video &amp; Multimodal Audit (Text / 3–9 Images / H.264 MP4)</text>
   <text x="918" y="259" text-anchor="end" class="font panel-sub">Immune to 96-Slot Prefix Eviction · 1-µs Zero-Re-Prefill System-2 Rollback</text>
 
-  <!-- Scale: 0..36,000 /h -> 300px, x0 = 336 -->
-  <text x="42" y="286" class="font lbl">POST /v1/decide · C=64 Hybrid S1+S2 Cascade</text>
-  <rect x="336" y="273" width="269" height="16" rx="4" fill="url(#amberGrad)"/>
-  <text x="614" y="286" class="mono val-am">32,316 /h (8.98/s · 43.9K eff tok/s · 1-µs S2 rollback)</text>
+  <!-- Scale: 0..36,000 /h -> 234px, x0 = 336 -->
+  <text x="42" y="286" class="font lbl">POST /v1/decide · C=64 Hybrid Cascade</text>
+  <rect x="336" y="273" width="210" height="16" rx="4" fill="url(#amberGrad)"/>
+  <text x="555" y="286" class="mono val-am">32,316 /h (8.98/s · 43.9K eff tok/s · 1-µs S2)</text>
 
-  <text x="42" y="310" class="font lbl">POST /v1/decide · C=96 Standard (420 tok)</text>
-  <rect x="336" y="297" width="236" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="581" y="310" class="mono val-cy">28,361 /h (7.88/s · 10.0x vs Chat 2,837/h · C=1 136ms)</text>
+  <text x="42" y="310" class="font lbl">POST /v1/decide · C=96 Standard (420t)</text>
+  <rect x="336" y="297" width="184" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="529" y="310" class="mono val-cy">28,361 /h (7.88/s · 10.0x vs Chat · C=1 136ms)</text>
 
-  <text x="42" y="334" class="font lbl">POST /v1/decide · 5090 MP4 Flash-Frame Video</text>
-  <rect x="336" y="321" width="86" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="431" y="334" class="mono val-hi">10,288 videos/h (~246.9K/day · 440.6ms · 8/8 = 100%!)</text>
+  <text x="42" y="334" class="font lbl">POST /v1/decide · 5090 MP4 Flash Video</text>
+  <rect x="336" y="321" width="67" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="412" y="334" class="mono val-hi">10,288 videos/h (~246.9K/day · 440.6ms · 8/8 = 100%!)</text>
 
   <text x="42" y="358" class="font lbl">POST /v1/decide · 3-Image + 1.8K tok ViT</text>
   <rect x="336" y="345" width="46" height="16" rx="4" fill="url(#purpleGrad)"/>
@@ -98,16 +98,16 @@
   <text x="42" y="427" class="font panel-title">3. Single RTX 4090 48 GB Physical KV Pool Capacity (--parallel 96 + 50-Layer ViT ON)</text>
   <text x="918" y="427" text-anchor="end" class="font panel-sub">Sparse Gathered LM Head + L2 202K-Vocab LogSumExp &amp; Entropy Calibration</text>
 
-  <!-- Scale: 0..7.5M tokens -> 310px, x0 = 336 -->
-  <text x="42" y="454" class="font lbl">Decision Mega-Pool (--spec off --kv-bits 4)</text>
-  <rect x="336" y="441" width="292" height="16" rx="4" fill="url(#purpleGrad)"/>
-  <text x="637" y="454" class="mono val-pu">7,059,712 tokens (7.06M · 27,577 pages · 46.6 GiB)</text>
+  <!-- Scale: 0..7.5M tokens -> 248px, x0 = 336 -->
+  <text x="42" y="454" class="font lbl">Decision Mega-Pool (--kv-bits 4)</text>
+  <rect x="336" y="441" width="233" height="16" rx="4" fill="url(#purpleGrad)"/>
+  <text x="578" y="454" class="mono val-pu">7,059,712 tokens (7.06M · 27,577 pages · 46.6G)</text>
 
-  <text x="42" y="478" class="font lbl">Decision Mega-Pool (--spec off FP8 KV)</text>
-  <rect x="336" y="465" width="155" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="500" y="478" class="mono val-cy">3,750,400 tokens (3.75M · 14,650 pages · 46.6 GiB)</text>
+  <text x="42" y="478" class="font lbl">Decision Mega-Pool (--spec off FP8)</text>
+  <rect x="336" y="465" width="124" height="16" rx="4" fill="url(#cyanGrad)"/>
+  <text x="469" y="478" class="mono val-cy">3,750,400 tokens (3.75M · 14,650 pages · 46.6G)</text>
 
-  <text x="42" y="502" class="font lbl">Hybrid Gen + Cascade Pool (DFlash-2 + FP8)</text>
-  <rect x="336" y="489" width="141" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="486" y="502" class="mono val-hi">3,399,424 tokens (3.40M · 13,279 pages · Chat + /v1/decide)</text>
+  <text x="42" y="502" class="font lbl">Hybrid Gen + Cascade (DFlash-2 + FP8)</text>
+  <rect x="336" y="489" width="112" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="457" y="502" class="mono val-hi">3,399,424 tokens (3.40M · Chat + /v1/decide)</text>
 </svg>
