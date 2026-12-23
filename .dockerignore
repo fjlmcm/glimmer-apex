@@ -18,6 +18,8 @@
 # Build output
 target
 **/target
+bin
+dist
 
 # Model weights and partial downloads
 models

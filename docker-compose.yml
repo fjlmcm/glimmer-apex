@@ -1,35 +1,35 @@
 services:
-  loopy:
+  glimmer-apex:
     build:
       context: .
       args:
+        BUILD_MODE: ${LOOPY_DOCKER_BUILD_MODE:-prebuilt}
         LOOPY_CUDA_ARCHS: ${LOOPY_CUDA_ARCHS:-80,86,89,90,120a}
-    image: loopy:latest
-    # The port is published on the host loopback only, so other machines cannot
-    # reach it. Set LOOPY_PUBLISH_ADDR=0.0.0.0 to expose it on the network, and
-    # set LOOPY_API_KEY when you do. An empty key means no authentication.
+    image: ghcr.io/fjlmcm/glimmer-apex:latest
+    # Bound to host loopback by default. Set LOOPY_PUBLISH_ADDR=0.0.0.0 to expose on LAN
+    # and set LOOPY_API_KEY whenever publishing beyond localhost.
     ports:
-      - "${LOOPY_PUBLISH_ADDR:-127.0.0.1}:${LOOPY_PORT:-8080}:8080"
+      - "${LOOPY_PUBLISH_ADDR:-127.0.0.1}:${LOOPY_PORT:-8000}:8000"
     volumes:
       - ${LOOPY_HOST_MODELS_DIR:-./models}:/models
     environment:
       LOOPY_MODELS_DIR: /models
       LOOPY_API_KEY: ${LOOPY_API_KEY:-}
-      # HF_TOKEN is only needed to download gated models.
+      # Optional comma-separated list of built-in models to pull automatically on startup:
+      #   Blackwell (RTX 5090 / RTX PRO 6000): glimmer-nvfp4,glimmer-dflash-nvfp4
+      #   24GB-96GB (3090 / 4090 / A100 / H100 / H200): glimmer-1.5-30b,glimmer-1.5-30b-dflash
+      #   16GB (RTX A4000 / 4060 Ti 16G): glimmer-16g
+      LOOPY_PULL_MODELS: ${LOOPY_PULL_MODELS:-}
       HF_TOKEN: ${HF_TOKEN:-}
     command:
       - serve
-      - ${LOOPY_MODEL:-qwen4-35b}
-      # Bind all interfaces inside the container. Port publishing needs this.
+      - ${LOOPY_MODEL:-glimmer-1.5-30b}
       - --host
       - 0.0.0.0
       - --port
-      - "8080"
-      - --parallel
-      - ${LOOPY_PARALLEL:-8}
+      - "8000"
       - --ctx-size
-      - ${LOOPY_CTX_SIZE:-16384}
-    # The server runs as a non-root user and needs no Linux capabilities.
+      - ${LOOPY_CTX_SIZE:-262144}
     cap_drop:
       - ALL
     security_opt:

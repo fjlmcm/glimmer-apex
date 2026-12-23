@@ -8,6 +8,12 @@
 
 | Alias | Also accepted | Hugging Face repo | File |
 | --- | --- | --- | --- |
+| `glimmer-1.5-30b` | `glimmer`, `glimmer-1.5-30b-q4_k`, `muse-glimmer-1.5-30b` | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+| `glimmer-1.5-30b-dflash` | `glimmer-dflash`, `dflash-glimmer-q4_k` | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+| `glimmer-1.5-30b-nvfp4` | `glimmer-nvfp4`, `muse-glimmer-1.5-30b-nvfp4` | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `Muse-Glimmer-1.5-30B-NVFP4.gguf` |
+| `glimmer-1.5-30b-dflash-nvfp4` | `glimmer-dflash-nvfp4`, `dflash-glimmer-nvfp4` | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` |
+| `glimmer-1.5-30b-iq3_m` | `glimmer-iq3_m`, `glimmer-16g` | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf` |
+| `glimmer-1.5-30b-mmproj` | `glimmer-mmproj` | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` |
 | `qwen4-35b` | `qwen4`, `qwen4-35b-a3b`, `qwen4-35b-q4_k_m` | [bartowski/Qwen4-35B-A3B-GGUF](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | `Qwen4-35B-A3B-Q4_K_M.gguf` |
 | `gemma4-26b` | `gemma4`, `gemma4-26b-q4_0` | [google/gemma-4-26B-A4B-it-qat-q4_0-gguf](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf) | `gemma-4-26B_q4_0-it.gguf` |
 | `gemma4-26b-q2k` | `gemma4-q2k` | [bartowski/google_gemma-4-26B-A4B-it-GGUF](https://huggingface.co/bartowski/google_gemma-4-26B-A4B-it-GGUF) | `google_gemma-4-26B-A4B-it-Q2_K.gguf` |
@@ -48,14 +54,19 @@ loopy run inkling2-mini-base -p "The opening paragraph of the novel"
 
 ### Muse Glimmer 1.5
 
-Muse Glimmer 1.5 30B runs on CUDA in the terminal. It has no built-in name yet, so download the files with the script and pass the model path. `loopy serve` does not support it yet.
+Muse Glimmer 1.5 (30B) is the primary target of `glimmer-apex` and runs across `16 GB–96 GB` NVIDIA GPUs in both `loopy serve` (OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and native `0-decode` `POST /v1/decide`) and `loopy run`.
 
 ```sh
-bench/download_glimmer.sh
-loopy run ~/.cache/loopy/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --chat
+# Blackwell (RTX 5090 / RTX PRO 6000 sm_120a) — direct official QAT NVFP4 + DFlash-2:
+loopy pull glimmer-nvfp4 && loopy pull glimmer-dflash-nvfp4
+loopy serve glimmer-nvfp4 --ctx-size 262144 --host 0.0.0.0 --port 8000
+
+# 24 GB–96 GB GPUs (RTX 3090 / 4090 / L40S / A100 / H100 / H200) — INT4-Q4_K + DFlash-2:
+loopy pull glimmer-1.5-30b && loopy pull glimmer-dflash
+loopy serve glimmer-1.5-30b --ctx-size 262144 --host 0.0.0.0 --port 8000
 ```
 
-The script also downloads the DFlash-2 drafter, about 17.6 GB in total. `loopy` finds the drafter next to the model by its `dflash-` name and uses it by default; pass `--spec off` to decode without it. Decoding is greedy. See the [RTX 5090 benchmarks](../BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
+When the matching `dflash-Muse-Glimmer-1.5-30B-*.gguf` drafter is placed in the same models directory (or passed via `--assistant`), `loopy` loads DFlash-2 speculative tree decoding automatically (`47`-node tree on `NVFP4`, `15`-node tree on `INT4-Q4_K`). Pass `--mmproj glimmer-mmproj` (or pull `glimmer-mmproj` into the same directory) to enable the 50-layer ViT vision/video encoder. See [`README.md`](../README.md) and [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](ARCHITECTURE_AND_BENCHMARKS.md) for full `16 GB–96 GB` GPU benchmarks.
 
 ### Gemma and Qwen
 
@@ -130,17 +141,24 @@ for block in reply.content:
 
 ## Docker
 
-Use the [Compose file](../docker-compose.yml) from the repository root on a Linux host with Docker Compose and NVIDIA GPU support. The container runs as a non-root user and needs write access to the mounted model directory.
+Run the prebuilt CUDA 13.0 runtime container (`sm_80,86,89,90,120a`) directly from GitHub Container Registry (`ghcr.io/fjlmcm/glimmer-apex:latest`), or use the [Compose file](../docker-compose.yml) from the repository root on a Linux host with NVIDIA Container Toolkit:
 
 ```sh
-export LOOPY_MODEL=gemma4-26b LOOPY_PARALLEL=1
+# 1. Direct Docker / Hugging Face Jobs one-liner (auto-pulls pinned GGUFs into ./models):
 mkdir -p ./models
-docker compose build loopy
-docker compose run --rm loopy pull "$LOOPY_MODEL"
-docker compose up loopy
+docker run --gpus all -p 8000:8000 -v ./models:/models \
+  -e LOOPY_PULL_MODELS="glimmer-nvfp4,glimmer-dflash-nvfp4" \
+  ghcr.io/fjlmcm/glimmer-apex:latest \
+  serve glimmer-nvfp4 --ctx-size 262144 --host 0.0.0.0 --port 8000
+
+# 2. Docker Compose (defaults to glimmer-1.5-30b at 262,144 context on 127.0.0.1:8000):
+LOOPY_PULL_MODELS="glimmer-1.5-30b,glimmer-dflash" docker compose up glimmer-apex
+
+# 3. Fast local Docker build (~10s from SHA-256 verified GitHub Release binary, or BUILD_MODE=source for full nvcc compile):
+docker build --build-arg BUILD_MODE=prebuilt -t glimmer-apex .
 ```
 
-Compose mounts `./models` at `/models` and publishes `127.0.0.1:8080`. Set `LOOPY_HOST_MODELS_DIR` or `LOOPY_PORT` to change these. Set `LOOPY_API_KEY` before changing `LOOPY_PUBLISH_ADDR` to a network address. Without overrides, Compose serves `qwen4-35b` with eight slots and a 16,384-token context. Use `LOOPY_CTX_SIZE` for context and `LOOPY_CUDA_ARCHS` for the build targets.
+Compose mounts `./models` at `/models` and publishes `127.0.0.1:8000`. Set `LOOPY_HOST_MODELS_DIR` or `LOOPY_PORT` to change these, and set `LOOPY_API_KEY` before setting `LOOPY_PUBLISH_ADDR=0.0.0.0`. Use `LOOPY_CTX_SIZE` to adjust context size and `LOOPY_CUDA_ARCHS` (comma- or semicolon-separated, e.g. `90;120a`) when building from source.
 
 ## Troubleshooting
 

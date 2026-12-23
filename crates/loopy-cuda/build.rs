@@ -50,7 +50,7 @@ fn gencode_flags(nvcc: &Path) -> Vec<String> {
     };
     if let Ok(archs) = env::var("LOOPY_CUDA_ARCHS") {
         let mut parsed: Vec<(u32, String)> = archs
-            .split(',')
+            .split([',', ';'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .filter_map(|s| {

@@ -25,6 +25,66 @@ pub struct ModelSpec {
 
 pub const BUILTIN_MODELS: &[ModelSpec] = &[
     ModelSpec {
+        name: "glimmer-1.5-30b",
+        aliases: &["glimmer", "glimmer-1.5-30b-q4_k", "muse-glimmer-1.5-30b"],
+        filename: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        env_url_override: Some("LOOPY_GLIMMER_URL"),
+        expected_bytes: Some(15_686_273_440),
+        expected_sha256: Some("ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"),
+        description: "Meta Muse Glimmer 1.5 30B INT4-Q4_K (24GB–96GB GPUs)",
+    },
+    ModelSpec {
+        name: "glimmer-1.5-30b-dflash",
+        aliases: &["glimmer-dflash", "dflash-glimmer-q4_k"],
+        filename: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        env_url_override: Some("LOOPY_GLIMMER_DFLASH_URL"),
+        expected_bytes: Some(1_883_980_192),
+        expected_sha256: Some("f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"),
+        description: "Meta Muse Glimmer 1.5 DFlash-2 drafter INT4-Q4_K",
+    },
+    ModelSpec {
+        name: "glimmer-1.5-30b-nvfp4",
+        aliases: &["glimmer-nvfp4", "muse-glimmer-1.5-30b-nvfp4"],
+        filename: "Muse-Glimmer-1.5-30B-NVFP4.gguf",
+        url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-NVFP4.gguf",
+        env_url_override: Some("LOOPY_GLIMMER_NVFP4_URL"),
+        expected_bytes: Some(16_358_746_144),
+        expected_sha256: Some("5d663ba8062efe86452504283ce17ade96e9696582b7a2e82a712dfb21308a24"),
+        description: "Meta Muse Glimmer 1.5 30B QAT NVFP4 (Blackwell sm_120a)",
+    },
+    ModelSpec {
+        name: "glimmer-1.5-30b-dflash-nvfp4",
+        aliases: &["glimmer-dflash-nvfp4", "dflash-glimmer-nvfp4"],
+        filename: "dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf",
+        url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf",
+        env_url_override: Some("LOOPY_GLIMMER_DFLASH_NVFP4_URL"),
+        expected_bytes: Some(1_883_991_360),
+        expected_sha256: Some("65e1f9aae928b3555b774c087addcad58ec9190f06448288c18ca436d9314b31"),
+        description: "Meta Muse Glimmer 1.5 DFlash-2 drafter QAT NVFP4",
+    },
+    ModelSpec {
+        name: "glimmer-1.5-30b-iq3_m",
+        aliases: &["glimmer-iq3_m", "glimmer-16g"],
+        filename: "Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf",
+        url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf",
+        env_url_override: Some("LOOPY_GLIMMER_IQ3M_URL"),
+        expected_bytes: Some(13_354_025_248),
+        expected_sha256: Some("35f3b01dde6e168d973ce8af4b6a7495acd92c4d05eb116af53f991168e71595"),
+        description: "Meta Muse Glimmer 1.5 30B UD-IQ3_M (16GB GPUs)",
+    },
+    ModelSpec {
+        name: "glimmer-1.5-30b-mmproj",
+        aliases: &["glimmer-mmproj"],
+        filename: "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        env_url_override: Some("LOOPY_GLIMMER_MMPROJ_URL"),
+        expected_bytes: Some(1_664_293_760),
+        expected_sha256: Some("7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"),
+        description: "Meta Muse Glimmer 1.5 50-layer ViT projector INT4",
+    },
+    ModelSpec {
         name: "qwen4-35b",
         aliases: &["qwen4", "qwen4-35b-a3b", "qwen4-35b-q4_k_m"],
         filename: "Qwen4-35B-A3B-Q4_K_M.gguf",
@@ -899,6 +959,14 @@ mod tests {
         let gemma = parse_pull_source("gemma4-26b", Some("custom.gguf")).unwrap();
         assert_eq!(gemma.filename, "custom.gguf");
         assert!(gemma.url.contains("gemma-4-26B_q4_0-it.gguf"));
+
+        let glimmer = parse_pull_source("glimmer", None).unwrap();
+        assert_eq!(glimmer.canonical_name.as_deref(), Some("glimmer-1.5-30b"));
+        assert_eq!(glimmer.filename, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+
+        let nvfp4 = parse_pull_source("glimmer-nvfp4", None).unwrap();
+        assert_eq!(nvfp4.canonical_name.as_deref(), Some("glimmer-1.5-30b-nvfp4"));
+        assert_eq!(nvfp4.filename, "Muse-Glimmer-1.5-30B-NVFP4.gguf");
     }
 
     #[test]

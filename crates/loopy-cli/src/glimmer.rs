@@ -25,7 +25,9 @@ pub const GLIMMER_CUDA_ONLY_MSG: &str =
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn resolve_drafter(model: &Path, assistant: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = assistant {
-        return Some(p.to_path_buf());
+        return crate::models::resolve_model_arg(p)
+            .ok()
+            .or_else(|| Some(p.to_path_buf()));
     }
     #[cfg(not(target_os = "macos"))]
     if loopy_cuda::CudaDevice::new(0)
