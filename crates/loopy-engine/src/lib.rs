@@ -1,5 +1,6 @@
 pub mod error;
 pub mod glimmer_mm;
+pub mod glimmer_spec;
 pub mod profiler;
 pub mod qwen4_spec_policy;
 pub mod speculative;

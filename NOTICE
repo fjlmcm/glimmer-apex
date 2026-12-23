@@ -26,5 +26,16 @@ See LICENSE-MIT and LICENSE-APACHE for full license texts.
    - Orthogonal Refusal-Direction Control Vectors (`alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction`
      and `alesha-pro/Strata`) — Apache-2.0.
 
+3. Speculative Tree & Drafter Shortlist Architectural Inspiration — `muse-glimmer-photon-5090`
+   - Repository: https://github.com/Koki-dec/muse-glimmer-photon-5090
+   - License: MIT
+   - Copyright (c) 2026 Koki-dec
+   - Architectural ideas adapted and custom-rewritten in `glimmer-apex v0.5.0` with zero-atomic
+     `temperature=0` bit-determinism and lossless `1M` paged KV preservation:
+     * Multi-node GQA-16 Tensor-Core speculative tree FlashAttention-2 with deterministic Split-KV merge;
+     * Lossless GPU-repacked `131,072`-token DFlash-2 shortlist LM head (`-35.1%` drafter head compute);
+     * Format-aware `47`-node (`NVFP4`) / `15`-node (`G256`) speculative tree scheduling, fast root
+       n-gram lookup bypass/grafting, and SWA prefill skip for long prompts.
+
    Note: This repository distributes engine source code, benchmarks, and build scripts only.
    No model weights are bundled.

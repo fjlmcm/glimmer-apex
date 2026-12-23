@@ -63,11 +63,14 @@ __device__ __forceinline__ void loopy_pdl_trigger() {
 // loads and pre-wait loads that do not name a weight, and exits 1 if there are any.
 // Data written by other CTAs of the same kernel (the fused router's last-CTA pattern) still
 // needs __ldcg after a fence.
-// loopy_ld_weak is asm volatile like the CUDA __ldca and __ldcg intrinsics, so it stays after the
-// griddepcontrol.wait asm.
+// loopy_ld_weak, loopy_ld_ca, and loopy_ld_cg all use asm volatile so nvcc/cicc never
+// speculatively hoists an activation load above griddepcontrol.wait or a null-pointer guard
+// (note: <cuda_fp16.hpp>'s __ldca/__ldcg overloads for __half/__half2 are non-volatile intrinsics).
 template <typename T>
 __device__ __forceinline__ T loopy_ld_weak(const T* p) {
-    static_assert(sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16, "size");
+    static_assert(
+        sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16,
+        "size");
     T v;
     if constexpr (sizeof(T) == 16) {
         uint32_t w[4];
@@ -82,10 +85,79 @@ __device__ __forceinline__ T loopy_ld_weak(const T* p) {
         uint32_t w;
         asm volatile("ld.global.b32 %0, [%1];" : "=r"(w) : "l"(p));
         __builtin_memcpy(&v, &w, 4);
-    } else {
+    } else if constexpr (sizeof(T) == 2) {
         uint16_t w;
         asm volatile("ld.global.b16 %0, [%1];" : "=h"(w) : "l"(p));
         __builtin_memcpy(&v, &w, 2);
+    } else {
+        uint32_t w;
+        asm volatile("ld.global.u8 %0, [%1];" : "=r"(w) : "l"(p));
+        const uint8_t b = static_cast<uint8_t>(w);
+        __builtin_memcpy(&v, &b, 1);
+    }
+    return v;
+}
+
+template <typename T>
+__device__ __forceinline__ T loopy_ld_ca(const T* p) {
+    static_assert(
+        sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16,
+        "size");
+    T v;
+    if constexpr (sizeof(T) == 16) {
+        uint32_t w[4];
+        asm volatile("ld.global.ca.v4.b32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
+        __builtin_memcpy(&v, w, 16);
+    } else if constexpr (sizeof(T) == 8) {
+        uint64_t w;
+        asm volatile("ld.global.ca.b64 %0, [%1];" : "=l"(w) : "l"(p));
+        __builtin_memcpy(&v, &w, 8);
+    } else if constexpr (sizeof(T) == 4) {
+        uint32_t w;
+        asm volatile("ld.global.ca.b32 %0, [%1];" : "=r"(w) : "l"(p));
+        __builtin_memcpy(&v, &w, 4);
+    } else if constexpr (sizeof(T) == 2) {
+        uint16_t w;
+        asm volatile("ld.global.ca.b16 %0, [%1];" : "=h"(w) : "l"(p));
+        __builtin_memcpy(&v, &w, 2);
+    } else {
+        uint32_t w;
+        asm volatile("ld.global.ca.u8 %0, [%1];" : "=r"(w) : "l"(p));
+        const uint8_t b = static_cast<uint8_t>(w);
+        __builtin_memcpy(&v, &b, 1);
+    }
+    return v;
+}
+
+template <typename T>
+__device__ __forceinline__ T loopy_ld_cg(const T* p) {
+    static_assert(
+        sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16,
+        "size");
+    T v;
+    if constexpr (sizeof(T) == 16) {
+        uint32_t w[4];
+        asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
+        __builtin_memcpy(&v, w, 16);
+    } else if constexpr (sizeof(T) == 8) {
+        uint64_t w;
+        asm volatile("ld.global.cg.b64 %0, [%1];" : "=l"(w) : "l"(p));
+        __builtin_memcpy(&v, &w, 8);
+    } else if constexpr (sizeof(T) == 4) {
+        uint32_t w;
+        asm volatile("ld.global.cg.b32 %0, [%1];" : "=r"(w) : "l"(p));
+        __builtin_memcpy(&v, &w, 4);
+    } else if constexpr (sizeof(T) == 2) {
+        uint16_t w;
+        asm volatile("ld.global.cg.b16 %0, [%1];" : "=h"(w) : "l"(p));
+        __builtin_memcpy(&v, &w, 2);
+    } else {
+        uint32_t w;
+        asm volatile("ld.global.cg.u8 %0, [%1];" : "=r"(w) : "l"(p));
+        const uint8_t b = static_cast<uint8_t>(w);
+        __builtin_memcpy(&v, &b, 1);
     }
     return v;
 }
@@ -93,11 +165,11 @@ __device__ __forceinline__ T loopy_ld_weak(const T* p) {
 template <typename T>
 __device__ __forceinline__ T loopy_ld_act(const T* p) {
 #if defined(LOOPY_PDL_ACT_CG)
-    return __ldcg(p);
+    return loopy_ld_cg(p);
 #elif defined(LOOPY_PDL_ACT_WEAK)
     return loopy_ld_weak(p);
 #else
-    return __ldca(p);
+    return loopy_ld_ca(p);
 #endif
 }
 

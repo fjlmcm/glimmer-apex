@@ -1068,7 +1068,7 @@ int32_t loopy_glm_vis_create(const GlmVisDesc* desc, const uint8_t* layer_is_ful
     for (uint32_t i = 0; i < d.n_layers; ++i) {
         c->layers[i].is_full = layer_is_full[i] != 0;
     }
-    const cudaError_t e = cudaStreamCreate(&c->stream);
+    const cudaError_t e = cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) {
         delete c;
         return e;

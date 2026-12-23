@@ -1243,4 +1243,104 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn nvfp4_shortlist_repack_formula_matches_direct_pack() {
+        let (full_rows, cols) = (64usize, 512usize);
+        let n_groups = cols / GROUP_COLS;
+        let blocks_per_row = cols / 64;
+        let row_bytes = blocks_per_row * NVFP4_BLOCK_BYTES;
+        let mut st = 0x5090_120Au64;
+        let mut raw_rows: Vec<(Vec<u8>, f32)> = Vec::with_capacity(full_rows);
+        for r in 0..full_rows {
+            let mut row = vec![0u8; row_bytes];
+            for b in &mut row {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (st >> 33) as u8;
+            }
+            let gscale = 0.25f32 + (r as f32) * 0.03125f32;
+            raw_rows.push((row, gscale));
+        }
+
+        let full_parts: Vec<Nvfp4Part<'_>> = raw_rows
+            .iter()
+            .map(|(raw, gs)| Nvfp4Part {
+                raw: raw.as_slice(),
+                rows: 1,
+                global_scale: *gs,
+            })
+            .collect();
+        let full_tiles = pack_nvfp4_tiles(&full_parts, cols).unwrap();
+
+        // Pick 32 sorted rows mixing odd/even `src_grp` and `src_half` (`0` vs `1`) across all 4 source tiles.
+        let row_map: Vec<u32> = vec![
+            0, 1, 3, 7, 8, 9, 12, 15,
+            16, 18, 21, 23, 24, 27, 30, 31,
+            33, 35, 36, 39, 40, 42, 45, 47,
+            48, 50, 52, 55, 57, 59, 61, 63,
+        ];
+        assert_eq!(row_map.len(), 32);
+        let sub_parts: Vec<Nvfp4Part<'_>> = row_map
+            .iter()
+            .map(|&idx| {
+                let (ref raw, gs) = raw_rows[idx as usize];
+                Nvfp4Part {
+                    raw: raw.as_slice(),
+                    rows: 1,
+                    global_scale: gs,
+                }
+            })
+            .collect();
+        let want_tiles = pack_nvfp4_tiles(&sub_parts, cols).unwrap();
+
+        // Simulate `glm_repack_head_shortlist_kernel` (`GLM_WMODE_NVFP4`) across `grid(n_rt=2, n_groups=2)` and `block(256)`.
+        let dst_n_rt = row_map.len() / TILE_ROWS;
+        let mut got_tiles = vec![0u8; dst_n_rt * n_groups * GLM_NVFP4_TILE_BYTES];
+        let read_u32 = |buf: &[u8], word_idx: usize| -> u32 {
+            let off = word_idx * 4;
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        let write_u32 = |buf: &mut [u8], word_idx: usize, val: u32| {
+            let off = word_idx * 4;
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        for dst_rt in 0..dst_n_rt {
+            for g in 0..n_groups {
+                for tid in 0..256usize {
+                    let dst_rr = tid >> 4;
+                    let sub = tid & 15;
+                    let full_row = row_map[dst_rt * 16 + dst_rr] as usize;
+                    let src_rt = full_row >> 4;
+                    let src_rr = full_row & 15;
+                    let src_grp = src_rr & 7;
+                    let src_half = src_rr >> 3;
+                    let dst_grp = dst_rr & 7;
+                    let dst_half = dst_rr >> 3;
+
+                    let st_off = (src_rt * n_groups + g) * GLM_NVFP4_TILE_BYTES;
+                    let dt_off = (dst_rt * n_groups + g) * GLM_NVFP4_TILE_BYTES;
+                    let st_slice = &full_tiles[st_off..st_off + GLM_NVFP4_TILE_BYTES];
+                    let dt_slice = &mut got_tiles[dt_off..dt_off + GLM_NVFP4_TILE_BYTES];
+
+                    let tig = sub >> 2;
+                    let m = sub & 3;
+                    let s_base = ((src_grp * 4 + tig) * 4 + m) * 4 + src_half;
+                    let d_base = ((dst_grp * 4 + tig) * 4 + m) * 4 + dst_half;
+                    write_u32(dt_slice, d_base, read_u32(st_slice, s_base));
+                    write_u32(dt_slice, d_base + 2, read_u32(st_slice, s_base + 2));
+                    if sub < 4 {
+                        let s_sf = 512 + (src_grp * 2 + src_half) * 4 + sub;
+                        let d_sf = 512 + (dst_grp * 2 + dst_half) * 4 + sub;
+                        write_u32(dt_slice, d_sf, read_u32(st_slice, s_sf));
+                    }
+                    if sub == 0 {
+                        let s_gs = 576 + src_grp * 2 + src_half;
+                        let d_gs = 576 + dst_grp * 2 + dst_half;
+                        write_u32(dt_slice, d_gs, read_u32(st_slice, s_gs));
+                    }
+                }
+            }
+        }
+        assert_eq!(got_tiles, want_tiles);
+    }
 }

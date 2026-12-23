@@ -1,18 +1,22 @@
-# Glimmer-Apex (`v0.4.0`)
+# Glimmer-Apex (`v0.5.0`)
 
-**One CUDA + Rust Engine, Two Extreme Weapons for Meta Muse Glimmer 1.5 (30B): `1M` Context on 24G/32G (`128K–487K` on 16G!), `7,198 tok/s` QAT `NVFP4` & Native Video Understanding (`POST /v1/chat/completions`) + `206,971 decisions/hour` (`53 ms`) & `10,288 videos/hour` Flash-Frame Moderation (`POST /v1/decide`)**
+**One Custom-Rewritten CUDA + Rust Engine, Two Extreme Weapons for Meta Muse Glimmer 1.5 (30B): `1M` Context on 24G/32G (`128K–487K` on 16G!), `8,241–8,706 tok/s` QAT `NVFP4` Prefill, `538 tok/s` Mean (`314 tok/s` Rust · `502 tok/s` Math · `1,392 tok/s` Refactor) `100%`-Deterministic Speculative Decode & Native Video (`POST /v1/chat/completions`) + `545,040 decisions/hour` (`151.4/s`) & `10,288 videos/hour` Flash-Frame Moderation (`POST /v1/decide`)**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-f59e0b.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-206%2C971%2Fh%20Text%20%C2%B7%2010%2C288%2Fh%20Video-10b981.svg)](#whats-new-in-v040)
+[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-545%2C040%2Fh%20Text%20%C2%B7%2010%2C288%2Fh%20Video-10b981.svg)](#whats-new-in-v050--v040)
 
 **English** | [简体中文](README_zh.md) | [日本語](README_ja.md)
 
 **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference and native decision engine built to push **Meta Muse Glimmer 1.5 (30B)** to its hardware roofline across **16 GB entry cards**, consumer workstations, modded-homelab, multi-GPU, and data-center NVIDIA GPUs (**16 GB RTX A4000 / 4060 Ti 16G / 4080 16G / 5060 Ti 16G · RTX 3090 / RTX 4090 24G · 2× RTX 4090 TP=2 · Modded RTX 4090 & 4090D 48G · RTX 5090 · L4 · A100 · H100 · RTX PRO 6000 Blackwell**), deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy).
 
-### What's New in `v0.4.0` (All 5 Breakthroughs Real-Hardware Verified)
+### What's New in `v0.5.0` & `v0.4.0` (All Breakthroughs Real-Hardware Verified)
+
+0. **`v0.5.0` — 96-CTA Multi-Node GQA-16 Tree FlashAttention-2 (Zero Atomics), Lossless `131K` GPU-Repacked Drafter Shortlist Head & `+32%–43%` Faster `100%`-Deterministic `NVFP4` Speculative Decode**:
+   - **Multi-Node GQA-16 Tree FlashAttention-2 + CUDA-Graph-Invariant 8-Way Split-KV (`glm_tree_attn_flash_kernel` + `glm_tree_flash_merge_kernel`)**: Shares 16-key K/V tiles across `16` speculative tree nodes × `8` GQA heads (`16×–48×` lower KV DRAM traffic, `FP16`/`FP8`/`NF4_64` Paged Global KV + SWA Ring + `64-bit anc_mask`) with **zero `atomicAdd`/`atomicMax`**, verified **`30/30 = 100.0%` cold uncached `temperature=0` bit-identical** on physical **RTX 5090** (`394.9–508.4 tok/s` median).
+   - **Lossless GPU-Repacked `131,072`-Token DFlash-2 Shortlist LM Head (`-35.1%` Drafter Head Compute) + Format-Aware `47`/`15`-Node Tree + Fast Root Lookup**: Repacks `131,072 / 202,048` multilingual/code/BPE tokens directly on GPU while target verification checks all `202,048` tokens (`100%` lossless), lifting same-GPU **RTX 5090** `NVFP4` single-stream HTTP decode by **`+31.8%` to `+43.3%`** across generative tasks (**`234.0 tok/s` English prose `+35.7%`**, **`314.0 tok/s` Rust coding `+35.4%`**, **`284.9 tok/s` Python `+31.8%`**, **`502.1 tok/s` CJK/EN math `+43.3%`**, **`1,392.0 tok/s` refactoring**, **`538.1 tok/s` 6-prompt mean**), `INT4-Q4_K` 6-prompt CLI mean to **`277.9 tok/s`** (`rust_code` **`+9.3%`**), `NVFP4` `pp512` prefill to **`8,241.4 tok/s` (peak `8,705.9 tok/s`)**, `NVFP4` `C=64` batching to **`1,781.3–1,813.5 tok/s` (`+17%–19%`)**, `/v1/decide` `C=32` to **`151.4 decisions/s` (`545,040/h`)**, and `1M + ViT + Drafter` VRAM down to **`26.75 GiB`**!
 
 1. **Native Video Temporal Pipeline (`video_url` MP4/MOV/WebM/GIF + `video_frames`) + BF16 Tensor-Core FlashAttention-2 ViT**:
    - Online-softmax BF16 MMA FlashAttention-2 (`vis_attn_flash96_bf16_kernel`) + cross-request ViT batch coalescing cut **RTX 5090** image TTFT by **`2.30×`** (`254.3 ms → 110.5 ms`) and 6s 3-scene H.264 MP4 video TTFT by **`2.25×`** (`1,031.1 ms → 459.2 ms`, `100%` chronological recall).
@@ -98,7 +102,7 @@ All **8 Verified** hardware configurations below (`16 GB` to `96 GB` across Ampe
 
 | GPU Configuration | Arch (`SM`) | VRAM / TDP | Status | Low-Concurrency (`tok/s`)<br>*`C=1` Lookup \| `C=1` Code \| `C=4` MultiSpec* | Peak Batch (`tok/s`)<br>*Chat `t=0.0` / `t=0.7` · `/v1/decide`* | Physical KV Pool<br>*Multimodal ViT-50 ON* | Max Physical KV Pool<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ Verified** | **`534.7`** \| **`339.4`** (`18.7ms`) \| **`555.0`** (`926.8` ref) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**`7,197.6` QAT NVFP4 pp512 · `10,288 vid/h`** | **`1,048,576` (`1M`, 64s)**<br>*(`29.26 GiB` / `30.2G`)* | **`1,048,576+` (`1M+` + Host Tier-2)** |
+| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ Verified** | **`1,392.0`** \| **`314.0`** (`502.1` math) \| **`555.0`** (`926.8` ref) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**`8,241.4` QAT NVFP4 pp512 · `151.4 dec/s` · `10,288 vid/h`** | **`1,048,576` (`1M`, `26.75 GiB` C1)**<br>*(`29.26 GiB` @ 64s)* | **`1,048,576+` (`1M+` + Host Tier-2)** |
 | **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **✅ Verified** | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16s MultiSpec* | **`1,815.9`** / **`1,706.2`** (`C=64` v0.1)<br>*(v0.4 QAT `NVFP4` + Video `/v1/decide`)* | **`1,048,576` (`1M`, 96s)** | **`~10M – 18M+` (`--mega-pool`)** |
 | **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **✅ Verified** | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16s MultiSpec* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 dec/s` (`206,971/h`!)** | **`3,399,424` (`3.40M` Hybrid)**<br>**`3,750,400` (`3.75M` FP8)** | **`7,059,712` (`706万` ViT+NF4!)** |
 | **2× RTX 4090 (`--tp 2`)** | `sm_89` ×2 | `2×24 GB` (`SYS`) | **✅ Verified** | **`280.4`** \| **`206.2`** (`+22.6%`) \| **`309.6`** (`467.8` C8) | **`987.8`** / **`958.5`** (`C=64`)<br>*(`+61.5%` / `+67.2%` vs 1×4090)* | **`1,048,576` (`1M` FP8, 64s)** | **`~2.5M+` (`--mega-pool` FP8)** |
@@ -187,4 +191,4 @@ python3 benchmarks/stress_concurrency.py
 ## Acknowledgments & License
 
 - **License**: Dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** at your option (see [`NOTICE`](NOTICE) and [`CHANGELOG.md`](CHANGELOG.md)).
-- **Credits**: Built upon [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy) (MIT / Apache-2.0); model architecture and quantized checkpoints by Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0); orthogonal control-vector methodology inspired by [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) (Apache-2.0). No model weights are bundled in this repository.
+- **Credits**: Built upon [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy) (MIT / Apache-2.0); model architecture and quantized checkpoints by Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0); orthogonal control-vector methodology inspired by [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) (Apache-2.0); multi-node speculative tree attention and drafter shortlist architectural ideas inspired by [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090) (MIT). No model weights are bundled in this repository.

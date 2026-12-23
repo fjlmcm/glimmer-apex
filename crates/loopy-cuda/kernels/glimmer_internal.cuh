@@ -13,6 +13,14 @@ struct GlmFa2Tile {
     uint32_t n_valid;
 };
 
+struct GlmTree {
+    uint32_t n_keep;                          // commit: tokens of the accepted path
+    uint32_t keep[GLM_TREE_DEPTH];            // commit: their pass indices, root first
+    uint8_t depth[GLM_MAX_TREE];
+    uint8_t anc[GLM_MAX_TREE][GLM_TREE_DEPTH];// anc[t][j]: the depth-j token on t's path
+    uint64_t anc_mask[GLM_MAX_TREE];          // bit u == 1 iff node u is on t's root-to-t path
+};
+
 constexpr uint32_t GLM_MAX_FA2_TILES = GLM_MAX_SLOTS + (GLM_MAX_TOK / 16u);
 
 struct GlmStep {
@@ -163,6 +171,19 @@ __device__ __forceinline__ unsigned long long unpack_nf4x4_v(uint32_t w32, bool 
     return static_cast<unsigned long long>(u01) | (static_cast<unsigned long long>(u23) << 32);
 }
 
+// Zeroes FP16 V-fragment lanes at key offsets >= `rem` (`0 <= rem < 16`) inside a 16-key V tile
+// so Tensor Core `mma.m16n8k16` never sees stale future KV exponents multiplied by `0.0`.
+__device__ __forceinline__ unsigned long long glm_mask_vtile_u64(
+    unsigned long long v64, uint32_t tk, uint32_t rem
+) {
+    unsigned long long m = 0ull;
+    if (2u * tk < rem)      m |= 0x000000000000FFFFull;
+    if (2u * tk + 1u < rem) m |= 0x00000000FFFF0000ull;
+    if (8u + 2u * tk < rem) m |= 0x0000FFFF00000000ull;
+    if (9u + 2u * tk < rem) m |= 0xFFFF000000000000ull;
+    return v64 & m;
+}
+
 __device__ __forceinline__ uint32_t glm_resolve_phys_tile(
     const uint32_t* page_table, uint32_t max_pages, uint32_t ring_tiles, uint32_t slot, uint32_t lt
 ) {
@@ -266,12 +287,111 @@ struct GlmNvfp4GemmArgs {
     uint32_t native_nvfp4; // 1 = tiles are GLM_WMODE_NVFP4 (2368 B/tile), 0 = GLM_WMODE_G256
 };
 
+// Fast multi-node GQA-16 Tensor-Core Tree FlashAttention-2 / Flash-Decoding arguments (glimmer_fast.cu).
+struct GlmFastTreeAttnArgs {
+    const GlmStep* st;
+    const GlmTree* tree;
+    const float* y;
+    const float* q_norm;
+    const float* freq;
+    const __half* kv_k;
+    const __half* kv_v;
+    const uint8_t* kv_k8;
+    const uint8_t* kv_v8;
+    const uint8_t* kv_k4;
+    const uint8_t* kv_v4;
+    const __half* kv_ks;
+    const __half* kv_vs;
+    const __half* node_k;
+    const __half* node_v;
+    const uint32_t* page_table;
+    uint32_t max_pages;
+    uint32_t ring_tiles;
+    float* part;           // used when n_split > 1
+    float* out;
+    uint64_t y_seg_stride;
+    uint32_t y_seg;
+    uint32_t y_stride;
+    uint32_t q_off;
+    uint32_t gate_off;
+    uint32_t n_tok;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t neox;
+    uint32_t n_split;      // 1 = single-launch direct gated output; >1 = Flash-Decoding split-KV + deterministic merge
+    float eps;
+    float kq_scale;
+};
+
+// Register-direct fused per-token vector ops + Blackwell sm_120a NVFP4 quantizer (glimmer_fast.cu).
+struct GlmFastVecNvfp4Args {
+    const float* res;
+    const float* raw;
+    const float* post_gamma;
+    const float* gamma;
+    const float* cvec;
+    const float* conv_dyn;
+    const float* conv_base;
+    float* x_out;
+    float* tap_out;
+    float* h_out;
+    uint2* q1;
+    uint2* q2;
+    uint32_t* sf1;
+    uint32_t* sf2;
+    float* gscale;
+    float* usum;
+    uint64_t raw_seg_stride;
+    uint32_t raw_seg;
+    uint32_t raw_stride;
+    uint32_t k;
+    uint32_t n_groups;
+    uint32_t group_stride;
+    uint32_t mode;         // 0 = residual/postnorm/prenorm, 1 = SwiGLU
+    uint32_t tap_stride;
+    uint32_t conv_kernel;
+    uint32_t conv_groups;
+    uint32_t conv_gs;
+    uint32_t conv_side;
+    uint32_t conv_block;
+    uint32_t two_term;
+    float eps;
+    float post_eps;
+    float cvec_scale;
+};
+
+// Fused paired Gate+Up Blackwell sm_120a mxf4nvf4 GEMM + inline register SwiGLU (glimmer_fast.cu).
+struct GlmNvfp4SwigluArgs {
+    const uint8_t* gu_tiles; // [2 * n_ff_rt][n_groups] tiles (first half Gate, second half Up)
+    const uint2* q1;
+    const uint2* q2;
+    const uint32_t* sf1;
+    const uint32_t* sf2;
+    const float* gscale;
+    const float* usum;
+    float* out;              // [n_tok][ff_dim]
+    uint32_t n_ff_rt;        // ff_dim / 16
+    uint32_t n_groups;       // d / 256
+    uint32_t group_stride;
+    uint32_t n_tok;
+    uint32_t ff_dim;
+    uint32_t two_term_w;
+    uint32_t two_term_a;
+    uint32_t native_nvfp4;
+};
+
 bool glm_fast_sm120a_available();
 cudaError_t glm_fast_init_kernels();
 cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const GlmFastPrefillAttnArgs& a);
+cudaError_t glm_launch_fast_tree_attn(cudaStream_t stream, bool pdl, const GlmFastTreeAttnArgs& a);
 cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
 cudaError_t glm_launch_nvfp4_quant(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
+cudaError_t glm_launch_fast_quant_only_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
+cudaError_t glm_launch_fast_vec_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmFastVecNvfp4Args& a);
 cudaError_t glm_launch_nvfp4_gemm(cudaStream_t stream, bool pdl, const GlmNvfp4GemmArgs& a);
+cudaError_t glm_launch_nvfp4_swiglu(cudaStream_t stream, bool pdl, const GlmNvfp4SwigluArgs& a);
 cudaError_t glm_launch_tp2_publish(
     cudaStream_t stream, const float* raw, float* my_comm, uint64_t seg_stride, uint32_t n_seg,
     uint32_t total_floats

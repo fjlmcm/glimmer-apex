@@ -1,18 +1,22 @@
-# Glimmer-Apex (`v0.4.0`)
+# Glimmer-Apex (`v0.5.0`)
 
-**単一 カスタム再構築（リライト）CUDA + Rust エンジンで2つの極限モードを実現（Meta Muse Glimmer 1.5 30B 対応）：24G/32G フル `1M` コンテキスト（16G GPU でも `128K–487K` 解放！）、`7,198 tok/s` 公式 QAT `NVFP4` ＆ネイティブ動画理解（`POST /v1/chat/completions`） ＋ 毎時 `206,971` 件（`53 ms`）画像・テキスト審査＆毎時 `10,288` 本のフラッシュフレーム動画審査（`POST /v1/decide`）**
+**単一 カスタム再構築（リライト）CUDA + Rust エンジンで2つの極限モードを実現（Meta Muse Glimmer 1.5 30B 対応）：24G/32G フル `1M` コンテキスト（16G GPU でも `128K–487K` 解放！）、`8,241–8,706 tok/s` 公式 QAT `NVFP4` プレフィル、単一ストリーム平均 `538 tok/s`（Rust `314 tok/s`・数学 `502 tok/s`・改修 `1,392 tok/s`）`100%` 決定的投機デコード＆ネイティブ動画理解（`POST /v1/chat/completions`） ＋ 毎時 `545,040` 件（`151.4 件/秒`）高速判定＆毎時 `10,288` 本のフラッシュフレーム動画審査（`POST /v1/decide`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-f59e0b.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-206%2C971%2Fh%20Text%20%C2%B7%2010%2C288%2Fh%20Video-10b981.svg)](#v040-の5大実機検証アップデート)
+[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-545%2C040%2Fh%20Text%20%C2%B7%2010%2C288%2Fh%20Video-10b981.svg)](#v050--v040-の実機検証アップデート)
 
 [English](README.md) | [简体中文](README_zh.md) | **日本語**
 
 **`glimmer-apex`** は、Python / PyTorch 依存を一切排除し、**16 GB 普及帯 GPU** からハイエンド・データセンター NVIDIA GPU まで **Meta Muse Glimmer 1.5 (30B)** の性能をハードウェア限界（Roofline）まで引き出すために設計された **カスタム再構築（リライト）CUDA + Rust ハイパフォーマンス推論＆意思決定エンジン**です（[`loopy`](https://github.com/itsthecsguy/loopy) をベースに大幅リファクタリング・拡張）。
 
-### `v0.4.0` の5大実機検証アップデート
+### `v0.5.0` & `v0.4.0` の実機検証アップデート
+
+0. **`v0.5.0` — 96-CTA マルチノード GQA-16 投機ツリー FlashAttention-2（アトミック演算ゼロ）、ロスレス `131K` GPU 再パック Drafter Shortlist Head ＆ `+32%–43%` 決定的 `NVFP4` 高速化**：
+   - `glm_tree_attn_flash_kernel` ＋ CUDA Graph 位置不変 8分割 Split-KV（`glm_tree_flash_merge_kernel`）により、**アトミック演算ゼロで `30/30 = 100.0%`（`temperature=0` 非キャッシュ完全一致）** を物理 **RTX 5090** で実証。
+   - GPU 再パック `131,072` トークン DFlash-2 Shortlist LM Head（ドラフタヘッド演算 `-35.1%`、ターゲット検証は全 `202,048` 語彙で 100% ロスレス）＋形式別 `47`/`15` ノード自動ツリーにより、同一 **RTX 5090** 上で `NVFP4` HTTP 単一ストリーム生成を **`+31.8%〜+43.3%` 高速化**（英文 **`234.0 tok/s` `+35.7%`**、Rust **`314.0 tok/s` `+35.4%`**、Python **`284.9 tok/s` `+31.8%`**、日英中数学 **`502.1 tok/s` `+43.3%`**、コード改修 **`1,392.0 tok/s`**、6タスク平均 **`538.1 tok/s`**）、`INT4-Q4_K` 平均 **`277.9 tok/s`**、`NVFP4` `pp512` **`8,241.4 tok/s`（ピーク `8,705.9 tok/s`）**、`/v1/decide` `C=32` **`151.4 件/秒`（`54.5万件/時`）**、`1M + ViT + Drafter` VRAM **`26.75 GiB`** を達成。
 
 1. **ネイティブ動画時系列理解（`video_url` MP4/MOV/WebM/GIF + `video_frames`）＋ BF16 Tensor-Core FlashAttention-2 ViT**：**RTX 5090** で画像 TTFT **`2.30倍` 高速化**（`110.5 ms`）、H.264 MP4 動画 TTFT **`2.25倍` 高速化**（`459.2 ms`）。さらに `POST /v1/decide` による **`0-Decode` 1秒フラッシュフレーム動画審査**で **`8/8 = 100.0%` 検知・`10,288 本/時`（単機 約 `24.7万本/日`、`2.61倍` 高速化）** を達成。
 2. **公式ロスレス QAT `NVFP4.gguf` の Blackwell `sm_120a` `mxf4nvf4` 直結実行**：再量子化劣化ゼロで **RTX 5090** `pp512` **`7,197.6 tok/s`（`+19.0%`）**、`/v1/decide` **`94.0 件/秒`（`33.8万件/時`、`+14.8%`）** を達成。
@@ -101,4 +105,4 @@ python3 benchmarks/stress_concurrency.py
 
 ## 謝辞・ライセンス
 
-- **ライセンス**：**[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** デュアルライセンス（[`NOTICE`](NOTICE) および [`CHANGELOG.md`](CHANGELOG.md) 参照）。基盤エンジン [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)、モデル重み Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)、直交制御ベクトル [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)。モデルの重みファイルは同梱していません。
+- **ライセンス**：**[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** デュアルライセンス（[`NOTICE`](NOTICE) および [`CHANGELOG.md`](CHANGELOG.md) 参照）。基盤エンジン [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)、モデル重み Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)、直交制御ベクトル [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)、投機ツリー注意機構・Shortlist 着想参照 [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090)（MIT）。モデルの重みファイルは同梱していません。

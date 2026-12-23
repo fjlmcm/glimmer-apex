@@ -28,7 +28,7 @@ use loopy_engine::{
 #[cfg(not(target_os = "macos"))]
 use loopy_gguf::DFlash2Config;
 use loopy_gguf::{
-    format_gemma4_chat, format_glimmer_chat, format_inkling2_chat, format_qwen4_chat_with_options,
+    format_gemma4_chat, format_inkling2_chat, format_qwen4_chat_with_options,
     ChatFormatOptions,
     ChatMessage, GgufFile, Tokenizer,
 };
@@ -305,7 +305,20 @@ pub fn format_chat_for_arch(
         ModelArch::Gemma4 => format_gemma4_chat(messages, opts),
         ModelArch::Qwen4 => format_qwen4_chat_with_options(messages, opts),
         ModelArch::Inkling2 => format_inkling2_chat(messages, opts),
-        ModelArch::Glimmer => format_glimmer_chat(messages, opts),
+        ModelArch::Glimmer => {
+            let strength = if opts.enable_thinking {
+                crate::glimmer::reasoning_strength_from_env()
+            } else {
+                std::env::var("LOOPY_GLIMMER_REASONING")
+                    .ok()
+                    .and_then(|v| {
+                        loopy_gguf::glimmer_reasoning_strength(&v)
+                            .or_else(|| v.trim().parse().ok())
+                    })
+                    .unwrap_or(8)
+            };
+            loopy_gguf::format_glimmer_chat_with(messages, opts, strength, None)
+        }
     }
 }
 

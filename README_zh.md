@@ -1,18 +1,22 @@
-# Glimmer-Apex (`v0.4.0`)
+# Glimmer-Apex (`v0.5.0`)
 
-**同一个深度重写 CUDA + Rust 引擎，面向 Meta Muse Glimmer 1.5 (30B) 的两大极致武器：单卡 24G/32G 满血 `1M` 上下文（16G 卡解锁 `128K–487K`！）、`7,198 tok/s` 官方 QAT `NVFP4` 与原生视频理解（`POST /v1/chat/completions`） + 单卡每小时 `206,971` 次（`53 ms`）图文审核与每小时 `10,288` 条视频闪帧风控（`POST /v1/decide`）**
+**同一个深度重写 CUDA + Rust 引擎，面向 Meta Muse Glimmer 1.5 (30B) 的两大极致武器：单卡 24G/32G 满血 `1M` 上下文（16G 卡解锁 `128K–487K`！）、`8,241–8,706 tok/s` 官方 QAT `NVFP4` 预填充、单流 `538 tok/s` 均值（Rust 编程 `314 tok/s` · 多语数学 `502 tok/s` · 重构 `1,392 tok/s`）`100%` 确定性投机解码与原生视频理解（`POST /v1/chat/completions`） + 单卡每小时 `54.5 万` 次（`151.4 次/秒`）快速决策与每小时 `10,288` 条视频闪帧风控（`POST /v1/decide`）**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-f59e0b.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-f59e0b.svg)](CHANGELOG.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
 [![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
-[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-206%2C971%2Fh%20%E5%9B%BE%E6%96%87%20%C2%B7%2010%2C288%2Fh%20%E8%A7%86%E9%A2%91-10b981.svg)](#v040-五大真机实测升级亮点)
+[![Decision & Video](https://img.shields.io/badge/Decision%20%26%20Video-545%2C040%2Fh%20%E5%9B%BE%E6%96%87%20%C2%B7%2010%2C288%2Fh%20%E8%A7%86%E9%A2%91-10b981.svg)](#v050--v040-核心真机实测升级亮点)
 
 [English](README.md) | **简体中文** | [日本語](README_ja.md)
 
 **`glimmer-apex`** 是专为压榨 **Meta Muse Glimmer 1.5 (30B)** 在 **16 GB 主流显卡**、消费级单卡/双卡、双面颗粒魔改卡与数据中心 NVIDIA GPU（**16G RTX A4000 / 4060 Ti 16G / 4080 16G / 5060 Ti 16G · RTX 3090 / RTX 4090 24G · 2× RTX 4090 TP=2 · 魔改 RTX 4090 & 4090D 48G · RTX 5090 · L4 · A100 · H100 · RTX PRO 6000 Blackwell**）上的物理极限而打造的**零 Python/PyTorch 依赖、深度重写的原生 CUDA + Rust 推理与决策引擎**（基于 [`loopy`](https://github.com/itsthecsguy/loopy) 深度重构与扩展）。
 
-### `v0.4.0` 五大真机实测升级亮点
+### `v0.5.0` & `v0.4.0` 核心真机实测升级亮点
+
+0. **`v0.5.0` — 96-CTA 多节点 GQA-16 投机树 FlashAttention-2（零原子操作）、无损 `131K` GPU 原地重排草稿 Shortlist 头 & `+32%–43%` 确定性 `NVFP4` 单流加速**：
+   - **多节点 GQA-16 投机树 FlashAttention-2 + CUDA Graph 位置无关 8 路 Split-KV（`glm_tree_attn_flash_kernel` + `glm_tree_flash_merge_kernel`）**：单次 16-key K/V 分块在 `16` 个树节点 × `8` 个 GQA 头间共享（KV 带宽直降 `16×–48×`，通吃 `FP16`/`FP8`/`NF4_64` 分页全局 KV + SWA 环 + `64-bit anc_mask`），**全程零 `atomicAdd`/`atomicMax`**，在 **RTX 5090** 真机通过 **`30/30 = 100.0%` 冷启动无缓存 `temperature=0` 逐字符一致性审计**（中位 `394.9–508.4 tok/s`）。
+   - **无损 GPU 原地重排 `131,072` 词表 DFlash-2 Shortlist LM Head（草稿头算力直降 `35.1%`）+ 按格式自适应 `47`/`15` 节点树 + 根节点极速 N-Gram 直通**：目标模型仍对全量 `202,048` 词表做 `100%` 无损校验。同机 **RTX 5090** `NVFP4` HTTP 单流生成任务全面提速 **`+31.8% ~ +43.3%`**（**英文散文 `234.0 tok/s` `+35.7%`**、**Rust 编程 `314.0 tok/s` `+35.4%`**、**Python 算法 `284.9 tok/s` `+31.8%`**、**中日英数学 `502.1 tok/s` `+43.3%`**、**代码重构 `1,392.0 tok/s`**，6 类均值 **`538.1 tok/s`**）；`INT4-Q4_K` 6 类 CLI 均值提升至 **`277.9 tok/s`**（Rust `+9.3%`）；`NVFP4` `pp512` 冲上 **`8,241.4 tok/s`（峰值 `8,705.9 tok/s`）**、`C=64` 批处理提升至 **`1,781.3–1,813.5 tok/s`（`+17%–19%`）**、`/v1/decide` `C=32` 达 **`151.4 次/秒`（`54.5 万次/小时`）**、`1M + ViT + 草稿器` 显存仅占 **`26.75 GiB`**！
 
 1. **原生视频时序理解管线（`video_url` MP4/MOV/WebM/GIF + `video_frames`）+ BF16 Tensor-Core FlashAttention-2 ViT**：
    - 在线 Softmax BF16 MMA FlashAttention-2（`vis_attn_flash96_bf16_kernel`）+ 跨请求 ViT 视觉拼批合并，使 **RTX 5090** 单图首字延迟再降 **`2.30×`**（`254.3 ms → 110.5 ms`）、6 秒 3 场景 H.264 MP4 视频首字延迟直降 **`2.25×`**（`1,031.1 ms → 459.2 ms`，时序内容 `100%` 精准识别）。
@@ -98,7 +102,7 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 | 显卡配置 | 架构 (`SM`) | 显存 / 功耗 | 验证状态 | 单流与中小并发 (`tok/s`)<br>*`C=1` 重构 \| `C=1` 代码 \| `C=4` 批量投机* | 高并发峰值吞吐<br>*生成 `tok/s` · `/v1/decide` 审核* | 物理分页 KV 池<br>*多模态 ViT-50 开启* | 极限物理 KV 容量<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ 已真机实测** | **`534.7`** \| **`339.4`** (`18.7ms`) \| **`555.0`** (重构 **`926.8`**) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**QAT `NVFP4` `7,197.6` · 视频审 `10,288/h`** | **`1,048,576` (`1M`, 64槽!)**<br>*(`29.26 GiB` / `30.2G`)* | **`1,048,576+` (`1M+` + 二级内存池)** |
+| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **✅ 已真机实测** | **`1,392.0`** \| **`314.0`** (数学 **`502.1`**) \| **`555.0`** (重构 **`926.8`**) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**QAT `NVFP4` `8,241.4` · 决策 `151.4/s` · 视频审 `10,288/h`** | **`1,048,576` (`1M`, `26.75 GiB` 单槽)**<br>*(`29.26 GiB` @ 64槽)* | **`1,048,576+` (`1M+` + 二级内存池)** |
 | **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **✅ 已真机实测** | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16槽批量投机* | **`1,815.9`** / **`1,706.2`** (`v0.1` 基线)<br>*(v0.4 支持 QAT `NVFP4`+视频审)* | **`1,048,576` (`1M`, 96槽)** | **`~1000万 – 1800万+`** |
 | **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **✅ 已真机实测** | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16槽批量投机* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 次/s` (`206,971 次/h`!)** | **`3,399,424` (`340万` 混跑)**<br>**`3,750,400` (`375万` FP8)** | **`7,059,712` (`706万` ViT+NF4!)** |
 | **2× RTX 4090 (`--tp 2`)** | `sm_89` ×2 | `2×24 GB` (`SYS`) | **✅ 已真机实测** | **`280.4`** \| **`206.2`** (`+22.6%`) \| **`309.6`** (`C=8` `467.8`) | **`987.8`** / **`958.5`** (`C=64`) | **`1,048,576` (`1M` FP8, 64槽)** | **`~250万+`** (`--mega-pool`) |
@@ -153,4 +157,4 @@ python3 benchmarks/stress_concurrency.py
 ## 致谢与开源许可证
 
 - **开源协议**：采用 **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** 双许可证发布（详见 [`NOTICE`](NOTICE) 与 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **致谢**：推理引擎底座源自 [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT / Apache-2.0）；模型架构与官方量化权重来自 Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（Apache-2.0）；正交方向控制向量方法参考 [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)（Apache-2.0）。本仓库不捆绑任何模型权重文件。
+- **致谢**：推理引擎底座源自 [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT / Apache-2.0）；模型架构与官方量化权重来自 Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（Apache-2.0）；正交方向控制向量方法参考 [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)（Apache-2.0）；多节点投机树注意力与草稿器高频子集头架构思路参考 [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090)（MIT）。本仓库不捆绑任何模型权重文件。

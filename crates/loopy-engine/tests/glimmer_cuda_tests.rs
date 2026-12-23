@@ -34,7 +34,18 @@ fn drafter_gguf() -> Arc<GgufFile> {
 /// Lookup extension and draft trees off: the tests that script drafts count on one chain of
 /// one block per step.
 fn opts(act: GlimmerActQuant, max_tok: usize) -> GlimmerCudaOptions {
-    GlimmerCudaOptions { ctx_len: 160, max_tok, act, lookup: 0, tree_nodes: 0, ..GlimmerCudaOptions::default() }
+    GlimmerCudaOptions {
+        ctx_len: 160,
+        max_tok,
+        act,
+        lookup: 0,
+        tree_nodes: 0,
+        fp8_kv: false,
+        kv_bits: 16,
+        fast_prefill: false,
+        nvfp4: 0,
+        ..GlimmerCudaOptions::default()
+    }
 }
 
 fn test_tokens(n: usize, vocab: usize, seed: u32) -> Vec<u32> {
@@ -176,7 +187,16 @@ fn passes_longer_than_a_token_block_give_the_same_bits() {
     let gguf = target_gguf();
     let toks = test_tokens(300, MiniGlimmerSpec::default().vocab_size, 23);
     for act in [GlimmerActQuant::Int8, GlimmerActQuant::Int16] {
-        let o = GlimmerCudaOptions { ctx_len: 320, max_tok: 512, act, ..GlimmerCudaOptions::default() };
+        let o = GlimmerCudaOptions {
+            ctx_len: 320,
+            max_tok: 512,
+            act,
+            fp8_kv: false,
+            kv_bits: 16,
+            fast_prefill: false,
+            nvfp4: 0,
+            ..GlimmerCudaOptions::default()
+        };
         let mut engine = CudaGlimmerEngine::load(&gguf, o, &[1, 4, 7]).unwrap();
         let mut want = Vec::new();
         for chunk in toks.chunks(16) {
@@ -1011,6 +1031,311 @@ fn long_vectors_outside_shared_memory_give_the_same_bits() {
     // 512 keeps hidden (256) and FFN (512) vectors in shared memory and moves the FC input out.
     let wide = run(Some("512"));
     assert_eq!(base, wide);
+}
+
+/// GPU-repacked shortlist LM head (`glm_repack_head_shortlist_kernel` + `TopkArgs::row_map`)
+/// produces bit-identical candidate token IDs, lattice selector scores, and drafts whenever the
+/// top-k candidates are included in the shortlist.
+#[test]
+fn drafter_shortlist_repack_matches_full_head() {
+    let tg = target_gguf();
+    let dg = drafter_gguf();
+    let dspec = MiniDFlash2Spec::default();
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    let toks = test_tokens(19, vocab, 41);
+    let mut engine =
+        CudaGlimmerEngine::load_with_drafter(&tg, &dg, opts(GlimmerActQuant::Int8, 128)).unwrap();
+    engine.prefill(&toks).unwrap();
+
+    let k = dspec.block_size - 1;
+    let (want_draft, want_conf) = engine.draft(13, k, 0.0).unwrap();
+    let want_lattice: Vec<(Vec<u32>, Vec<u32>)> = (1..=k)
+        .map(|s| {
+            let (c, sc) = engine.last_draft_lattice(s).unwrap();
+            (c, bits(&sc))
+        })
+        .collect();
+
+    // Build a sorted 160-token (half-vocab, 16-aligned) shortlist containing all top-k candidates
+    // across all slots at arbitrary non-identity positions.
+    let mut keep = std::collections::BTreeSet::new();
+    for (cands, _) in &want_lattice {
+        for &id in cands {
+            keep.insert(id);
+        }
+    }
+    for id in (0..vocab as u32).step_by(2) {
+        if keep.len() >= 160 {
+            break;
+        }
+        keep.insert(id);
+    }
+    for id in 0..vocab as u32 {
+        if keep.len() >= 160 {
+            break;
+        }
+        keep.insert(id);
+    }
+    let shortlist: Vec<u32> = keep.into_iter().collect();
+    assert_eq!(shortlist.len(), 160);
+
+    engine.set_drafter_shortlist(&shortlist).unwrap();
+    // Run twice so both CUDA Graph capture and CUDA Graph replay with `short_head` are verified!
+    for _ in 0..2 {
+        let (got_draft, got_conf) = engine.draft(13, k, 0.0).unwrap();
+        assert_eq!(got_draft, want_draft);
+        assert_eq!(bits(&got_conf), bits(&want_conf));
+        for s in 1..=k {
+            let (c, sc) = engine.last_draft_lattice(s).unwrap();
+            assert_eq!(c, want_lattice[s - 1].0, "slot {s} shortlist candidates");
+            assert_eq!(bits(&sc), want_lattice[s - 1].1, "slot {s} shortlist selector score bits");
+        }
+    }
+}
+
+/// Verifies:
+/// 1. Exact greedy token equivalence (`fp8_kv: true, kv_bits: 8` and `kv_bits: 4` `NF4_64` +
+///    `paged_swa: true` + `adaptive_tree: true` + `lookup: 16`) when `glm_kv_kernel` quantizes
+///    in-flight tree `node_k` / `node_v` to match the committed Global KV precision.
+/// 2. 128-dim GQA-8 `glm_tree_attn_flash_kernel` (both single-split `< 512` and 8-way Split-KV +
+///    `glm_tree_flash_merge_kernel` at `pos0 >= 512`) and `glm_fast_gemm_tiled_med_kernel<4/6/8>`
+///    across `M = 16, 32, 48`: full-vocab logit accuracy against single-token `step()` and 100%
+///    bit-identical run-to-run determinism under full `GlimmerCudaOptions::default()`.
+#[test]
+fn production_fast_options_and_flash_tree_keep_greedy_output() {
+    // 1. Exact greedy equivalence with FP8 Global KV + Paged SWA + Lookup + Tree=47.
+    {
+        let tg = target_gguf();
+        let dg = drafter_gguf();
+        let vocab = MiniGlimmerSpec::default().vocab_size;
+        let n_draft = MiniDFlash2Spec::default().block_size - 1;
+        let fp8_tree_opts = GlimmerCudaOptions {
+            ctx_len: 320,
+            max_tok: 128,
+            fp8_kv: true,
+            kv_bits: 8,
+            paged_swa: true,
+            tree_nodes: 47,
+            adaptive_tree: true,
+            fast_prefill: false,
+            nvfp4: 0,
+            ..GlimmerCudaOptions::default()
+        };
+        let mut engine = CudaGlimmerEngine::load_with_drafter(&tg, &dg, fp8_tree_opts).unwrap();
+        for seed in [1u32, 2, 3] {
+            let prompt = test_tokens(15 + seed as usize * 6, vocab, seed + 50);
+            engine.reset().unwrap();
+            let (want, _) = engine.generate_greedy(&prompt, 80, &[], |_| {}).unwrap();
+            engine.reset().unwrap();
+            let (got, _) = engine.generate_dflash2(&prompt, 80, &[], n_draft, 0.0, |_| {}).unwrap();
+            assert_eq!(got, want, "mini fp8_kv + paged_swa + tree=47 seed {seed}");
+        }
+    }
+
+    // 2. 128-dim GQA-8 (`d = 2048, n_heads = 16, n_kv_heads = 2, head_dim = 128`) exercising
+    //    both exact NF4_64 (`kv_bits: 4`) tree equivalence AND `fast_prefill: true`
+    //    (`glm_tree_attn_flash_kernel` `< 512` & `>= 512` Split-KV + `glm_fast_gemm_tiled_med_kernel<4/6/8>`).
+    let spec128 = MiniGlimmerSpec {
+        hidden_size: 2048,
+        ff_dim: 2048,
+        n_heads: 16,
+        n_kv_heads: 2,
+        head_dim: 128,
+        n_layers: 2,
+        layer_is_swa: vec![true, false],
+        sliding_window: 32,
+        vocab_size: 320,
+        context_length: 1024,
+        ..MiniGlimmerSpec::default()
+    };
+    let dspec128 = MiniDFlash2Spec {
+        hidden_size: 2048,
+        ff_dim: 2048,
+        n_layers: 1,
+        n_heads: 16,
+        n_kv_heads: 2,
+        head_dim: 128,
+        block_size: 6,
+        target_layers: vec![0, 1],
+        vocab_size: 320,
+        sliding_window: 32,
+        ..MiniDFlash2Spec::default()
+    };
+    let tg128 = Arc::new(GgufFile::from_bytes(build_mini_glimmer_gguf(&spec128)).unwrap());
+    let dg128 = Arc::new(GgufFile::from_bytes(build_mini_dflash2_gguf(&dspec128)).unwrap());
+
+    // 2a. Exact NF4_64 (`kv_bits: 4`) greedy token equivalence with adaptive 47-node tree.
+    {
+        let nf4_opts = GlimmerCudaOptions {
+            ctx_len: 768,
+            max_tok: 128,
+            fp8_kv: true,
+            kv_bits: 4,
+            paged_swa: true,
+            tree_nodes: 47,
+            adaptive_tree: true,
+            fast_prefill: false,
+            nvfp4: 0,
+            ..GlimmerCudaOptions::default()
+        };
+        let mut eng_nf4 = CudaGlimmerEngine::load_with_drafter(&tg128, &dg128, nf4_opts).unwrap();
+        let p_nf4 = test_tokens(37, spec128.vocab_size, 61);
+        eng_nf4.reset().unwrap();
+        let (want_nf4, _) = eng_nf4.generate_greedy(&p_nf4, 48, &[], |_| {}).unwrap();
+        eng_nf4.reset().unwrap();
+        let (got_nf4, _) = eng_nf4
+            .generate_dflash2(&p_nf4, 48, &[], dspec128.block_size - 1, 0.0, |_| {})
+            .unwrap();
+        assert_eq!(got_nf4, want_nf4, "128-dim NF4_64 adaptive tree=47 exact greedy match");
+    }
+
+    // 2b. Verify `glm_tree_attn_flash_kernel` (`pos0 = 23` single-split & `pos0 = 535` 8-way Split-KV
+    //     + `glm_tree_flash_merge_kernel`) with `Int16` activations first (avoiding `1/127` INT8 step
+    //     amplification so any indexing/masking/merge error would blow past `3e-2`), then with full
+    //     production `GlimmerCudaOptions::default()` (`Int8` + `glm_fast_gemm_tiled_med_kernel<4/6/8>`
+    //     + `nvfp4: 3` + `fp8_kv: true`) for accuracy and 100% bit-determinism.
+    {
+        let opts128_i16_fast = GlimmerCudaOptions {
+            ctx_len: 768,
+            max_tok: 128,
+            act: GlimmerActQuant::Int16,
+            fp8_kv: false,
+            kv_bits: 16,
+            fast_prefill: true,
+            nvfp4: 0,
+            tree_nodes: 47,
+            adaptive_tree: true,
+            ..GlimmerCudaOptions::default()
+        };
+        let opts128_i16_ref = GlimmerCudaOptions {
+            fast_prefill: false,
+            ..opts128_i16_fast.clone()
+        };
+        let mut eng_i16_fast = CudaGlimmerEngine::load(&tg128, opts128_i16_fast, &[]).unwrap();
+        let mut eng_i16_ref = CudaGlimmerEngine::load(&tg128, opts128_i16_ref, &[]).unwrap();
+        for n_prompt in [23usize, 535usize] {
+            let prompt = test_tokens(n_prompt, spec128.vocab_size, 77 + n_prompt as u32);
+            for m in [16usize, 32, 48] {
+                let toks = test_tokens(m, spec128.vocab_size, 177 + m as u32);
+                let mut parent = vec![0u8; m];
+                for i in 1..m {
+                    parent[i] = if i < 12 { (i - 1) as u8 } else { ((i * 7) % 12) as u8 };
+                }
+                eng_i16_fast.reset().unwrap();
+                eng_i16_fast.prefill(&prompt).unwrap();
+                let got_i16 = eng_i16_fast.forward_tree(&toks, &parent).unwrap();
+                for check_idx in [0usize, 1, 5, 11, m / 2, m - 1] {
+                    let got_logits = eng_i16_fast.last_logits(check_idx).unwrap();
+                    eng_i16_ref.reset().unwrap();
+                    eng_i16_ref.prefill(&prompt).unwrap();
+                    let mut want_tok = 0u32;
+                    for &node in &tree_path(&parent, check_idx) {
+                        want_tok = eng_i16_ref.step(toks[node as usize]).unwrap();
+                    }
+                    let want_logits = eng_i16_ref.last_logits(0).unwrap();
+                    let diff = max_abs_diff(&got_logits, &want_logits);
+                    assert!(
+                        diff < 3e-2,
+                        "128-dim Int16 flash tree prompt={n_prompt} M={m} node={check_idx}: max |logit diff| = {diff:.4e}"
+                    );
+                    assert_eq!(
+                        got_i16[check_idx], want_tok,
+                        "128-dim Int16 flash tree greedy token prompt={n_prompt} M={m} node={check_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    let opts128_fast = GlimmerCudaOptions {
+        ctx_len: 768,
+        max_tok: 128,
+        nvfp4: 0,
+        tree_nodes: 47,
+        adaptive_tree: true,
+        ..GlimmerCudaOptions::default()
+    };
+    let opts128_ref = GlimmerCudaOptions {
+        ctx_len: 768,
+        max_tok: 128,
+        fast_prefill: false,
+        nvfp4: 0,
+        ..opts128_fast.clone()
+    };
+    let mut eng128_fast = CudaGlimmerEngine::load_with_drafter(&tg128, &dg128, opts128_fast).unwrap();
+    let mut eng128_ref = CudaGlimmerEngine::load_with_drafter(&tg128, &dg128, opts128_ref).unwrap();
+
+    for n_prompt in [23usize, 535usize] {
+        let prompt = test_tokens(n_prompt, spec128.vocab_size, 77 + n_prompt as u32);
+        for m in [16usize, 32, 48] {
+            let toks = test_tokens(m, spec128.vocab_size, 177 + m as u32);
+            let mut parent = vec![0u8; m];
+            for i in 1..m {
+                parent[i] = if i < 12 { (i - 1) as u8 } else { ((i * 7) % 12) as u8 };
+            }
+            eng128_fast.reset().unwrap();
+            eng128_fast.prefill(&prompt).unwrap();
+            let got1 = eng128_fast.forward_tree(&toks, &parent).unwrap();
+            let logits_last_run1 = eng128_fast.last_logits(m - 1).unwrap();
+
+            for check_idx in [0usize, 1, 5, 11, m / 2, m - 1] {
+                let got_logits = eng128_fast.last_logits(check_idx).unwrap();
+                eng128_ref.reset().unwrap();
+                eng128_ref.prefill(&prompt).unwrap();
+                for &node in &tree_path(&parent, check_idx) {
+                    eng128_ref.step(toks[node as usize]).unwrap();
+                }
+                let want_logits = eng128_ref.last_logits(0).unwrap();
+                let diff = max_abs_diff(&got_logits, &want_logits);
+                // Match `logits_match_the_cpu_reference`'s Int8 single-step rounding sensitivity scaled to d=2048.
+                assert!(
+                    diff < 0.75,
+                    "128-dim Int8 flash tree prompt={n_prompt} M={m} node={check_idx}: max |logit diff| = {diff:.4e}"
+                );
+            }
+
+            // Re-run uncached to verify 100% bit-identical determinism (zero atomics).
+            eng128_fast.reset().unwrap();
+            eng128_fast.prefill(&prompt).unwrap();
+            let got2 = eng128_fast.forward_tree(&toks, &parent).unwrap();
+            let logits_last_run2 = eng128_fast.last_logits(m - 1).unwrap();
+            assert_eq!(got1, got2, "flash tree deterministic argmax prompt={n_prompt} M={m}");
+            assert_eq!(
+                bits(&logits_last_run1),
+                bits(&logits_last_run2),
+                "flash tree 100% bit-deterministic logits prompt={n_prompt} M={m}"
+            );
+        }
+    }
+
+    // 2c. Full `GlimmerCudaOptions::default()` (`nvfp4: 3`, `fast_prefill: true`, `fp8_kv: true`)
+    //     across `520`-token prefill (`4 × 128` NVFP4 fused-quantize chunks) + `>= 512` Split-KV
+    //     adaptive speculative tree generation is 100% bit-deterministic run-to-run!
+    let mut eng128_default = CudaGlimmerEngine::load_with_drafter(
+        &tg128,
+        &dg128,
+        GlimmerCudaOptions {
+            ctx_len: 768,
+            max_tok: 128,
+            tree_nodes: 47,
+            adaptive_tree: true,
+            ..GlimmerCudaOptions::default()
+        },
+    )
+    .unwrap();
+    let long_prompt = test_tokens(520, spec128.vocab_size, 91);
+    eng128_default.reset().unwrap();
+    let (run1, _) = eng128_default
+        .generate_dflash2(&long_prompt, 48, &[], dspec128.block_size - 1, 0.0, |_| {})
+        .unwrap();
+    let h1 = eng128_default.last_logits(0).unwrap();
+    eng128_default.reset().unwrap();
+    let (run2, _) = eng128_default
+        .generate_dflash2(&long_prompt, 48, &[], dspec128.block_size - 1, 0.0, |_| {})
+        .unwrap();
+    let h2 = eng128_default.last_logits(0).unwrap();
+    assert_eq!(run1, run2, "128-dim default NVFP4 + flash tree >= 512 ctx 100% deterministic");
+    assert_eq!(bits(&h1), bits(&h2), "128-dim default NVFP4 + flash tree logits 100% bit-exact");
 }
 
 /// Diagnostic: residual stream entering each layer, engine against the CPU reference.

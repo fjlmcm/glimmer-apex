@@ -36,6 +36,9 @@ use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 use crate::cuda::glimmer_vision::CudaGlimmerVision;
 use crate::error::{EngineError, Result};
 use crate::glimmer_mm::{GlimmerImageSpan, GlimmerRawImage};
+use crate::glimmer_spec::{
+    build_drafter_shortlist, draft_tree_with_graft, fast_root_lookup, DEFAULT_DRAFTER_SHORTLIST_LEN,
+};
 use crate::speculative::StopReason;
 
 /// One hot-swappable GGUF LoRA adapter specification (`[name=]path.gguf[:scale]`).
@@ -119,10 +122,18 @@ pub struct GlimmerCudaOptions {
     pub lookup_ramp: usize,
     /// Draft tokens of a speculative step that has no lookup extension, checked as a tree
     /// built from the drafter's candidate lattice ([`draft_tree`]) instead of its single
-    /// greedy chain. 15 fills the 16-token pass a chain would use; on an RTX 5090 trees of 31
-    /// and 63 nodes accepted more tokens per pass but lost more to the longer pass. 0: always
-    /// the chain.
+    /// greedy chain. When [`Self::tree_auto`] is enabled (`from_env` default), native `NVFP4`
+    /// checkpoints auto-select `47` (`M = 48`) while `G256`/`G64` checkpoints auto-select `15` (`M = 16`).
     pub tree_nodes: usize,
+    /// When `true` and `LOOPY_GLIMMER_TREE` is unset, `CudaGlimmerEngine::load` selects the
+    /// hardware-optimal `tree_nodes` (`47` for native `NVFP4`, `15` for `G256`/`G64`).
+    pub tree_auto: bool,
+    /// Dynamically select `M in {16, 32, 48}` (`15`, `31`, or `47` tree nodes) per speculative round
+    /// from cumulative selector reach probability (`LOOPY_GLIMMER_ADAPTIVE_TREE=1`).
+    pub adaptive_tree: bool,
+    /// Lossless GPU-repacked subset Drafter LM Head size (`131,072` by default on `202,048`-vocab
+    /// checkpoints, `0` disables). Target verification always uses the full vocabulary.
+    pub drafter_shortlist: usize,
     /// Optional GGUF file containing per-layer refusal direction vectors (`direction.1` .. `direction.51`).
     pub cvec_path: Option<PathBuf>,
     /// Scale factor for orthogonal refusal-direction ablation (1.0 = full orthogonal projection, 0.0 = off).
@@ -192,6 +203,9 @@ impl Default for GlimmerCudaOptions {
             lookup_strong_level: 3,
             lookup_ramp: 2,
             tree_nodes: 15,
+            tree_auto: false,
+            adaptive_tree: false,
+            drafter_shortlist: DEFAULT_DRAFTER_SHORTLIST_LEN,
             cvec_path: None,
             cvec_scale: 1.0,
             mmproj_path: None,
@@ -269,6 +283,14 @@ impl GlimmerCudaOptions {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let drafter_shortlist = match std::env::var("LOOPY_GLIMMER_SHORTLIST") {
+            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "none" => 0,
+                "1" | "on" | "true" | "auto" => d.drafter_shortlist,
+                s => s.parse::<usize>().unwrap_or(d.drafter_shortlist),
+            },
+            Err(_) => d.drafter_shortlist,
+        };
         Self {
             ctx_len,
             max_tok: num("LOOPY_GLIMMER_MAX_TOK", d.max_tok),
@@ -282,6 +304,9 @@ impl GlimmerCudaOptions {
             lookup_strong_level: num("LOOPY_GLIMMER_LOOKUP_STRONG_LEVEL", d.lookup_strong_level).min(LOOKUP_STEPS.len() - 1),
             lookup_ramp: num("LOOPY_GLIMMER_LOOKUP_RAMP", d.lookup_ramp).max(1),
             tree_nodes: num("LOOPY_GLIMMER_TREE", d.tree_nodes).min(GLM_MAX_TREE - 1),
+            tree_auto: std::env::var("LOOPY_GLIMMER_TREE").is_err(),
+            adaptive_tree: env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", d.adaptive_tree),
+            drafter_shortlist,
             cvec_path,
             cvec_scale,
             mmproj_path,
@@ -923,6 +948,7 @@ pub struct CudaGlimmerEngine {
     tree_tokens: Vec<u32>,
     ovr_buf: Vec<f32>,
     ovr_mask: Vec<u8>,
+    last_slot_lkp_hit: Option<u32>,
 }
 
 impl CudaGlimmerEngine {
@@ -1343,6 +1369,12 @@ impl CudaGlimmerEngine {
         drop(embd_rows);
 
         opts.max_slots = (ctx.max_slots()? as usize).max(1);
+        if opts.tree_auto {
+            let is_native_nvfp4 = gguf
+                .require_tensor("blk.0.ffn_down.weight")
+                .is_ok_and(|t| t.ggml_type == GgmlType::NVFP4);
+            opts.tree_nodes = if is_native_nvfp4 { 47 } else { 15 };
+        }
         Ok(Self {
             vision,
             drafter: None,
@@ -1359,6 +1391,7 @@ impl CudaGlimmerEngine {
             tree_tokens: Vec::new(),
             ovr_buf: Vec::new(),
             ovr_mask: Vec::new(),
+            last_slot_lkp_hit: None,
         })
     }
 
@@ -1366,11 +1399,11 @@ impl CudaGlimmerEngine {
     pub fn load_with_drafter(gguf: &GgufFile, drafter_gguf: &GgufFile, opts: GlimmerCudaOptions) -> Result<Self> {
         let dcfg = DFlash2Config::from_gguf(drafter_gguf)?;
         let mut engine = Self::load(gguf, opts, &dcfg.target_layers)?;
-        engine.attach_drafter(drafter_gguf, dcfg)?;
+        engine.attach_drafter(gguf, drafter_gguf, dcfg)?;
         Ok(engine)
     }
 
-    fn attach_drafter(&mut self, gguf: &GgufFile, cfg: DFlash2Config) -> Result<()> {
+    fn attach_drafter(&mut self, target_gguf: &GgufFile, gguf: &GgufFile, cfg: DFlash2Config) -> Result<()> {
         let tcfg = &self.config;
         let (d, ff, hd) = (cfg.hidden_size, cfg.ff_dim, cfg.head_dim);
         let (q_dim, kv_dim) = (cfg.q_dim(), cfg.kv_dim());
@@ -1490,6 +1523,13 @@ impl CudaGlimmerEngine {
         dfl.set_bf16(0, GLM_DFL_BF16_SEL_PREV, &bf16_tensor(gguf, "selector_predecessor.weight", rank * vocab)?)?;
         dfl.set_bf16(0, GLM_DFL_BF16_SEL_NEXT, &bf16_tensor(gguf, "selector_successor.weight", rank * vocab)?)?;
         dfl.finalize()?;
+        if self.opts.drafter_shortlist >= 16 {
+            if let Some(shortlist) =
+                build_drafter_shortlist(target_gguf, vocab, self.opts.drafter_shortlist)
+            {
+                dfl.set_shortlist(&shortlist)?;
+            }
+        }
         self.drafter = Some(DrafterState { dfl, config: cfg });
         Ok(())
     }
@@ -1754,11 +1794,31 @@ impl CudaGlimmerEngine {
             return Err(EngineError::InvalidArgument("prefill needs at least one token".into()));
         }
         let n_chunks = tokens.len().div_ceil(self.opts.max_tok);
+        let final_pos = self.tokens.len() + tokens.len();
+        let dfl_win = self
+            .drafter
+            .as_ref()
+            .map_or(0usize, |d| d.dfl.desc().window as usize);
+        let dfl_needed_from = if dfl_win > 0 && self.opts.paged_swa {
+            let snap_end = if self.opts.radix_cache && final_pos >= GLM_PAGE_TOKENS {
+                (final_pos / GLM_PAGE_TOKENS) * GLM_PAGE_TOKENS
+            } else {
+                final_pos
+            };
+            snap_end.saturating_sub(dfl_win)
+        } else {
+            0
+        };
         for (i, chunk) in tokens.chunks(self.opts.max_tok).enumerate() {
             let head = if i + 1 == n_chunks { GlmHead::Last } else { GlmHead::None };
             self.pass(chunk, head)?;
+            let cur_pos = self.tokens.len();
             if let Some(d) = &mut self.drafter {
-                d.dfl.inject(chunk.len() as u32)?;
+                if dfl_needed_from > 0 && cur_pos <= dfl_needed_from && i + 1 < n_chunks {
+                    d.dfl.advance_slot(0, chunk.len() as u32)?;
+                } else {
+                    d.dfl.inject(chunk.len() as u32)?;
+                }
             }
         }
         Ok(self.out_tok[0])
@@ -1828,6 +1888,15 @@ impl CudaGlimmerEngine {
     pub fn last_taps(&self, tok: usize) -> Result<Vec<Vec<f32>>> {
         let d = self.config.hidden_size;
         Ok(self.ctx.taps(tok as u32)?.chunks(d).map(<[f32]>::to_vec).collect())
+    }
+
+    /// Uploads a sorted, 16-aligned token-ID shortlist to repack the DFlash-2 drafter LM head on GPU.
+    pub fn set_drafter_shortlist(&mut self, token_ids: &[u32]) -> Result<()> {
+        let d = self
+            .drafter
+            .as_mut()
+            .ok_or_else(|| EngineError::InvalidArgument("no drafter is loaded".into()))?;
+        Ok(d.dfl.set_shortlist(token_ids)?)
     }
 
     /// Drafts up to `k` tokens after `anchor` from the current context.
@@ -1935,39 +2004,78 @@ impl CudaGlimmerEngine {
         let mut lookup_level = 0usize;
         let mut text: Vec<u32> = Vec::new();
         let tree_nodes = self.opts.tree_nodes;
+        let use_adaptive = self.opts.adaptive_tree && self.config.hidden_size >= 2048;
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
         let mut tree_parent: Vec<u8> = Vec::new();
         let mut tree_keep: Vec<u32> = Vec::new();
+        let mut prev_root_lkp_hit = false;
         while !stop_ids.contains(&anchor) && out.len() < max_new {
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
+            let mut root_graft: Vec<u32> = Vec::new();
+            let mut used_root_bypass = false;
             if k > 0 {
-                let td = Instant::now();
-                draft = self.draft(anchor, k, p_min)?.0;
-                stats.draft_secs += td.elapsed().as_secs_f64();
-                edit_draft(stats.spec.steps, &mut draft);
-                draft.truncate(k);
-                n_block = draft.len();
-                // Room after the block: tokens still wanted, and context positions.
-                let room = (max_new - out.len() - 1 - n_block)
-                    .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1 + n_block));
-                let strong = self.opts.lookup_strong_match;
-                if lookup_max.min(room) > 0 && n_block == n_draft && n_draft > 0 && (lookup_level > 0 || strong > 0) {
-                    text.clear();
-                    text.extend_from_slice(&self.tokens);
-                    text.push(anchor);
-                    text.extend_from_slice(&draft);
-                    let upper = LOOKUP_STEPS[lookup_level.max(self.opts.lookup_strong_level)].min(lookup_max).min(room);
-                    let (mut more, matched) = lookup_continuation(&text, self.opts.lookup_min_match, upper);
-                    let level = if strong > 0 && matched >= strong {
-                        lookup_level.max(self.opts.lookup_strong_level)
+                let total_room = (max_new - out.len() - 1)
+                    .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1));
+                if tree_nodes > 0 && self.opts.lookup > 0 && total_room >= 4 {
+                    let bypass_cap = (if prev_root_lkp_hit { 47 } else { 31 })
+                        .min(self.opts.lookup)
+                        .min(total_room);
+                    let (lkp_cont, matched) = fast_root_lookup(
+                        &self.tokens,
+                        anchor,
+                        self.opts.lookup_min_match.max(3),
+                        bypass_cap,
+                        16_384,
+                    );
+                    let strong_req = if prev_root_lkp_hit {
+                        6
                     } else {
-                        lookup_level
+                        self.opts.lookup_strong_match.max(8)
                     };
-                    more.truncate(LOOKUP_STEPS[level].min(lookup_max).min(room));
-                    stats.lookup_drafted += more.len();
-                    draft.extend_from_slice(&more);
+                    if matched >= strong_req && lkp_cont.len() >= 4 {
+                        draft = lkp_cont;
+                        n_block = 0;
+                        used_root_bypass = true;
+                        stats.lookup_drafted += draft.len();
+                    } else if matched >= self.opts.lookup_min_match.max(3) && !lkp_cont.is_empty() {
+                        root_graft = lkp_cont;
+                        root_graft.truncate(8.min(total_room));
+                    }
+                }
+                if !used_root_bypass {
+                    let td = Instant::now();
+                    draft = self.draft(anchor, k, p_min)?.0;
+                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    edit_draft(stats.spec.steps, &mut draft);
+                    draft.truncate(k);
+                    n_block = draft.len();
+                    // Room after the block: tokens still wanted, and context positions.
+                    let room = (max_new - out.len() - 1 - n_block)
+                        .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1 + n_block));
+                    let strong = self.opts.lookup_strong_match;
+                    if tree_nodes == 0
+                        && lookup_max.min(room) > 0
+                        && n_block == n_draft
+                        && n_draft > 0
+                        && (lookup_level > 0 || strong > 0)
+                    {
+                        text.clear();
+                        text.extend_from_slice(&self.tokens);
+                        text.push(anchor);
+                        text.extend_from_slice(&draft);
+                        let upper = LOOKUP_STEPS[lookup_level.max(self.opts.lookup_strong_level)].min(lookup_max).min(room);
+                        let (mut more, matched) = lookup_continuation(&text, self.opts.lookup_min_match, upper);
+                        let level = if strong > 0 && matched >= strong {
+                            lookup_level.max(self.opts.lookup_strong_level)
+                        } else {
+                            lookup_level
+                        };
+                        more.truncate(LOOKUP_STEPS[level].min(lookup_max).min(room));
+                        stats.lookup_drafted += more.len();
+                        draft.extend_from_slice(&more);
+                    }
                 }
                 stats.spec.steps += 1;
                 stats.spec.drafted += draft.len();
@@ -1976,15 +2084,27 @@ impl CudaGlimmerEngine {
                 stats.spec.plain_steps += 1;
             }
 
-            let mut use_tree = tree_nodes > 0
+            let mut use_tree = !used_root_bypass
+                && tree_nodes > 0
                 && n_block > 0
                 && draft.len() == n_block
                 && self.tokens.len() + 1 + n_block <= self.opts.ctx_len;
             let (mut nodes, mut parents) = (Vec::new(), Vec::new());
+            let pos0 = self.tokens.len();
             if use_tree {
                 let d = self.drafter.as_ref().expect("checked above");
                 d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
-                (nodes, parents) = draft_tree(&tree_cand, &tree_scores, d.config.selector_top_k, n_block, tree_nodes);
+                let tree_cap = tree_nodes.min(self.opts.max_tok.saturating_sub(1));
+                (nodes, parents) = draft_tree_with_graft(
+                    &tree_cand,
+                    &tree_scores,
+                    d.config.selector_top_k,
+                    n_block,
+                    tree_cap,
+                    &root_graft,
+                    use_adaptive,
+                    pos0,
+                );
                 // A tree that is one chain of the block's length goes as a plain window, which
                 // is the cheaper pass.
                 if nodes.len() == draft.len() && parents.iter().enumerate().all(|(i, &p)| p as usize == i) {
@@ -1994,7 +2114,6 @@ impl CudaGlimmerEngine {
             }
             let mut emitted = 0usize;
             let mut accepted = 0usize;
-            let pos0 = self.tokens.len();
             if use_tree {
                 // The chain was counted above; the tree replaces it.
                 stats.spec.drafted += nodes.len();
@@ -2065,20 +2184,26 @@ impl CudaGlimmerEngine {
             if k > 0 {
                 stats.spec.accepted += accepted;
                 stats.spec.hist[accepted.min(n_draft)] += 1;
-                let n_more = draft.len() - n_block;
-                let more_hits = accepted.saturating_sub(n_block);
-                stats.lookup_accepted += more_hits;
-                if n_block < n_draft || accepted < n_block {
-                    // The block itself was cut short or missed: this is not copied text.
-                    lookup_level = lookup_level.saturating_sub(1);
-                } else if n_more == 0 {
-                    lookup_level = lookup_level.max(1);
-                } else if more_hits == n_more {
-                    // The level the extension was sized by may be the strong-match one.
-                    let used = LOOKUP_STEPS.iter().position(|&s| s >= n_more).unwrap_or(LOOKUP_STEPS.len() - 1);
-                    lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(LOOKUP_STEPS.len() - 1);
-                } else if more_hits < n_more / 2 {
-                    lookup_level = lookup_level.saturating_sub(1).max(1);
+                if used_root_bypass {
+                    stats.lookup_accepted += accepted;
+                    prev_root_lkp_hit = accepted >= 4;
+                } else {
+                    prev_root_lkp_hit = false;
+                    let n_more = draft.len() - n_block;
+                    let more_hits = accepted.saturating_sub(n_block);
+                    stats.lookup_accepted += more_hits;
+                    if n_block < n_draft || accepted < n_block {
+                        // The block itself was cut short or missed: this is not copied text.
+                        lookup_level = lookup_level.saturating_sub(1);
+                    } else if n_more == 0 {
+                        lookup_level = lookup_level.max(1);
+                    } else if more_hits == n_more {
+                        // The level the extension was sized by may be the strong-match one.
+                        let used = LOOKUP_STEPS.iter().position(|&s| s >= n_more).unwrap_or(LOOKUP_STEPS.len() - 1);
+                        lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(LOOKUP_STEPS.len() - 1);
+                    } else if more_hits < n_more / 2 {
+                        lookup_level = lookup_level.saturating_sub(1).max(1);
+                    }
                 }
             }
             if !use_tree {
@@ -2410,40 +2535,79 @@ impl CudaGlimmerEngine {
         let mut text: Vec<u32> = Vec::new();
         let mut hist_scratch: Vec<u32> = Vec::new();
         let tree_nodes = self.opts.tree_nodes;
+        let use_adaptive = self.opts.adaptive_tree && self.config.hidden_size >= 2048;
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
         let mut tree_parent: Vec<u8> = Vec::new();
         let mut tree_keep: Vec<u32> = Vec::new();
         let mut stop_reason = StopReason::Length;
         let mut finished = false;
+        let mut prev_root_lkp_hit = false;
 
         while !finished && out.len() < max_new {
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
+            let mut root_graft: Vec<u32> = Vec::new();
+            let mut used_root_bypass = false;
             if k > 0 {
-                let td = Instant::now();
-                draft = self.draft(anchor, k, 0.0)?.0;
-                stats.draft_secs += td.elapsed().as_secs_f64();
-                draft.truncate(k);
-                n_block = draft.len();
-                let room = (max_new - out.len() - 1 - n_block)
-                    .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1 + n_block));
-                let strong = self.opts.lookup_strong_match;
-                if lookup_max.min(room) > 0 && n_block == n_draft && n_draft > 0 && (lookup_level > 0 || strong > 0) {
-                    text.clear();
-                    text.extend_from_slice(&self.tokens);
-                    text.push(anchor);
-                    text.extend_from_slice(&draft);
-                    let upper = LOOKUP_STEPS[lookup_level.max(self.opts.lookup_strong_level)].min(lookup_max).min(room);
-                    let (mut more, matched) = lookup_continuation(&text, self.opts.lookup_min_match, upper);
-                    let level = if strong > 0 && matched >= strong {
-                        lookup_level.max(self.opts.lookup_strong_level)
+                let total_room = (max_new - out.len() - 1)
+                    .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1));
+                if tree_nodes > 0 && self.opts.lookup > 0 && total_room >= 4 {
+                    let bypass_cap = (if prev_root_lkp_hit { 47 } else { 31 })
+                        .min(self.opts.lookup)
+                        .min(total_room);
+                    let (lkp_cont, matched) = fast_root_lookup(
+                        &self.tokens,
+                        anchor,
+                        self.opts.lookup_min_match.max(3),
+                        bypass_cap,
+                        16_384,
+                    );
+                    let strong_req = if prev_root_lkp_hit {
+                        6
                     } else {
-                        lookup_level
+                        self.opts.lookup_strong_match.max(8)
                     };
-                    more.truncate(LOOKUP_STEPS[level].min(lookup_max).min(room));
-                    stats.lookup_drafted += more.len();
-                    draft.extend_from_slice(&more);
+                    if matched >= strong_req && lkp_cont.len() >= 4 {
+                        draft = lkp_cont;
+                        n_block = 0;
+                        used_root_bypass = true;
+                        stats.lookup_drafted += draft.len();
+                    } else if matched >= self.opts.lookup_min_match.max(3) && !lkp_cont.is_empty() {
+                        root_graft = lkp_cont;
+                        root_graft.truncate(8.min(total_room));
+                    }
+                }
+                if !used_root_bypass {
+                    let td = Instant::now();
+                    draft = self.draft(anchor, k, 0.0)?.0;
+                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    draft.truncate(k);
+                    n_block = draft.len();
+                    let room = (max_new - out.len() - 1 - n_block)
+                        .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1 + n_block));
+                    let strong = self.opts.lookup_strong_match;
+                    if tree_nodes == 0
+                        && lookup_max.min(room) > 0
+                        && n_block == n_draft
+                        && n_draft > 0
+                        && (lookup_level > 0 || strong > 0)
+                    {
+                        text.clear();
+                        text.extend_from_slice(&self.tokens);
+                        text.push(anchor);
+                        text.extend_from_slice(&draft);
+                        let upper = LOOKUP_STEPS[lookup_level.max(self.opts.lookup_strong_level)].min(lookup_max).min(room);
+                        let (mut more, matched) = lookup_continuation(&text, self.opts.lookup_min_match, upper);
+                        let level = if strong > 0 && matched >= strong {
+                            lookup_level.max(self.opts.lookup_strong_level)
+                        } else {
+                            lookup_level
+                        };
+                        more.truncate(LOOKUP_STEPS[level].min(lookup_max).min(room));
+                        stats.lookup_drafted += more.len();
+                        draft.extend_from_slice(&more);
+                    }
                 }
                 stats.spec.steps += 1;
                 stats.spec.drafted += draft.len();
@@ -2452,15 +2616,27 @@ impl CudaGlimmerEngine {
                 stats.spec.plain_steps += 1;
             }
 
-            let mut use_tree = tree_nodes > 0
+            let mut use_tree = !used_root_bypass
+                && tree_nodes > 0
                 && n_block > 0
                 && draft.len() == n_block
                 && self.tokens.len() + 1 + n_block <= self.opts.ctx_len;
             let (mut nodes, mut parents) = (Vec::new(), Vec::new());
+            let pos0 = self.tokens.len();
             if use_tree {
                 let d = self.drafter.as_ref().expect("checked above");
                 d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
-                (nodes, parents) = draft_tree(&tree_cand, &tree_scores, d.config.selector_top_k, n_block, tree_nodes);
+                let tree_cap = tree_nodes.min(self.opts.max_tok.saturating_sub(1));
+                (nodes, parents) = draft_tree_with_graft(
+                    &tree_cand,
+                    &tree_scores,
+                    d.config.selector_top_k,
+                    n_block,
+                    tree_cap,
+                    &root_graft,
+                    use_adaptive,
+                    pos0,
+                );
                 if nodes.len() == draft.len() && parents.iter().enumerate().all(|(i, &p)| p as usize == i) {
                     draft.copy_from_slice(&nodes);
                     use_tree = false;
@@ -2468,7 +2644,6 @@ impl CudaGlimmerEngine {
             }
 
             let mut accepted = 0usize;
-            let pos0 = self.tokens.len();
             if use_tree {
                 stats.spec.drafted += nodes.len();
                 stats.spec.drafted -= draft.len();
@@ -2584,18 +2759,24 @@ impl CudaGlimmerEngine {
             if k > 0 {
                 stats.spec.accepted += accepted;
                 stats.spec.hist[accepted.min(n_draft)] += 1;
-                let n_more = draft.len() - n_block;
-                let more_hits = accepted.saturating_sub(n_block);
-                stats.lookup_accepted += more_hits;
-                if n_block < n_draft || accepted < n_block {
-                    lookup_level = lookup_level.saturating_sub(1);
-                } else if n_more == 0 {
-                    lookup_level = lookup_level.max(1);
-                } else if more_hits == n_more {
-                    let used = LOOKUP_STEPS.iter().position(|&s| s >= n_more).unwrap_or(LOOKUP_STEPS.len() - 1);
-                    lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(LOOKUP_STEPS.len() - 1);
-                } else if more_hits < n_more / 2 {
-                    lookup_level = lookup_level.saturating_sub(1).max(1);
+                if used_root_bypass {
+                    stats.lookup_accepted += accepted;
+                    prev_root_lkp_hit = accepted >= 4;
+                } else {
+                    prev_root_lkp_hit = false;
+                    let n_more = draft.len() - n_block;
+                    let more_hits = accepted.saturating_sub(n_block);
+                    stats.lookup_accepted += more_hits;
+                    if n_block < n_draft || accepted < n_block {
+                        lookup_level = lookup_level.saturating_sub(1);
+                    } else if n_more == 0 {
+                        lookup_level = lookup_level.max(1);
+                    } else if more_hits == n_more {
+                        let used = LOOKUP_STEPS.iter().position(|&s| s >= n_more).unwrap_or(LOOKUP_STEPS.len() - 1);
+                        lookup_level = (used.max(lookup_level) + self.opts.lookup_ramp).min(LOOKUP_STEPS.len() - 1);
+                    } else if more_hits < n_more / 2 {
+                        lookup_level = lookup_level.saturating_sub(1).max(1);
+                    }
                 }
             }
             anchor = out[out.len() - 1];
@@ -2629,6 +2810,9 @@ impl CudaGlimmerEngine {
 
     /// Resets `slot` to length 0 and returns any unshared global KV pages to the shared free pool.
     pub fn reset_slot(&mut self, slot: u32) -> Result<()> {
+        if self.last_slot_lkp_hit == Some(slot) {
+            self.last_slot_lkp_hit = None;
+        }
         if slot == 0 {
             self.invalidate_single_stream_cache()?;
         } else if let Some(d) = &mut self.drafter {
@@ -2983,7 +3167,22 @@ impl CudaGlimmerEngine {
         )?;
         if let Some(dfl) = &mut self.drafter {
             if slot < dfl.dfl.max_slots().unwrap_or(0) {
-                let _ = dfl.dfl.inject_slot(slot, 0, chunk.len() as u32);
+                let dfl_win = dfl.dfl.desc().window as usize;
+                let needed_from = if dfl_win > 0 && self.opts.paged_swa {
+                    let snap_end = if self.opts.radix_cache && radix_target >= GLM_PAGE_TOKENS {
+                        radix_target
+                    } else {
+                        prompt.len()
+                    };
+                    snap_end.saturating_sub(dfl_win)
+                } else {
+                    0
+                };
+                if needed_from > 0 && end <= needed_from && !is_last {
+                    let _ = dfl.dfl.advance_slot(slot, chunk.len() as u32);
+                } else {
+                    let _ = dfl.dfl.inject_slot(slot, 0, chunk.len() as u32);
+                }
             }
         }
         if self.opts.radix_cache
@@ -3134,6 +3333,165 @@ impl CudaGlimmerEngine {
                         sub_idx.push(i);
                         sub_slots.push(sl);
                         sub_anchors.push(anchors[i]);
+                    }
+                }
+            }
+        }
+
+        // Fast C=1 greedy unconstrained speculative tree + O(1) root Prompt-Lookup path for `/v1/chat/completions`.
+        if n_active == 1
+            && sample_params.is_none()
+            && self.opts.tree_nodes > 0
+            && k_dfl > 0
+            && sub_slots.len() == 1
+            && slot_seq_lens[0] + 1 + k_dfl <= self.opts.ctx_len
+        {
+            let (_, probe_masks) = filter_slot_drafts(0, &[]);
+            if probe_masks.is_empty() {
+                let sl = sub_slots[0];
+                let anchor = anchors[0];
+                let cur_len = slot_seq_lens[0];
+                let max_room = max_rooms[0].max(1);
+                let draft_room = max_room
+                    .saturating_sub(1)
+                    .min(self.opts.ctx_len.saturating_sub(cur_len + 1))
+                    .min(self.opts.max_tok.saturating_sub(1));
+                let h = histories[0];
+                let prefix = if h.last() == Some(&anchor) {
+                    &h[..h.len() - 1]
+                } else {
+                    h
+                };
+                let prev_hit = self.last_slot_lkp_hit == Some(sl);
+                let mut root_graft: Vec<u32> = Vec::new();
+                if self.opts.lookup > 0 && draft_room >= 4 {
+                    let bypass_cap = (if prev_hit { 47 } else { 31 })
+                        .min(self.opts.lookup)
+                        .min(draft_room);
+                    let (lkp_cont, matched) = fast_root_lookup(
+                        prefix,
+                        anchor,
+                        self.opts.lookup_min_match.max(3),
+                        bypass_cap,
+                        16_384,
+                    );
+                    let strong_req = if prev_hit {
+                        6
+                    } else {
+                        self.opts.lookup_strong_match.max(8)
+                    };
+                    if matched >= strong_req && lkp_cont.len() >= 4 {
+                        // 0.0 ms Drafter bypass: verify `[anchor, lkp_cont...]` in one target pass.
+                        let mut cand = Vec::with_capacity(1 + lkp_cont.len());
+                        cand.push(anchor);
+                        cand.extend_from_slice(&lkp_cont);
+                        let m = cand.len();
+                        self.out_tok.resize(m.max(GLM_MAX_TOK), 0);
+                        let mut out_counts = [0u32; 1];
+                        self.ctx.step_batch_spec_masked(
+                            self.drafter.as_mut().map(|d| &mut d.dfl),
+                            &[sl],
+                            &cand,
+                            &[0],
+                            &[m as u32],
+                            None,
+                            None,
+                            &mut self.out_tok[..m],
+                            &mut out_counts,
+                        )?;
+                        let cnt = (out_counts[0] as usize).min(max_room);
+                        self.last_slot_lkp_hit = if cnt >= 5 { Some(sl) } else { None };
+                        out_per_slot.resize_with(1, Vec::new);
+                        out_per_slot[0].clear();
+                        out_per_slot[0].extend_from_slice(&self.out_tok[..cnt]);
+                        return Ok(());
+                    } else if matched >= self.opts.lookup_min_match.max(3) && !lkp_cont.is_empty() {
+                        root_graft = lkp_cont;
+                        root_graft.truncate(8.min(draft_room));
+                    }
+                }
+                self.last_slot_lkp_hit = None;
+
+                let k_blk = k_dfl.min(draft_room);
+                if k_blk > 0 {
+                    let mut tok_buf = [0u32; GLM_MAX_BLOCK];
+                    let mut conf_buf = [0.0f32; GLM_MAX_BLOCK];
+                    let mut tree_cand = Vec::new();
+                    let mut tree_scores = Vec::new();
+                    let top_k = {
+                        let d = self.drafter.as_mut().expect("checked above");
+                        d.dfl.draft_slot(
+                            sl,
+                            anchor,
+                            (k_blk + 1) as u32,
+                            0.0,
+                            &mut tok_buf,
+                            &mut conf_buf,
+                        )?;
+                        d.dfl.lattice(k_blk, &mut tree_cand, &mut tree_scores)?;
+                        d.config.selector_top_k
+                    };
+                    let tree_cap = self
+                        .opts
+                        .tree_nodes
+                        .min(self.opts.max_tok.saturating_sub(1));
+                    let use_adaptive =
+                        self.opts.adaptive_tree && self.config.hidden_size >= 2048;
+                    let (nodes, parents) = draft_tree_with_graft(
+                        &tree_cand,
+                        &tree_scores,
+                        top_k,
+                        k_blk,
+                        tree_cap,
+                        &root_graft,
+                        use_adaptive,
+                        cur_len,
+                    );
+                    if !nodes.is_empty() {
+                        let mut window = Vec::with_capacity(1 + nodes.len());
+                        window.push(anchor);
+                        window.extend_from_slice(&nodes);
+                        let mut tree_parent = Vec::with_capacity(1 + parents.len());
+                        tree_parent.push(0u8);
+                        tree_parent.extend_from_slice(&parents);
+                        self.out_tok.resize(window.len().max(GLM_MAX_TOK), 0);
+                        self.out_val.resize(window.len().max(GLM_MAX_TOK), 0.0);
+                        self.ctx.forward_tree_slot(
+                            sl,
+                            &window,
+                            &tree_parent,
+                            &mut self.out_tok,
+                            &mut self.out_val,
+                        )?;
+                        let mut tree_keep = Vec::with_capacity(GLM_MAX_BLOCK);
+                        tree_keep.push(0u32);
+                        let mut emitted_out = Vec::with_capacity(GLM_MAX_BLOCK);
+                        let mut cur = 0usize;
+                        loop {
+                            let g = self.out_tok[cur];
+                            emitted_out.push(g);
+                            if emitted_out.len() >= max_room
+                                || cur_len + tree_keep.len() >= self.opts.ctx_len
+                            {
+                                break;
+                            }
+                            match (1..window.len())
+                                .find(|&idx| tree_parent[idx] as usize == cur && window[idx] == g)
+                            {
+                                Some(idx) => {
+                                    cur = idx;
+                                    tree_keep.push(idx as u32);
+                                }
+                                None => break,
+                            }
+                        }
+                        self.ctx.tree_commit_slot(sl, &tree_keep)?;
+                        if let Some(d) = &mut self.drafter {
+                            d.dfl.inject_slot(sl, 0, tree_keep.len() as u32)?;
+                        }
+                        out_per_slot.resize_with(1, Vec::new);
+                        out_per_slot[0] = emitted_out;
+                        return Ok(());
                     }
                 }
             }

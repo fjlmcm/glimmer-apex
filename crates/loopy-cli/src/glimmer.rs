@@ -543,16 +543,31 @@ mod cuda {
     /// `reps` timed runs. Reports the repetition with the median decode rate.
     fn bench_mode(
         rt: &mut Loaded,
+        prompt_id: &str,
         prompt: &[u32],
         max_new: usize,
         draft_len: usize,
         reps: usize,
     ) -> anyhow::Result<(ModeResult, Vec<u32>)> {
+        let mode_label = if draft_len > 0 { "dflash2" } else { "plain" };
         let (tokens, _) = generate(&mut rt.engine, &rt.stop_ids, prompt, max_new, draft_len, |_| {})?;
         let mut runs: Vec<GlimmerRunStats> = Vec::with_capacity(reps);
-        for _ in 0..reps {
+        for rep in 0..reps {
             let (again, stats) = generate(&mut rt.engine, &rt.stop_ids, prompt, max_new, draft_len, |_| {})?;
-            anyhow::ensure!(again == tokens, "a repeated run produced different tokens");
+            if again != tokens {
+                let diff_pos = again
+                    .iter()
+                    .zip(tokens.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| again.len().min(tokens.len()));
+                anyhow::bail!(
+                    "a repeated run produced different tokens (prompt='{prompt_id}', mode={mode_label}, rep={rep}, diff_pos={diff_pos}, want_len={}, got_len={}, want_tok={:?}, got_tok={:?})",
+                    tokens.len(),
+                    again.len(),
+                    tokens.get(diff_pos),
+                    again.get(diff_pos),
+                );
+            }
             runs.push(stats);
         }
         let rates: Vec<f64> = runs.iter().map(GlimmerRunStats::decode_tok_per_sec).collect();
@@ -620,7 +635,7 @@ mod cuda {
                 .max_by_key(Vec::len)
                 .unwrap_or_else(|| (0..997u32).map(|i| 1000 + (i * 7919) % (vocab as u32 / 2)).collect());
             let ctx = rt.engine.options().ctx_len;
-            for n in [128usize, 512, 2048] {
+            for n in [128usize, 512, 2048, 4096] {
                 if n + 16 > ctx {
                     continue;
                 }
@@ -662,9 +677,9 @@ mod cuda {
         let mut prompts = Vec::with_capacity(prepared.len());
         for p in &prepared {
             let max_new = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
-            let (plain, plain_tokens) = bench_mode(&mut rt, &p.tokens, max_new, 0, reps)?;
+            let (plain, plain_tokens) = bench_mode(&mut rt, &p.entry.id, &p.tokens, max_new, 0, reps)?;
             let (spec, tokens_match) = if use_drafter {
-                let (m, spec_tokens) = bench_mode(&mut rt, &p.tokens, max_new, draft_len, reps)?;
+                let (m, spec_tokens) = bench_mode(&mut rt, &p.entry.id, &p.tokens, max_new, draft_len, reps)?;
                 let same = spec_tokens == plain_tokens;
                 if !same {
                     eprintln!("[warn] prompt '{}': speculative tokens differ from plain greedy tokens", p.entry.id);

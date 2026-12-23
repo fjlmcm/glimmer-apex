@@ -208,7 +208,11 @@ int32_t loopy_glm_set_slot_lora(uint64_t handle, uint32_t slot, uint32_t lora_id
 int32_t loopy_glm_forward_tree(
     uint64_t handle, const uint32_t* tokens, const uint8_t* parent, uint32_t n, uint32_t* out_tok,
     float* out_val);
+int32_t loopy_glm_forward_tree_slot(
+    uint64_t handle, uint32_t slot, const uint32_t* tokens, const uint8_t* parent, uint32_t n,
+    uint32_t* out_tok, float* out_val);
 int32_t loopy_glm_tree_commit(uint64_t handle, const uint32_t* keep, uint32_t n_keep);
+int32_t loopy_glm_tree_commit_slot(uint64_t handle, uint32_t slot, const uint32_t* keep, uint32_t n_keep);
 int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_device_bytes(uint64_t handle, uint64_t* out);
 
@@ -308,16 +312,23 @@ int32_t loopy_glm_dfl_set_f32(
 int32_t loopy_glm_dfl_set_bf16(
     uint64_t handle, uint32_t layer, uint32_t slot, const uint16_t* values, uint64_t n);
 int32_t loopy_glm_dfl_finalize(uint64_t handle);
+// Optionally builds a lossless GPU-repacked subset Drafter LM Head from `n_tokens` (`n_tokens % 16 == 0`,
+// sorted ascending) vocabulary IDs when free GPU VRAM permits; automatically skipped if VRAM is tight.
+int32_t loopy_glm_dfl_set_shortlist(uint64_t handle, const uint32_t* token_ids, uint32_t n_tokens);
 int32_t loopy_glm_dfl_ctx_len(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_dfl_ctx_len_slot(uint64_t handle, uint32_t slot, uint32_t* out);
 int32_t loopy_glm_dfl_max_slots(uint64_t handle, uint32_t* out);
 int32_t loopy_glm_dfl_truncate(uint64_t handle, uint32_t len);
 int32_t loopy_glm_dfl_truncate_slot(uint64_t handle, uint32_t slot, uint32_t len);
+int32_t loopy_glm_dfl_advance_slot(uint64_t handle, uint32_t slot, uint32_t n);
 int32_t loopy_glm_dfl_inject(uint64_t handle, uint32_t n);
 int32_t loopy_glm_dfl_inject_slot(uint64_t handle, uint32_t slot, uint32_t tok_off, uint32_t n);
 int32_t loopy_glm_dfl_draft(
     uint64_t handle, uint32_t anchor, uint32_t n_block, float p_min, uint32_t* out_tok,
     float* out_conf, uint32_t* n_out);
+int32_t loopy_glm_dfl_draft_slot(
+    uint64_t handle, uint32_t slot, uint32_t anchor, uint32_t n_block, float p_min,
+    uint32_t* out_tok, float* out_conf, uint32_t* n_out);
 // Drafts `k_draft` tokens (`1 <= k_draft < block_size`) simultaneously across `n_active` slots in a single GPU pass.
 // `out_drafts` receives `[n_active * k_draft]` token IDs (`slot i` at `out_drafts + i * k_draft`).
 int32_t loopy_glm_dfl_draft_batch(
