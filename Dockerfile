@@ -40,6 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ARG PREBUILT_TAG=latest
 WORKDIR /tmp/fetch
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -euo pipefail; \
     if [ "${PREBUILT_TAG}" = "latest" ]; then \
       BASE_URL="https://github.com/fjlmcm/glimmer-apex/releases/latest/download"; \
