@@ -23,7 +23,7 @@
   </style>
   <rect x="2" y="2" width="956" height="688" rx="14" fill="url(#bgM)" stroke="#263244" stroke-width="1.5"/>
   <text x="32" y="34" class="font title">Glimmer-Apex v0.6.0 · 五代架构十档物理显卡真机实测矩阵 (sm_80 → sm_120a)</text>
-  <text x="32" y="53" class="font sub">全系 10 套配置 (16G→96G) 均通过 16/16 GPU 位级测试与 HTTP 压测 (0 错误 · 32K–512K 100% 捞针 · 32/32 无损)</text>
+  <text x="32" y="53" class="font sub">全系 10 套配置 (16G→96G) 均通过 16/16 GPU 位级测试与 HTTP 压测 (0 错误 · 32K→496K 捞针 · 32/32 冒烟全过)</text>
 
   <rect x="210" y="68" width="234" height="588" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <rect x="454" y="68" width="234" height="588" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
@@ -41,7 +41,7 @@
   <rect x="224" y="120" width="140" height="11" rx="3" fill="url(#g5090)"/>
   <text x="224" y="146" class="mono val" fill="#34d399">322 | 191 (t0.7) | 478 C4</text>
   <rect x="468" y="120" width="204" height="11" rx="3" fill="url(#g5090)"/>
-  <text x="468" y="146" class="mono val" fill="#34d399">2,865 dec (+17.7%!) · 554K/h</text>
+  <text x="468" y="146" class="mono val" fill="#34d399">2,820/2,865 (C=128) · 554K/h</text>
   <rect x="712" y="120" width="214" height="11" rx="3" fill="none" stroke="#34d399" stroke-width="1.2" stroke-dasharray="3,2"/>
   <rect x="712" y="120" width="150" height="11" rx="3" fill="url(#g5090)"/>
   <text x="712" y="146" class="mono val" fill="#34d399">4.19M FP8 · 20.43M NF4!</text>
@@ -49,12 +49,12 @@
   <text x="26" y="185" class="font gpu-name" fill="#38bdf8">GeForce RTX 5090</text>
   <text x="26" y="200" class="mono gpu-meta">32 GB · sm_120a · NVFP4</text>
   <rect x="224" y="173" width="198" height="11" rx="3" fill="url(#g6000)"/>
-  <text x="224" y="199" class="mono val" fill="#38bdf8">1,392 | 292.5 CLI | 206 t0.7</text>
+  <text x="224" y="199" class="mono val" fill="#38bdf8">1,392 lkp | 292.5 | 206 t0.7</text>
   <rect x="468" y="173" width="148" height="11" rx="3" fill="url(#g6000)"/>
   <text x="468" y="199" class="mono val" fill="#38bdf8">2,073 (NVFP4 1,932) · 545K/h</text>
   <rect x="712" y="173" width="136" height="11" rx="3" fill="none" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="3,2"/>
   <rect x="712" y="173" width="128" height="11" rx="3" fill="url(#g6000)"/>
-  <text x="712" y="199" class="mono val" fill="#38bdf8">1M (26.3G · 512K 92.9 tok/s)</text>
+  <text x="712" y="199" class="mono val" fill="#38bdf8">1M (26.8G ViT · 496K 92.9)</text>
   <line x1="26" y1="210" x2="928" y2="210" stroke="#1e293b" stroke-width="1"/>
   <text x="26" y="238" class="font gpu-name" fill="#c084fc">NVIDIA H800 PCIe</text>
   <text x="26" y="253" class="mono gpu-meta">80 GB · sm_90 · 350W</text>
@@ -136,5 +136,5 @@
   <rect x="712" y="597" width="22" height="11" rx="3" fill="url(#g16G)"/>
   <text x="712" y="623" class="mono val" fill="#a5b4fc">128K ViT+MP4 · 487K Text</text>
   
-  <text x="480" y="676" text-anchor="middle" class="mono" font-size="10.2" fill="#94a3b8">v0.6.0 新纪录: PRO 6000 2,865 tok/s (反超 vLLM +17.7%) &amp; 2,043万 KV · 5090 512K 92.9 · H800/A800 867万</text>
+  <text x="480" y="676" text-anchor="middle" class="mono" font-size="10.2" fill="#94a3b8">v0.6.0 实测: PRO 6000 2,820 E2E / 2,865 dec (C=128) &amp; 2,043万 KV · 5090 496K 92.9 · H800/A800 867万</text>
 </svg>

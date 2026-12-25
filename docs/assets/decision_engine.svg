@@ -27,21 +27,21 @@
   <text x="42" y="93" class="font panel-title">1. Native 0-Decode Decision Throughput (Decisions / Hour · Higher is Better)</text>
   <text x="918" y="93" text-anchor="end" class="font panel-sub">0-Decode Channel Jump + 16-tok CoW Radix (99.0% Hit) + Ragged Multi-Slot FA2</text>
 
-  <text x="42" y="120" class="font lbl">POST /v1/decide · PRO 6000 C=64 NVFP4</text>
+  <text x="42" y="120" class="font lbl">POST /v1/decide · PRO 6000 C=64 (short)</text>
   <rect x="336" y="107" width="248" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="593" y="120" class="mono val-hi">554,040 /h (153.9/s · ~13.3M/day!)</text>
+  <text x="593" y="120" class="mono val-hi">554,040 /h (153.9/s · short text)</text>
 
-  <text x="42" y="144" class="font lbl">POST /v1/decide · RTX 5090 C=32 NVFP4</text>
+  <text x="42" y="144" class="font lbl">POST /v1/decide · RTX 5090 C=32 (short)</text>
   <rect x="336" y="131" width="244" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="589" y="144" class="mono val-cy">545,040 /h (151.4/s · ~13.1M/day!)</text>
+  <text x="589" y="144" class="mono val-cy">545,040 /h (151.4/s · short text)</text>
 
-  <text x="42" y="168" class="font lbl">POST /v1/decide · H800 sm_90 C=32 Q4K</text>
+  <text x="42" y="168" class="font lbl">POST /v1/decide · H800 C=32 (short Q4K)</text>
   <rect x="336" y="155" width="128" height="16" rx="4" fill="url(#purpleGrad)"/>
   <text x="473" y="168" class="mono val-pu">286,920 /h (79.7/s · A800: 243,360 /h)</text>
 
-  <text x="42" y="192" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K)</text>
+  <text x="42" y="192" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K+ViT)</text>
   <rect x="336" y="179" width="93" height="16" rx="4" fill="url(#amberGrad)"/>
-  <text x="438" y="192" class="mono val-am">206,971 /h (57.5/s · 9.52x vs Chat · C=1 53.4ms!)</text>
+  <text x="438" y="192" class="mono val-am">206,971 /h (57.5/s · 9.52x vs Chat · 53.4ms!)</text>
 
   <rect x="24" y="236" width="912" height="156" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
   <text x="42" y="259" class="font panel-title">2. Content, MP4 Flash-Frame Video &amp; Multimodal Audit (Text / 3–9 Images / H.264 MP4)</text>

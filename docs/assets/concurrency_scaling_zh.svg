@@ -13,7 +13,7 @@
   </style>
   <rect x="2" y="2" width="956" height="440" rx="14" fill="url(#bg2)" stroke="#263244" stroke-width="1.5"/>
   <text x="32" y="34" class="font title">Glimmer-Apex v0.6.0 · 多槽投机与高并发连续批处理扩展曲线 (C = 1 → 128)</text>
-  <text x="32" y="53" class="font sub">实机 HTTP 聚合吞吐 (tok/s, 0 错误) · PRO 6000 96G 在 C=96/C=128 正式反超调优版 vLLM (2,865 tok/s)！</text>
+  <text x="32" y="53" class="font sub">实机 HTTP 聚合解码吞吐 (tok/s, 0 错误) · PRO 6000 (短输入 mt=256) 达 C=96 2,485 / C=128 2,865 tok/s！</text>
 
   <line x1="28" y1="73" x2="44" y2="73" stroke="#34d399" stroke-width="3"/><text x="49" y="77" class="font leg">PRO 6000 (96G NVFP4)</text>
   <line x1="184" y1="73" x2="200" y2="73" stroke="#38bdf8" stroke-width="2.8"/><text x="205" y="77" class="font leg">RTX 5090 (32G)</text>
@@ -29,7 +29,7 @@
   <line x1="82" y1="109" x2="922" y2="109" stroke="#1e293b" stroke-width="1"/><text x="74" y="113" text-anchor="end" class="mono axis">3000</text>
 
   <line x1="82" y1="157.1" x2="922" y2="157.1" stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="90" y="152.1" class="mono" font-size="10.2" font-weight="700" fill="#fbbf24">调优版 vLLM 峰值 (2,435)</text>
+  <text x="90" y="152.1" class="mono" font-size="10.2" font-weight="700" fill="#fbbf24">公开 vLLM C=96 参考线 (2,435)</text>
 
   <text x="106" y="385" text-anchor="middle" class="mono" font-size="11" fill="#94a3b8">C=1</text>
   <text x="202" y="385" text-anchor="middle" class="mono" font-size="11" fill="#34d399">C=4</text>
@@ -69,5 +69,5 @@
   <circle cx="648" cy="280.0" r="3.8" fill="#fbbf24" stroke="#0b1019" stroke-width="1.2"/>
   <text x="648" y="295.0" text-anchor="middle" class="mono" font-size="10.1" font-weight="700" fill="#fbbf24">988 (TP=2)</text>
 
-  <text x="480" y="420" text-anchor="middle" class="font axis">v0.6.0: PRO 6000 2,865 tok/s (反超 vLLM +17.7%) · 128槽 CUDA Graph · H800 1,377 · A800 1,112</text>
+  <text x="480" y="420" text-anchor="middle" class="font axis">v0.6.0 (短输入 mt=256): PRO 6000 2,820 E2E / 2,865 dec (C=128) · H800 1,357/1,377 · A800 1,097/1,112</text>
 </svg>

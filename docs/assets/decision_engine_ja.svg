@@ -27,19 +27,19 @@
   <text x="42" y="93" class="font panel-title">1. ネイティブ 0-Decode 意思決定スループット (件 / 時 · 高いほど優秀)</text>
   <text x="918" y="93" text-anchor="end" class="font panel-sub">0-Decode チャネル早送り + 16-tok CoW Radix (99.0% 命中) + Ragged FA2</text>
 
-  <text x="42" y="120" class="font lbl">POST /v1/decide · PRO 6000 C=64 NVFP4</text>
+  <text x="42" y="120" class="font lbl">POST /v1/decide · PRO 6000 C=64 (短文)</text>
   <rect x="336" y="107" width="248" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="593" y="120" class="mono val-hi">554,040 件/時 (153.9/秒 · 約1,330万件/日!)</text>
+  <text x="593" y="120" class="mono val-hi">554,040 件/時 (153.9/秒 · 短文分類)</text>
 
-  <text x="42" y="144" class="font lbl">POST /v1/decide · RTX 5090 C=32 NVFP4</text>
+  <text x="42" y="144" class="font lbl">POST /v1/decide · RTX 5090 C=32 (短文)</text>
   <rect x="336" y="131" width="244" height="16" rx="4" fill="url(#cyanGrad)"/>
-  <text x="589" y="144" class="mono val-cy">545,040 件/時 (151.4/秒 · 約1,310万件/日!)</text>
+  <text x="589" y="144" class="mono val-cy">545,040 件/時 (151.4/秒 · 短文分類)</text>
 
-  <text x="42" y="168" class="font lbl">POST /v1/decide · H800 sm_90 C=32 Q4K</text>
+  <text x="42" y="168" class="font lbl">POST /v1/decide · H800 C=32 (短文 Q4K)</text>
   <rect x="336" y="155" width="128" height="16" rx="4" fill="url(#purpleGrad)"/>
   <text x="473" y="168" class="mono val-pu">286,920 件/時 (79.7/秒 · A800: 243,360 件/時)</text>
 
-  <text x="42" y="192" class="font lbl">POST /v1/decide · 4090 48G C=96 (4.6K)</text>
+  <text x="42" y="192" class="font lbl">POST /v1/decide · 4090 48G (4.6K+ViT)</text>
   <rect x="336" y="179" width="93" height="16" rx="4" fill="url(#amberGrad)"/>
   <text x="438" y="192" class="mono val-am">206,971 件/時 (57.5/秒 · Chat比 9.52x · 53.4ms!)</text>
 
