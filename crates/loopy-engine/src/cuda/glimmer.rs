@@ -2655,15 +2655,29 @@ impl CudaGlimmerEngine {
                 tree_parent.clear();
                 tree_parent.push(0);
                 tree_parent.extend_from_slice(&parents);
+                let use_gpu_tree_sample = !is_greedy && !sampling.has_penalties();
+                let gpu_sp = if use_gpu_tree_sample {
+                    Some(loopy_cuda::glimmer::GlmSampleParam {
+                        temp: sampling.temperature,
+                        top_p: sampling.top_p,
+                        min_p: sampling.min_p,
+                        top_k: sampling.top_k as u32,
+                        rng_u: sampler.next_uniform_f32(),
+                        has_mask: 0,
+                        mask_slot: 0,
+                    })
+                } else {
+                    None
+                };
                 let tt = Instant::now();
-                self.ctx.forward_tree(&window, &tree_parent, &mut self.out_tok, &mut self.out_val)?;
+                self.ctx.forward_tree_sampled(&window, &tree_parent, gpu_sp, &mut self.out_tok, &mut self.out_val)?;
                 stats.target_secs += tt.elapsed().as_secs_f64();
 
                 tree_keep.clear();
                 tree_keep.push(0);
                 let mut cur = 0usize;
                 loop {
-                    let g = if is_greedy {
+                    let g = if is_greedy || use_gpu_tree_sample {
                         self.out_tok[cur]
                     } else {
                         let logits = self.ctx.logits(cur as u32)?;

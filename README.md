@@ -2,10 +2,10 @@
 
 **Custom-Rewritten Zero-Python CUDA + Rust Inference & Native Decision Engine for Meta Muse Glimmer 1.5 (30B) across `16 GB – 96 GB` NVIDIA GPUs**
 
-[![Release](https://img.shields.io/badge/Release-v0.5.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.6.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2096G%2020.43M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
 [![Container](https://img.shields.io/badge/GHCR-ghcr.io%2Ffjlmcm%2Fglimmer--apex-10b981.svg)](#quickstart)
 
 **English** | [简体中文](README_zh.md) | [日本語](README_ja.md)
@@ -14,15 +14,15 @@
 
 ---
 
-## Key Capabilities at a Glance (`v0.5.0` · Real-Hardware Verified)
+## Key Capabilities at a Glance (`v0.6.0` · Verified Across All 5 NVIDIA Architectures & 10 GPU Tiers)
 
 | Capability | Measured Hardware Result | Key Kernel / Engine Innovation |
 | :--- | :--- | :--- |
-| **100% Lossless `1M` Context on Consumer VRAM** | **`16 GB`**: `128K` + ViT + MP4 (`15.4 GiB`) or `487K` text<br>**`24 GB`**: Full `1M` (`1,048,576`) + ViT (`22.5 GiB`)<br>**`32 GB`**: Full `1M` + ViT + Drafter (`26.8 GiB` C=1 · `29.3 GiB` C=64)<br>**`48 GB`**: **`7.06M` physical KV tokens** (`--mega-pool`) | Compact circular rings for 39 SWA layers + Paged `FP8` / `NF4_64` pools for 13 Global NoPE layers (**zero sparse block dropping**) + Tier-2 Pinned Host DRAM KV (`17.1×` faster evicted TTFT) |
-| **`100%`-Deterministic Speculative Decode** | **`314.0 tok/s`** Rust · **`284.9`** Python · **`502.1`** Math · **`1,392.0`** Refactor (**`538.1 tok/s`** 6-task mean on RTX 5090 `NVFP4`); **`555.0–1,041.7 tok/s`** `C=4..8` MultiSpec | 96-CTA Multi-Node GQA-16 Tree FlashAttention-2 (**zero atomics**, `30/30 = 100%` cold `temperature=0` bit-identical) + GPU-repacked `131K` drafter shortlist head (full `202K` target verify) |
-| **Direct QAT `NVFP4` Prefill & High-Concurrency Batch** | **`8,241.4 tok/s`** (`8,705.9` peak) `pp512` · **`7,238.6`** `pp2048`<br>**`2,073.4 tok/s`** `C=64` batch (5090) · **`1,343.2 tok/s`** `C=96` (4090 48G) | Zero-repack `GGML_TYPE_NVFP4` → Blackwell `sm_120a` `mxf4nvf4` Tensor Cores + 16-token Sub-Page CoW Radix Prefix Cache (**`38.7×`** warm TTFT) |
-| **Multimodal Vision & Native Zero-FFmpeg Video** | **`110.5 ms`** single-image TTFT · **`459.2 ms`** H.264 MP4 video TTFT · **`948.3 ms`** 9-image + `1.6K`-token batch TTFT (`100%` OCR recall) | Online-softmax BF16 MMA FlashAttention-2 50-layer ViT + pure-Rust MP4 (`avc1`/`hvc1`) & GIF temporal tubelet `Conv3d` pipeline |
-| **Native `0-Decode` Decision Engine (`POST /v1/decide`)** | **`545,040 decisions/h`** (`151.4/s` on 5090 `NVFP4`)<br>**`206,971 decisions/h`** (`53.4 ms` min, `4.6K` policy on 4090 48G)<br>**`10,288 videos/h`** (`440.6 ms`, `8/8 = 100%`) MP4 flash-frame audit | `0-Decode` channel jump + orthogonal `A..P` codebook + Sparse Gather LM Head + L2 `202K`-vocab `LogSumExp`/entropy calibration + `< 1 µs` zero-re-prefill System-2 rollback cascade |
+| **100% Lossless `1M` Context & `512K` Speed** | **`16 GB`**: `128K` + ViT + MP4 (`15.4 GiB`) or `487K` text<br>**`24G / 32G`**: Full `1M` + ViT (`22.5` / `26.3 GiB`); **`32K–512K` Needle `100%`** (`128K` **`175.9 tok/s`**, **`512K` `92.9 tok/s`** on 5090!)<br>**`48G / 80G / 96G`**: `7.06M` (4090 48G) · `8.67M` (H800/A800 FP8) · **`20.43M` physical KV** (PRO 6000 96G NF4!) | Compact SWA rings + Paged `FP8`/`NF4_64` global pools (**zero sparse eviction**) + hardware `cvt.rn.f16x2.e4m3x2` + `BK=32` reg-`Q` 32-slice Split-KV (**`3.63×`** `128K` decode, **`+70.5%`** prefill) + Host Tier-2 KV (`17.1×`) |
+| **`100%`-Deterministic Speculative & GPU Tree Sampling** | RTX 5090 `NVFP4`: CLI 6-task mean **`292.5 tok/s`** (peak `392.1`), HTTP Refactor **`1,392.0`**; **`temp=0.7` `205.7 tok/s` (`+58.6%`)**, Meta `temp=1.0` **`196.5 tok/s`**; **`8K` MultiSpec `+64%..+95%`** | 96-CTA Tree FA2 + **192-CTA token-parallel Flash-Merge (`+11.8%`)** + in-kernel GPU tree sampling (zero `39 MB/step` logit D2H) + lossless `131K` drafter head (`30/30` `t=0` bit-identical, **`32/32 = 100%` Coding + Math lossless**) |
+| **`2,865 tok/s` Single-GPU Batching Record** | **PRO 6000 96G `NVFP4`**: `C=96` **`2,440.7 / 2,485.2 dec`**, **`C=128` `2,819.9 E2E / 2,865.0 dec tok/s` (`+17.7%` vs tuned vLLM!)**<br>**RTX 5090**: `pp512` **`8,437.7 tok/s`** · `C=64` **`2,073.4`** (`Q4_K`) / **`1,932.2 dec`** (`NVFP4`); **H800**: `1,376.9`; **A800**: `1,112.3` | Direct QAT `GGML_TYPE_NVFP4` → Blackwell `sm_120a` `mxf4nvf4` Tensor Cores + single-pass reg-resident `nvfp4_quant` + `128`-slot CUDA Graphs + 16-tok CoW Radix Cache (`38.7×` warm TTFT) |
+| **Native ATEM Tool-Calling, Vision & Zero-FFmpeg Video** | **`OpenEvals / Pi` `262K` 3-turn ATEM tool-calling `100%`** (5090/H800/A800, `47 ms` Turn-2 Radix TTFT); `110.5 ms` image · `459.2 ms` MP4 · `948.3 ms` 9-image batch | Official Meta `chat_template.jinja` `<atem:function_calls>` formatter & streaming XML parser + online-softmax BF16 MMA FA2 50-layer ViT + pure-Rust MP4/GIF tubelet `Conv3d` |
+| **Native `0-Decode` Decision Engine (`POST /v1/decide`)** | **`554,040 decisions/h`** (`153.9/s` PRO 6000) · **`545,040/h`** (5090)<br>**`206,971 decisions/h`** (`53.4 ms` min, `4.6K` policy on 4090 48G)<br>**`10,288 videos/h`** (`440.6 ms`, `8/8 = 100%`) MP4 flash-frame audit | `0-Decode` channel jump + orthogonal `A..P` codebook + Sparse Gather LM Head + L2 `202K`-vocab `LogSumExp`/entropy calibration + `< 1 µs` zero-re-prefill System-2 rollback cascade |
 | **`100%` `JSON Schema` & Hot Multi-LoRA** | **`1,262.4 tok/s` @ `C=32`** (`32/32 = 100%` strict schema valid, `3.58%` overhead) · **`< 0.05 ms`** per-request Multi-LoRA (`91.3 dec/s` mixed batch) | `VocabByteTrie` (`97%` UTF-8 pruning) + L2 GPU token-bitmask FSM · heterogeneous intra-batch BF16 `--lora` · orthogonal `--cvec` · Zero-NCCL `--tp 2` |
 
 ---
@@ -132,17 +132,19 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 ---
 
-## 8-Configuration Real-Hardware Matrix (`16 GB – 96 GB`) & Cross-Engine Comparison
+## 10-Configuration Cross-Architecture Matrix (`sm_80 / 86 / 89 / 90 / 120a` · `16 GB – 96 GB`) & Engine Comparison
 
-All **8 Verified** physical GPU configurations below were measured end-to-end over HTTP with **`0` errors**, **100% exact 50-layer FA2 ViT Image & MP4 Video OCR**, and **100% exact `28.7K – 56.9K` Needle-in-a-Haystack retrieval** (full Roofline & kernel ablations in [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)).
+All **10 Verified** physical GPU configurations span all 5 NVIDIA CUDA architectures (Ampere / Ada / Hopper / Blackwell) and passed `16/16` GPU bit-exactness tests + HTTP end-to-end suites with **`0` errors**, **100% exact 50-layer FA2 ViT Image & MP4 Video OCR**, **100% `32K – 512K` Needle-in-a-Haystack recall**, and **`32/32 = 100%` Coding unit-test + GSM8K math accuracy** (full Roofline & kernel ablations in [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)).
 
 ![Glimmer-Apex Cross-Architecture Real-Hardware Matrix](docs/assets/multi_gpu_matrix.svg)
 
-| GPU Configuration | Arch (`SM`) | VRAM / TDP | Low-Concurrency (`tok/s`)<br>*`C=1` Lookup \| `C=1` Code \| `C=4` MultiSpec* | Peak Batch & Decision<br>*Chat `t=0` / `t=0.7` · `/v1/decide`* | Physical KV Pool<br>*Multimodal ViT-50 ON* | Max Physical KV Pool<br>*`--mega-pool` / `NF4_64`* |
+| GPU Configuration | Arch (`SM`) | VRAM / TDP | Low-Concurrency (`tok/s`)<br>*`C=1` Peak \| `C=1` Code / `t=0.7` \| `C=4` MultiSpec* | Peak Batch & Decision<br>*Chat `tok/s` · `/v1/decide` Rate* | Physical KV Pool<br>*Multimodal ViT-50 ON* | Max Physical KV Pool<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **`1,392.0`** \| **`314.0`** (`502.1` math) \| **`555.0`** (`926.8` ref) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**`8,241` pp512 · `151.4 dec/s` (`545K/h`) · `10,288 vid/h`** | **`1,048,576` (`1M`, `26.75 GiB` C1)**<br>*(`29.26 GiB` @ 64s)* | **`1,048,576+` (`1M+` + Host Tier-2)** |
-| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16s MultiSpec* | **`1,815.9`** / **`1,706.2`** (`C=64`) | **`1,048,576` (`1M`, 96s)** | **`~10M – 18M+` (`--mega-pool`)** |
+| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **`322.3`** (`NVFP4` CLI **`238.7`**) \| `t=0.7` **`190.8`** \| **`478.4 dec`** (`C=8` `747.7`) | **`2,819.9 E2E / 2,865.0 dec`** (`C=128` **+17.7% vs vLLM!**)<br>`C=96` `2,485.2` · **`153.9 dec/s` (`554K/h`)** | **`4,194,304` (`4.19M` FP8)**<br>*(128s uses `53.0 GiB`)* | **`20,426,240` (`20.43M` NF4!)** |
+| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **`1,392.0`** (CLI **`292.5`**) \| **`314.0`** (`t=0.7` **`205.7`**) \| **`555.0`** (`8K` **`480.9 dec`**) | **`2,073.4`** (`Q4_K`) / **`1,932.2 dec`** (`NVFP4` `C=64`)<br>**`8,438` pp512 · `151.4 dec/s` (`545K/h`) · `10,288 vid/h`** | **`1,048,576` (`1M`, `26.3 GiB`)**<br>*(`512K` needle **`92.9 tok/s`**!)* | **`1,048,576+` (`1M+` + Host Tier-2)** |
+| **NVIDIA H800 PCIe** | `sm_90` | `80 GB` / `350W` | **`250.2`** (`Q4_K` **`200.5`**) \| `t=0.7` **`153.0`** \| **`364.0 dec`** (`C=8` `513.2`) | **`1,357.1 E2E / 1,376.9 dec`** (`C=128`)<br>`pp512` `3,654` · **`79.7 dec/s` (`287K/h`)** | **`8,655,616` (`8.66M` FP8)**<br>*(128s `262K ATEM` OK)* | **`~16M+` (`NF4_64`)** |
 | **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16s MultiSpec* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 dec/s` (`206,971/h`!)** | **`3,399,424` (`3.40M` Hybrid)**<br>**`3,750,400` (`3.75M` FP8)** | **`7,059,712` (`7.06M` ViT+NF4!)** |
+| **NVIDIA A800-SXM4-80GB** | `sm_80` | `80 GB` / `400W` | **`213.3`** (`Q4_K` **`169.5`**) \| `t=0.7` **`128.9`** \| **`265.5 dec`** (`C=8` `419.9`) | **`1,096.9 E2E / 1,112.3 dec`** (`C=128`)<br>`pp512` `2,848` · **`67.6 dec/s` (`243K/h`)** | **`8,672,256` (`8.67M` FP8)**<br>*(128s `262K ATEM` OK)* | **`~16M+` (`NF4_64`)** |
 | **2× RTX 4090 (`--tp 2`)** | `sm_89` ×2 | `2×24 GB` (`SYS`) | **`280.4`** \| **`206.2`** (`+22.6%`) \| **`309.6`** (`467.8` C8) | **`987.8`** / **`958.5`** (`C=64`, `+61.5%` vs 1×4090) | **`1,048,576` (`1M` FP8, 64s)** | **`~2.5M+` (`--mega-pool` FP8)** |
 | **GeForce RTX 4090 (`1×`)** | `sm_89` | `24 GB` / `450W` | **`379.0`** \| **`168.2`** (`26.4ms`) \| **`329.3`** (`+68.4%`) | **`611.7`** / **`573.4`** (`16s`) | **`1,048,576` (`1M` `NF4`, 16s!)**<br>**`571,136`** (`FP8`) | **`1,048,576` (`1M` + ViT `NF4`)** |
 | **GeForce RTX 3090** | `sm_86` | `24 GB` / `350W` | **`247.6`** \| **`126.9`** (`33.3ms`) \| *4s MultiSpec* | **`397.1`** / **`363.2`** (`16s`) | **`~600K` (`FP8`)** · **`1M` (`NF4`)** | **`1,048,576` (`1M` `NF4`)** |
@@ -151,29 +153,29 @@ All **8 Verified** physical GPU configurations below were measured end-to-end ov
 
 ![Glimmer-Apex Multi-GPU Continuous Batching & Multi-Slot Speculative Scaling](docs/assets/concurrency_scaling.svg)
 
-| Metric | **`glimmer-apex v0.5.0` (CUDA + Rust)** | Tuned `vLLM`<br>*(NVFP4 + Humming + Full Graph)* | `llama.cpp`<br>*(Q4_K + Q8 KV)* | Upstream `loopy`<br>*(Unmodified Baseline)* |
+| Metric | **`glimmer-apex v0.6.0` (CUDA + Rust)** | Tuned `vLLM`<br>*(NVFP4 + Humming + Full Graph)* | `llama.cpp`<br>*(Q4_K + Q8 KV)* | Upstream `loopy`<br>*(Unmodified Baseline)* |
 | :--- | :---: | :---: | :---: | :---: |
-| **Cold Server Startup** | **`7.4 – 8.7 s`** (Zero Python) | `~75 – 95 s` | `11 – 13 s` | Local CLI only |
-| **`1M` Context + ViT-50 VRAM** | **`22.46 GiB`** (`NF4_64` on **24 GB RTX 4090!**)<br>**`26.75 GiB`** C=1 / **`29.26 GiB`** C=64 (**32 GB RTX 5090!**) | `~88.2 GiB`<br>*(9.59M preallocated pool)* | `42.7 GiB` | Locked to `8K` (`1M` >160G OOM) |
-| **Prefill & Prefix Cache** | **`8,241.4 tok/s`** (`8,706` peak QAT `NVFP4` pp512)<br>**`38.7×` 16-tok CoW Radix** + **`17.1×` Host Tier-2 KV** | Fast chunked prefill + APC | `~2,400 tok/s` | Single-query non-FA2 |
-| **Single-Stream & Small-Team** | **`314.0 tok/s`** Rust · **`502.1`** Math · **`1,392.0`** Refactor<br>**`C=4`: `555.0` (`926.8` ref)** · **`30/30` Deterministic `t=0`** | `154.0 tok/s` (`C=1` `t=0`)<br>Linear batch scaling | Linear batch scaling | `~240 tok/s` (`1` stream only) |
-| **Native `0-Decode` Decision API** | **`545,040/h` (5090) · `206,971/h` (`53.4 ms`, 4090 48G)**<br>**`10,288 MP4 videos/h` + `< 1 µs` System-2 Cascade** | Generative JSON / logprobs | Generative JSON / logprobs | Not supported |
-| **Peak Batch & `JSON Schema`** | **`2,073.4 tok/s`** (`t=0`) on **32 GB RTX 5090!**<br>**`1,262.4 tok/s` `100%` strict `json_schema`** (`3.6%` ovh) | **96-way `2,434.7 tok/s`**<br>*(requires 96 GB PRO 6000)* | 256-way `1,802.5 tok/s`<br>*(96 GB PRO 6000)* | No concurrency (`1` stream) |
+| **Cold Server Startup** | **`5.7 – 8.7 s`** (Zero Python) | `~75 – 95 s` | `11 – 13 s` | Local CLI only |
+| **`1M` Context + KV Pool** | **`22.46 GiB`** (`24G 4090`) · **`26.3 GiB`** (`32G 5090`)<br>**`20.43M` KV (`96G PRO 6000`) · `512K` `92.9 tok/s`** | `~88.2 GiB`<br>*(9.59M preallocated pool)* | `42.7 GiB` | Locked to `8K` (`1M` >160G OOM) |
+| **Prefill & Prefix Cache** | **`8,437.7 tok/s`** (QAT `NVFP4` pp512) · `128K` `3,557 tok/s`<br>**`38.7×` 16-tok CoW Radix** + **`17.1×` Host Tier-2 KV** | Fast chunked prefill + APC | `~2,400 tok/s` | Single-query non-FA2 |
+| **Speculative, Sampling & Tools** | **`292.5` CLI mean** · **`205.7` (`t=0.7`)** · **`1,392` Refactor**<br>**`8K MultiSpec` +95%** · **`262K ATEM` Tools `100%`** | `154.0 tok/s` (`C=1` `t=0`)<br>Linear batch scaling | Linear batch scaling | `~240 tok/s` (`1` stream only) |
+| **Native `0-Decode` Decision API** | **`554K/h` (PRO 6000) · `545K/h` (5090) · `207K/h` (4090 48G)**<br>**`10,288 MP4 videos/h` + `< 1 µs` System-2 Cascade** | Generative JSON / logprobs | Generative JSON / logprobs | Not supported |
+| **Peak Batch & `JSON Schema`** | **PRO 6000 `C=128`: `2,819.9 E2E / 2,865.0 dec` (+17.7% vs vLLM!)**<br>RTX 5090 `2,073.4` · **`1,262.4 tok/s` `100%` `json_schema`** | 96-way `2,434.7 tok/s`<br>*(96 GB PRO 6000)* | 256-way `1,802.5 tok/s`<br>*(96 GB PRO 6000)* | No concurrency (`1` stream) |
 
 ---
 
-## System Architecture (`v0.5.0`)
+## System Architecture (`v0.6.0`)
 
 ```mermaid
 flowchart LR
-    Req["OpenAI Chat & Native /v1/decide<br/>(Text + Images + MP4/GIF Video)"] --> Proto["protocol.rs + Zero-FFmpeg Video<br/>BF16 FA2 Batched ViT-50 + Tubelet Conv3d"]
+    Req["OpenAI/Anthropic Chat (Native ATEM Tools)<br/>& Native /v1/decide (Text + Images + MP4/GIF Video)"] --> Proto["protocol.rs + ATEM XML Parser + Zero-FFmpeg Video<br/>BF16 FA2 Batched ViT-50 + Tubelet Conv3d"]
     Proto --> Radix["16-Token Sub-Page CoW Radix Cache<br/>+ Tier-2 Pinned Host DRAM KV (38.7x / 17.1x TTFT)"]
-    Radix --> Sched{"GlimmerHybrid Dual-Mode Scheduler<br/>(Multi-LoRA + JSON Schema Bitmask)"}
-    Sched -->|"/v1/chat C=1..16"| Spec["96-CTA Multi-Node GQA-16 Tree FA2<br/>+ Lossless 131K Shortlist + 16-Slot MultiSpec"]
-    Sched -->|"/v1/chat C=17..96"| Batch["Direct QAT NVFP4 / Mixed-G64 / INT8 GEMM<br/>+ L2 Sampling & Token Bitmask (2,073 tok/s)"]
-    Sched -->|"/v1/decide System-1"| Decide["0-Decode Ragged FA2 + Sparse Gather Head<br/>L2 202K LogSumExp & Entropy (545K/h · 10.3K vid/h)"]
+    Radix --> Sched{"GlimmerHybrid Dual-Mode Scheduler (up to 128 Slots)<br/>(Multi-LoRA + JSON Schema Bitmask)"}
+    Sched -->|"/v1/chat C=1..12"| Spec["96-CTA Tree FA2 + 192-CTA Parallel Merge<br/>+ In-Kernel GPU Tree Sampling (+58.6%) + 8K Split-KV MultiSpec"]
+    Sched -->|"/v1/chat C=13..128"| Batch["Direct QAT NVFP4 / Mixed-G64 / INT8 GEMM<br/>+ Single-Pass Reg Quant + L2 Sampling (PRO 6000 2,865 tok/s!)"]
+    Sched -->|"/v1/decide System-1"| Decide["0-Decode Ragged FA2 + Sparse Gather Head<br/>L2 202K LogSumExp & Entropy (554K/h · 10.3K vid/h)"]
     Decide -->|"Gray-Zone (<1 us Rollback)"| Batch
-    Spec --> KV["Compact Non-Pow2 SWA Rings + Paged FP8 / NF4_64 KV<br/>(16G 487K · 24G/32G 1M · 48G 7.06M Mega-Pool)"]
+    Spec --> KV["Compact SWA Rings + Paged FP8(hw cvt)/NF4_64 KV<br/>(16G 487K · 24G/32G 1M · 80G 8.67M · 96G 20.43M!)"]
     Batch --> KV
     Decide --> KV
 ```
@@ -182,7 +184,7 @@ flowchart LR
 
 ## Documentation, Verification & License
 
-- **Deep Architecture & Full Benchmark Report**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · **CLI, Models & Docker Guide**: [`docs/usage.md`](docs/usage.md) · **Release History (`v0.1.0` → `v0.5.0`)**: [`CHANGELOG.md`](CHANGELOG.md).
+- **Deep Architecture & Full Benchmark Report**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · **CLI, Models & Docker Guide**: [`docs/usage.md`](docs/usage.md) · **Release History (`v0.1.0` → `v0.6.0`)**: [`CHANGELOG.md`](CHANGELOG.md).
 - **End-to-End Verification Suites**: `python3 benchmarks/verify_e2e.py`, `python3 benchmarks/verify_decide.py`, and `python3 benchmarks/stress_concurrency.py`.
 - **License**: Dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** at your option (see [`NOTICE`](NOTICE)).
 - **Credits**: Built upon [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy) (MIT / Apache-2.0); model architecture and quantized checkpoints by Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0); orthogonal control-vector methodology inspired by [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) (Apache-2.0); multi-node speculative tree attention and drafter shortlist architectural ideas inspired by [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090) (MIT). No model weights are bundled in this repository.

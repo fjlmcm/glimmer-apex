@@ -815,6 +815,283 @@ fn glimmer_esc(text: &str) -> String {
     text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
 }
 
+fn glimmer_esc_header(text: &str) -> String {
+    glimmer_esc(text).replace(['\r', '\n'], " ")
+}
+
+fn glimmer_esc_attr(text: &str) -> String {
+    glimmer_esc_header(text)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn render_glimmer_fn_line(tool: &ChatToolDef) -> String {
+    let name_json = serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".to_string());
+    let desc_json = serde_json::to_string(tool.description.as_deref().unwrap_or(""))
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let params_json = match &tool.parameters {
+        None => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),
+        Some(serde_json::Value::Object(map)) if map.is_empty() => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string()
+        }
+        Some(serde_json::Value::Object(map)) if !map.contains_key("additionalProperties") => {
+            let mut m = map.clone();
+            m.insert("additionalProperties".to_string(), serde_json::Value::Bool(false));
+            serde_json::to_string(&serde_json::Value::Object(m))
+                .unwrap_or_else(|_| "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string())
+        }
+        Some(other) => serde_json::to_string(other)
+            .unwrap_or_else(|_| "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string()),
+    };
+    format!(
+        "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+        glimmer_esc(&name_json),
+        glimmer_esc(&desc_json),
+        glimmer_esc(&params_json)
+    )
+}
+
+fn render_glimmer_tool_defs(tools: &[ChatToolDef]) -> String {
+    let mut out = String::from(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+<atem:function_calls>\n\
+<atem:invoke name=\"$FUNCTION_NAME\">\n\
+<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n\
+...\n\
+</atem:invoke>\n\
+</atem:function_calls>\n\n\
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+Here are the functions available in JSONSchema format:\n\
+// Tool metadata\n\
+{\"name\": \"\", \"description\": \"\"}\n\
+// Function schemas",
+    );
+    for tool in tools {
+        out.push_str(&render_glimmer_fn_line(tool));
+    }
+    out.push_str(
+        "\n\n\
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n\
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n\
+to=example_tool_name_1.example_function_name_1\n\n\
+<atem:function_calls>\n\
+<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n\
+<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
+</atem:invoke>\n\
+</atem:function_calls>\n\n\
+to=example_tool_name_2.example_function_name_2\n\n\
+<atem:function_calls>\n\
+<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n\
+<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n\
+that can span\n\
+\"multiple\" lines\n\
+</atem:parameter>\n\
+<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n\
+</atem:invoke>\n\
+</atem:function_calls>\n\n\
+Tool Use Constraints:\n\
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+    );
+    out
+}
+
+fn render_glimmer_valid_recipients(tools: &[ChatToolDef]) -> String {
+    if tools.is_empty() {
+        return GLIMMER_RECIPIENTS.to_string();
+    }
+    let first = glimmer_esc_header(&tools[0].name);
+    let mut out = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+- \"tool\" or \"[tool name]\": the name of the tool to call.\n\
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n",
+    );
+    out.push_str(&format!(
+        "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., {first})\", \"user\"."
+    ));
+    out
+}
+
+fn render_glimmer_atem_call(tc: &ChatToolCall) -> String {
+    let mut out = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        glimmer_esc_attr(&tc.name)
+    );
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&tc.arguments) {
+        for (k, v) in map {
+            out.push_str(&format!("<atem:parameter name=\"{}\">", glimmer_esc_attr(&k)));
+            match v {
+                serde_json::Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                serde_json::Value::Null => out.push_str("null"),
+                serde_json::Value::String(s) => out.push_str(&glimmer_esc(&s)),
+                serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+                other => {
+                    let s = serde_json::to_string(&other).unwrap_or_default();
+                    out.push_str(&glimmer_esc(&s));
+                }
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+/// Full OpenAI/Anthropic Muse Glimmer 1.5 chat formatter matching the official `chat_template.jinja`,
+/// including native ATEM tool declarations, multi-turn `tool_calls`, `<tool_output>` responses,
+/// reasoning history, JSON instructions, and `tool_choice` directives.
+pub fn format_glimmer_openai_chat(
+    messages: &[RichChatMessage],
+    opts: &OpenAiChatFormatOptions,
+    reasoning_strength: u32,
+    current_date: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    let (mut instructions, rest) = match messages.first() {
+        Some(m) if matches!(m.role, ChatRole::System | ChatRole::Developer) => {
+            let text = glimmer_esc(&m.content)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            (text, &messages[1..])
+        }
+        _ => (String::new(), messages),
+    };
+    if let Some(ref tc_instr) = opts.tool_choice_instruction {
+        if !tc_instr.trim().is_empty() {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&glimmer_esc(tc_instr.trim()));
+        }
+    }
+    if let Some(ref ji) = opts.json_instruction {
+        if !ji.trim().is_empty() {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&glimmer_esc(ji.trim()));
+        }
+    }
+
+    let mut parts = vec![
+        GLIMMER_SYSTEM_INTRO.to_string(),
+        format!("Knowledge cutoff: {GLIMMER_KNOWLEDGE_CUTOFF}."),
+    ];
+    if let Some(date) = current_date.filter(|d| !d.is_empty()) {
+        parts.push(format!("Current date: {date}."));
+    }
+    let has_strength = instructions.to_lowercase().contains("reasoning strength:");
+    if !instructions.is_empty() {
+        parts.push(instructions);
+    }
+    if !opts.tools.is_empty() {
+        parts.push(render_glimmer_tool_defs(&opts.tools));
+    }
+    if !has_strength {
+        parts.push(format!("Reasoning strength: {reasoning_strength}."));
+    }
+    parts.push(render_glimmer_valid_recipients(&opts.tools));
+    out.push_str("<|start|>system<|message|>");
+    out.push_str(&parts.join("\n\n"));
+    out.push_str("<|eot|>");
+
+    // Build tool_call_id -> function name lookup across prior assistant messages for `<tool_output name="...">`.
+    let mut call_id_to_name = std::collections::HashMap::<String, String>::new();
+    for m in messages {
+        for tc in &m.tool_calls {
+            if let Some(ref id) = tc.id {
+                if !id.is_empty() && !tc.name.is_empty() {
+                    call_id_to_name.insert(id.clone(), tc.name.clone());
+                }
+            }
+        }
+    }
+
+    for (idx, msg) in rest.iter().enumerate() {
+        let same_next_role = rest.get(idx + 1).is_some_and(|n| n.role == msg.role);
+        let end_tok = if same_next_role { "<|eom|>" } else { "<|eot|>" };
+        match msg.role {
+            ChatRole::System => {
+                out.push_str("<|start|>system<|message|>");
+                out.push_str(&glimmer_esc(&msg.content));
+                out.push_str("<|eot|>");
+            }
+            ChatRole::Developer => {
+                out.push_str("<|start|>developer<|message|>");
+                out.push_str(&glimmer_esc(&msg.content));
+                out.push_str("<|eot|>");
+            }
+            ChatRole::User => {
+                out.push_str("<|start|>user<|message|>");
+                out.push_str(&glimmer_esc(&msg.content));
+                out.push_str("<|eot|>");
+            }
+            ChatRole::Tool => {
+                let tname = msg
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        msg.tool_call_id
+                            .as_deref()
+                            .and_then(|id| call_id_to_name.get(id).map(String::as_str))
+                    })
+                    .or_else(|| msg.tool_call_id.as_deref().filter(|s| !s.is_empty()))
+                    .unwrap_or("tool");
+                out.push_str("<|start|>tool ");
+                out.push_str(&glimmer_esc_header(tname));
+                out.push_str("<|message|><tool_output name=\"");
+                out.push_str(&glimmer_esc_attr(tname));
+                out.push_str("\">\n");
+                out.push_str(&glimmer_esc(&msg.content));
+                out.push_str("\n</tool_output><|eot|>");
+            }
+            ChatRole::Assistant | ChatRole::Model => {
+                let reasoning = msg
+                    .reasoning_content
+                    .as_deref()
+                    .filter(|s| !s.is_empty());
+                if let Some(r) = reasoning {
+                    out.push_str("<|start|>assistant to=self<|message|>");
+                    out.push_str(&glimmer_esc(r));
+                    out.push_str("<|eom|>");
+                }
+                let body = glimmer_esc(&split_glimmer_response(&msg.content).1);
+                if !msg.tool_calls.is_empty() {
+                    if !body.is_empty() {
+                        out.push_str("<|start|>assistant to=commentary<|message|>");
+                        out.push_str(&body);
+                        out.push_str("<|eom|>");
+                    }
+                    let last_i = msg.tool_calls.len() - 1;
+                    for (ci, tc) in msg.tool_calls.iter().enumerate() {
+                        out.push_str("<|start|>assistant to=");
+                        out.push_str(&glimmer_esc_header(&tc.name));
+                        out.push_str("<|message|>");
+                        out.push_str(&render_glimmer_atem_call(tc));
+                        out.push_str(if ci == last_i { end_tok } else { "<|eom|>" });
+                    }
+                } else if !body.is_empty() || reasoning.is_none() {
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                    out.push_str(&body);
+                    out.push_str("<|eot|>");
+                }
+            }
+        }
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|start|>assistant");
+    }
+    out
+}
+
 /// Muse Glimmer chat formatting with the template defaults: reasoning strength 512 and no
 /// current-date line (the Jinja template adds one from the wall clock). `enable_thinking` is
 /// ignored: the model always starts with a `to=self` message, the strength only bounds it.
@@ -981,5 +1258,54 @@ Use the appropriate recipient for each message:\n\n\
         assert_eq!(split_glimmer_response(raw), ("think".to_string(), "working. done".to_string()));
         assert_eq!(split_glimmer_response(" to=self<|message|>cut off"), ("cut off".to_string(), String::new()));
         assert_eq!(split_glimmer_response("plain text"), (String::new(), "plain text".to_string()));
+    }
+
+    #[test]
+    fn openai_glimmer_tools_and_multi_turn_atem_roundtrip() {
+        let tools = vec![ChatToolDef {
+            name: "read_file".to_string(),
+            description: Some("Read a repository file.".to_string()),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            })),
+            strict: None,
+        }];
+        let msgs = vec![
+            RichChatMessage::simple(ChatRole::System, "You are Pi."),
+            RichChatMessage::simple(ChatRole::User, "Inspect src/ring.py"),
+            RichChatMessage {
+                role: ChatRole::Assistant,
+                content: String::new(),
+                reasoning_content: Some("Need to read src/ring.py first.".to_string()),
+                tool_calls: vec![ChatToolCall {
+                    id: Some("call_1".to_string()),
+                    name: "read_file".to_string(),
+                    arguments: r#"{"path":"src/ring.py"}"#.to_string(),
+                }],
+                tool_call_id: None,
+                name: None,
+            },
+            RichChatMessage {
+                role: ChatRole::Tool,
+                content: "def ring_next(i, n): return (i + 1) % n".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".to_string()),
+                name: None,
+            },
+        ];
+        let opts = OpenAiChatFormatOptions {
+            tools,
+            ..OpenAiChatFormatOptions::default()
+        };
+        let got = format_glimmer_openai_chat(&msgs, &opts, 8, Some("2026-12-25"));
+        assert!(got.contains("// Function schemas\n{\"name\": \"read_file\""));
+        assert!(got.contains("\"additionalProperties\":false"));
+        assert!(got.contains("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., read_file)\", \"user\"."));
+        assert!(got.contains("<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/ring.py</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"));
+        assert!(got.contains("<|start|>tool read_file<|message|><tool_output name=\"read_file\">\ndef ring_next(i, n): return (i + 1) % n\n</tool_output><|eot|>"));
+        assert!(got.ends_with("<|start|>assistant"));
     }
 }

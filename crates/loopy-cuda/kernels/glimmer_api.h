@@ -28,7 +28,7 @@ extern "C" {
 #define GLM_TREE_DEPTH 16u    // tokens on a root path of a tree pass, the anchor included
 #define GLM_PAGE_TOKENS 256u  // 16 tiles of 16 keys per KV page
 #define GLM_PAGE_TILES 16u
-#define GLM_MAX_SLOTS 96u     // concurrent request slots supported by paged KV
+#define GLM_MAX_SLOTS 128u    // concurrent request slots supported by paged KV
 
 // Matrix slots of the target (loopy_glm_set_matrix).
 #define GLM_MAT_QKVG 0u
@@ -211,6 +211,9 @@ int32_t loopy_glm_forward_tree(
 int32_t loopy_glm_forward_tree_slot(
     uint64_t handle, uint32_t slot, const uint32_t* tokens, const uint8_t* parent, uint32_t n,
     uint32_t* out_tok, float* out_val);
+int32_t loopy_glm_forward_tree_slot_sampled(
+    uint64_t handle, uint32_t slot, const uint32_t* tokens, const uint8_t* parent, uint32_t n,
+    const GlmSampleParam* sample_param, uint32_t* out_tok, float* out_val);
 int32_t loopy_glm_tree_commit(uint64_t handle, const uint32_t* keep, uint32_t n_keep);
 int32_t loopy_glm_tree_commit_slot(uint64_t handle, uint32_t slot, const uint32_t* keep, uint32_t n_keep);
 int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);

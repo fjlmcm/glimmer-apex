@@ -14,7 +14,7 @@ pub const GLM_MAX_SPLIT: usize = 8;
 pub const GLM_MAX_TOPK: usize = 16;
 pub const GLM_MAX_BLOCK: usize = 16;
 pub const GLM_PAGE_TOKENS: usize = 256;
-pub const GLM_MAX_SLOTS: usize = 96;
+pub const GLM_MAX_SLOTS: usize = 128;
 pub const GLM_MAX_DECIDE_LABELS: usize = 16;
 pub const GLM_MAX_LABEL_VARS: usize = 4;
 
@@ -423,6 +423,16 @@ extern "C" {
         tokens: *const u32,
         parent: *const u8,
         n: u32,
+        out_tok: *mut u32,
+        out_val: *mut f32,
+    ) -> i32;
+    fn loopy_glm_forward_tree_slot_sampled(
+        handle: u64,
+        slot: u32,
+        tokens: *const u32,
+        parent: *const u8,
+        n: u32,
+        sample_param: *const GlmSampleParam,
         out_tok: *mut u32,
         out_val: *mut f32,
     ) -> i32;
@@ -1089,6 +1099,39 @@ impl GlmContext {
                 tokens.as_ptr(),
                 parent.as_ptr(),
                 n as u32,
+                out_tok.as_mut_ptr(),
+                out_val.as_mut_ptr(),
+            )
+        })
+    }
+
+    /// Runs a draft tree on slot `0` with optional in-kernel GPU sampling (zero D2H logit transfers
+    /// when `sample_param` is `Some` and `!has_penalties()`).
+    pub fn forward_tree_sampled(
+        &mut self,
+        tokens: &[u32],
+        parent: &[u8],
+        sample_param: Option<GlmSampleParam>,
+        out_tok: &mut [u32],
+        out_val: &mut [f32],
+    ) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 || n > GLM_MAX_TREE || parent.len() != n || out_tok.len() < n || out_val.len() < n {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer tree pass of {n} tokens (max {GLM_MAX_TREE}) with {} parents and {} output slots",
+                parent.len(),
+                out_tok.len().min(out_val.len())
+            )));
+        }
+        let sp_ptr = sample_param.as_ref().map_or(std::ptr::null(), |p| p as *const GlmSampleParam);
+        check("glimmer tree pass sampled", unsafe {
+            loopy_glm_forward_tree_slot_sampled(
+                self.handle,
+                0,
+                tokens.as_ptr(),
+                parent.as_ptr(),
+                n as u32,
+                sp_ptr,
                 out_tok.as_mut_ptr(),
                 out_val.as_mut_ptr(),
             )

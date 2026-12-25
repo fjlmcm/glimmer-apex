@@ -1,6 +1,18 @@
-# Glimmer-Apex (`v0.5.0`) · Architecture, Roofline Analysis & Cross-Architecture Empirical Benchmarks
+# Glimmer-Apex (`v0.6.0`) · Architecture, Roofline Analysis & Cross-Architecture Empirical Benchmarks
 
-> **Summary**: **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference & native decision engine (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)) engineered specifically for **Meta Muse Glimmer 1.5 (30B)** (`52`-layer hybrid `[3 × SWA-2048 + 1 × Global NoPE]` GQA `32:2` target backbone + `5`-layer `DFlash-2` block-diffusion drafter + `50`-layer `1.95B` BF16 FlashAttention-2 multimodal/video ViT).
+> **Summary**: **`glimmer-apex`** is a zero-Python, zero-PyTorch, custom-rewritten **CUDA + Rust** inference & native decision engine (deeply refactored and extended from [`loopy`](https://github.com/itsthecsguy/loopy)) engineered specifically for **Meta Muse Glimmer 1.5 (30B)** (`52`-layer hybrid `[3 × SWA-2048 + 1 × Global NoPE]` GQA `32:2` target backbone + `5`-layer `DFlash-2` block-diffusion drafter + `50`-layer `1.95B` BF16 FlashAttention-2 multimodal/video ViT), now empirically verified across **all 5 NVIDIA CUDA architectures (`sm_80 / sm_86 / sm_89 / sm_90 / sm_120a`) and 10 physical GPU configurations (`16 GB – 96 GB`)**.
+>
+> **`v0.6.0` Real-Hardware Breakthroughs (`RTX PRO 6000 96G` · `RTX 5090 32G` · `H800 PCIe 80G sm_90` · `A800 SXM4 80G sm_80`)**:
+> - **`2,865.0 tok/s` Single-GPU Batching Record & `20.43M` Physical KV Pool (`RTX PRO 6000 Blackwell 96 GB`, Official QAT `NVFP4`)**: Expanded `GLM_MAX_SLOTS = 128`, added `step_batch_sampled` CUDA Graphs up to `C=128`, tuned `NVFP4` dispatch (`SMALL_MAX=48`, `SWIGLU_MAX=64`), and fused `glm_fast_quant_only_nvfp4_kernel` into a single register-resident pass (`50%` fewer DRAM reads). On physical **RTX PRO 6000 96 GB**, `C=96 (mt=256)` hit **`2,440.7 E2E / 2,485.2 decode tok/s`** and **`C=128 (mt=256)` hit `2,819.9 E2E / 2,865.0 decode tok/s` (`+17.7%` over tuned `vLLM 2,434.7 tok/s`!)**, `/v1/decide C=64` hit **`153.9 QPS` (`554,040/h`)**, and `--mega-pool --kv-bits 4` unlocked **`20,426,240` (`20.43M`) physical `NF4_64` KV tokens** in `93.76 GiB` (`7.54s` boot).
+> - **192-CTA Token-Parallel Flash-Merge (`+11.8%` Speculative Decode) & `3×` Long-Context Global NoPE FlashAttention-2 (`RTX 5090 32 GB`)**: Rewrote prefill & tree FlashAttention-2 with register-resident `Q` (`uint4 qr[8]`), `BK=32` double-tiled SMEM, hardware `sm_89+` `cvt.rn.f16x2.e4m3x2` FP8 KV unpacking, single-cycle PTX `ex2.approx.ftz.f32`, deterministic Split-KV (`GLOBAL_ATTN_SLICES=32`, `TREE_GLOBAL_SPLITS=16`, ragged `MultiSpec` Split-KV), and **16× wider 192-CTA token-parallel Flash-Merge**:
+>   - `pp512 = 8,437.7 tok/s`, `pp2048 = 7,559.9 tok/s`, `pp4096 = 7,349.2 tok/s`, `tg128 = 78.4 tok/s`, `NVFP4 C=64 = 1,858.8 E2E / 1,932.2 dec tok/s`.
+>   - 6-prompt CLI `C=1` speculative mean jumped **`+11.8%`** (`261.49 → 292.46 tok/s`, peak **`392.09 tok/s`**, `real_model_speculative_equals_greedy = 699.3 tok/s`).
+>   - `128K` prefill accelerated **`+70.5%`** (`58.9s → 34.55s`, `3,556.9 tok/s`), `128K` plain `M=1` decode jumped **`3.63×`** (`15.2 → 55.24 tok/s`, zero extra VRAM), `128K` speculative decode jumped **`+41.5%`** (`124.2 → 175.87 tok/s`), **`32K / 128K / 262K / 512K` Needle-in-a-Haystack scored `4/4 = 100%`** on BOTH `FP8 kv8` (`92.91 tok/s @ 512K`, `26.29 GiB` 1M) and `NF4_64 kv4` (`57.95 tok/s @ 512K`, `23.24 GiB` 1M), and `8K` Split-KV `MultiSpec` jumped **`+64%..+95%` E2E / `+79%..+114%` decode** (`C=2: 252.2/301.3`, `C=4: 388.5/480.9`, `C=8: 526.6/632.4 tok/s`).
+> - **In-Kernel GPU Tree Sampling (`+58.6%` Stochastic Speedup) & Native Meta ATEM Tool-Calling (`OpenEvals / Pi` `262K`)**: `loopy_glm_forward_tree_slot_sampled` eliminates `~39 MB/step` PCIe D2H logit copies, lifting `temp=0.7, top_p=0.95` from `129.7` to **`205.7 tok/s` (`+58.6%`)** and Meta official `temp=1.0/top_p=0.95/top_k=64` to **`196.5 tok/s`**. Native ATEM formatter & streaming XML parser (`<atem:function_calls>`) passed **`100%` 3-turn `OpenEvals / Pi` tool-calling at `262K`** (`22.17 GiB`, `47 ms` Radix Turn-2 TTFT).
+> - **First Real-Hardware Verification on Hopper `H800 PCIe (sm_90)` & Ampere `A800-SXM4-80GB (sm_80)` + `32/32` Intelligence Audit**:
+>   - **H800 PCIe (`sm_90`, 80 GB, `INT4-Q4_K`)**: `16/16` GPU tests PASSED, `pp512 = 3,653.7`, `C=1 = 200.49 tok/s` (`t=0.7 = 153.0`), `C=128 = 1,357.1 E2E / 1,376.9 dec tok/s`, `/v1/decide C=32 = 79.7 QPS`, `8.66M` FP8 Mega-Pool (`78.48 GiB`, `5.72s` boot); Hopper + Blackwell ablations confirmed `PDL=0` & `ADAPTIVE_TREE=0` defaults optimal.
+>   - **A800-SXM4-80GB (`sm_80`, 80 GB, `INT4-Q4_K`)**: `16/16` GPU tests PASSED, `pp512 = 2,847.7`, `C=1 = 169.45 tok/s` (`t=0.7 = 128.9`), `C=128 = 1,096.9 E2E / 1,112.3 dec tok/s`, `/v1/decide C=32 = 67.6 QPS`, `8.67M` FP8 Mega-Pool (`78.54 GiB`, `6.03s` boot).
+>   - **32-Task Coding (real Python unit tests) + GSM8K Math Audit (`temp=0.0`)**: **`32/32 = 100.0%`** across ALL 4 configs (`NVFP4+FP8 Spec ON 14.3s` vs `Spec OFF 74.1s` **`5.18×`**, `NVFP4+NF4_64 13.7s` zero accuracy loss, `INT4-Q4_K 13.6s`).
 >
 > **`v0.5.0` Same-Machine Real-Hardware Additions (`RTX 5090 32 GB sm_120a`, `v0.5.0` vs `v0.4.0` Across Both `NVFP4` & `INT4-Q4_K`)**:
 > - **96-CTA Multi-Node GQA-16 Tensor-Core Tree FlashAttention-2 (`glm_tree_attn_flash_kernel`) + Zero-Atomic Deterministic Split-KV (`glm_tree_flash_merge_kernel`)**: Coalesces `16` speculative tree nodes × `8` GQA query heads per CTA (`16×–48×` lower KV DRAM reads, `FP16`/`FP8`/`NF4_64` Paged Global KV + SWA Ring + `64-bit anc_mask`) with CUDA-Graph-invariant `8`-way Split-KV (`96` CTAs at `M=48`) and **zero `atomicAdd`/`atomicMax`**, verified **`30/30 = 100.0%` cold uncached `temperature=0` bit-identical** (`394.9–508.4 tok/s` median) and **`472.0–498.3 tok/s` (`9.81–10.20 tok/step`, `6.40×` over `78.0 tok/s` plain)** on `real_model_speculative_equals_greedy`.
@@ -153,7 +165,48 @@ Raw empirical JSON record: [`benchmarks/results_4090_48g_decision.json`](../benc
 
 ---
 
-## 4. Reproducing `v0.3.0` Benchmarks on Any Linux GPU
+## 4. `v0.6.0` Real-Hardware Verification Matrix (`PRO 6000 96G` · `RTX 5090` · `H800 sm_90` · `A800 sm_80`)
+
+### 4.1 All-Time Single-GPU Batching Record & `20.43M` KV Pool (`RTX PRO 6000 Blackwell 96 GB`, QAT `NVFP4`)
+
+| Workload (`RTX PRO 6000 96 GB sm_120a`, QAT `NVFP4`) | `glimmer-apex v0.6.0` Measured | Reference / Note |
+| :--- | :---: | :--- |
+| **CLI Synthetic & `C=1` Speculative** | `pp512 = 7,283.0` · `tg128 = 70.0` · 6-task mean **`238.66 tok/s`** (peak `322.34`) | `temp=0.0`: `230.9` · `temp=0.7`: `190.8` · `temp=1.0`: `173.7` |
+| **MultiSpec Short (`C=2 / 4 / 8`)** | `270.8/295.9` · `418.1/478.4` · **`658.5 E2E / 747.7 dec tok/s`** | `102.1 tok/s/user` at `C=8` |
+| **`C=64` Continuous Batching (`mt=128 / 256`)** | `1,626.8 / 1,688.2` · **`2,151.4 E2E / 2,204.9 dec tok/s`** | `43.6 tok/s/user` at `C=64` |
+| **`C=96` Continuous Batching (`mt=128 / 256`)** | `1,801.7 / 1,851.0` · **`2,440.7 E2E / 2,485.2 dec tok/s`** | Beats tuned `vLLM 2,434.7 tok/s` already at `C=96`! |
+| **`C=128` Continuous Batching (`mt=128 / 256`)** | `1,988.2 / 2,033.3` · **`2,819.9 E2E / 2,865.0 dec tok/s`** | **`+17.7%` faster than tuned `vLLM 2,434.7 tok/s`!** (`30.9 tok/s/user`) |
+| **Native `/v1/decide` (`C=32 / C=64`)** | `150.3 QPS` · **`153.9 QPS` (`554,040 decisions/hour`)** | `100%` sum-to-1 calibrated probabilities |
+| **`--mega-pool --kv-bits 4` (`NF4_64`)** | **`20,426,240` (`20.43M`) physical KV tokens** (`93.76 GiB`, `7.54s` boot) | `20×` simultaneous `1M` contexts on a single GPU |
+
+### 4.2 First Real-Hardware Verification on Hopper (`H800 PCIe sm_90`) & Ampere (`A800-SXM4-80GB sm_80`)
+
+| Metric (`INT4-Q4_K` + `DFlash-2`, `16/16` GPU Tests PASSED) | **NVIDIA H800 PCIe (`sm_90`, 80 GB, 350W)** | **NVIDIA A800-SXM4-80GB (`sm_80`, 80 GB, 400W)** |
+| :--- | :---: | :---: |
+| **CLI `pp512` / `pp2048` / `tg128`** | **`3,653.7`** / `3,468.7` / `69.8 tok/s` | **`2,847.7`** / `2,683.3` / `62.0 tok/s` |
+| **HTTP `C=1` Greedy / GPU-Sampled `t=0.7`** | **`200.49`** (`250.2` peak) / **`152.99 tok/s`** | **`169.45`** (`213.3` peak) / **`128.92 tok/s`** |
+| **MultiSpec (`C=2 / 4 / 8` decode)** | `264.8` / `364.0` / **`513.2 tok/s`** | `211.8` / `265.5` / **`419.9 tok/s`** |
+| **Continuous Batch (`C=64 / 96 / 128`, `mt=256`)** | `1,243.2` / `1,331.2` / **`1,357.1 E2E · 1,376.9 dec`** | `1,023.2` / `1,088.3` / **`1,096.9 E2E · 1,112.3 dec`** |
+| **Native `/v1/decide` (`C=32`) & `262K` ATEM Tools** | **`79.7 QPS`** (`286.9K/h`) · **`ATEM OK`** | **`67.6 QPS`** (`243.4K/h`) · **`ATEM OK`** |
+| **`FP8` Mega-Pool Capacity & Boot Time** | **`8,655,616` (`8.66M`) KV** (`78.48 GiB`, `5.72s`) | **`8,672,256` (`8.67M`) KV** (`78.54 GiB`, `6.03s`) |
+| **Hopper `PDL=0 vs 1` Ablation** | `PDL=0` (`tg128 69.8, spec 199.4`) beats `PDL=1` (`67.7, 198.7`) | N/A (`sm_80`) |
+
+### 4.3 RTX 5090 Long-Context (`32K → 512K`) Needle Curve, `192-CTA` Merge, GPU Tree Sampling & `32/32` Intelligence Audit
+
+| Context Length (`RTX 5090 32 GB`, `1M` Allocation) | **`FP8 (kv8)` (`26.29 GiB`) Prefill / Decode / Recall** | **`NF4_64 (kv4)` (`23.24 GiB`) Prefill / Decode / Recall** |
+| :--- | :---: | :---: |
+| **`32K` (`~32,000` tok)** | `5.33s` / **`263.12 tok/s`** / **`HIT`** | `5.29s` / **`289.68 tok/s`** / **`HIT`** |
+| **`128K` (`~123,000` tok)** | `34.62s` (`3,557 tok/s`, **`+70.5%`**) / **`175.87 tok/s`** (`+41.5%`; plain `55.24` **`3.63×`**) / **`HIT`** | `35.1s` / **`169.40 tok/s`** / **`HIT`** |
+| **`262K` (`~255,000` tok)** | `112.74s` / **`98.66 tok/s`** / **`HIT`** | `111.8s` / **`102.62 tok/s`** / **`HIT`** |
+| **`512K` (`495,585` tok)** | `373.13s` / **`92.91 tok/s`** / **`HIT (4/4 = 100%)`** | `372.4s` / **`57.95 tok/s`** / **`HIT (4/4 = 100%)`** |
+
+- **192-CTA Flash-Merge + Single-Pass Reg `nvfp4_quant` (`RTX 5090` QAT `NVFP4`)**: `short_splits` sweep (`1→232.1`, `2→254.4`, `4→286.3`, **`8→292.46 tok/s`** vs `v0.6.0-r2` `12-CTA` merge `261.49 tok/s` = **`+11.8%` pure kernel speedup**; `pp512 = 8,437.7`, `pp2048 = 7,559.9`, `pp4096 = 7,349.2`, `NVFP4 C=64 = 1,858.8 E2E / 1,932.2 dec`).
+- **In-Kernel GPU Tree Sampling (`RTX 5090`)**: `temp=0.7, top_p=0.95` jumped **`+58.6%` (`129.7 → 205.7 tok/s`)**, official Meta `temp=1.0 / top_p=0.95 / top_k=64` hit **`196.5 tok/s`**.
+- **8K Split-KV MultiSpec (`RTX 5090`, ON vs OFF)**: `C=2` **`252.2 E2E / 301.3 dec` (`+95% / +114%`)**, `C=4` **`388.5 E2E / 480.9 dec` (`+64% / +79%`)**, `C=8` **`526.6 E2E / 632.4 dec` (`+28% / +26%`)**.
+- **32-Task Coding (real Python unit tests) + GSM8K Math Audit (`temp=0.0`)**: **`32/32 = 100.0%`** across ALL 4 configs (`NVFP4+FP8 Spec ON 14.3s` vs `Spec OFF 74.1s` **`5.18×`**, `NVFP4+NF4_64 13.7s` **0% accuracy loss**, `INT4-Q4_K 13.6s`).
+- **Ablations Confirming Clean Defaults**: `LOOPY_GLIMMER_PDL=0` beats `PDL=1` on both `RTX 5090` (`NVFP4` & `INT4-Q4_K`) and `H800 (sm_90)`; fixed tree (`47`/`15`) beats `LOOPY_GLIMMER_ADAPTIVE_TREE=1` over HTTP (`260.7` vs `248.8 tok/s`).
+
+## 5. Reproducing `v0.6.0` Benchmarks on Any Linux GPU
 
 ```bash
 # 1. Scenario A — General Generation & Hybrid Mode (Chat / Rewriting + /v1/decide + System-2 Cascade)

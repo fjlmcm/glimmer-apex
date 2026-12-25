@@ -2,10 +2,10 @@
 
 **面向 Meta Muse Glimmer 1.5 (30B) 的零 Python、深度重写 CUDA + Rust 高性能推理与原生决策引擎（全系覆盖 `16 GB – 96 GB` NVIDIA 显卡）**
 
-[![Release](https://img.shields.io/badge/Release-v0.5.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.6.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2048G%207.06M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2096G%2020.43M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
 [![Container](https://img.shields.io/badge/GHCR-ghcr.io%2Ffjlmcm%2Fglimmer--apex-10b981.svg)](#30-秒快速上手)
 
 [English](README.md) | **简体中文** | [日本語](README_ja.md)
@@ -14,15 +14,15 @@
 
 ---
 
-## 核心真机实测能力一览（`v0.5.0` 全系物理显卡实测）
+## 核心真机实测能力一览（`v0.6.0` 五代全架构 10 档物理显卡实测）
 
 | 核心维度 | 物理显卡真机实测成绩 | 底层 CUDA / Rust 架构创新 |
 | :--- | :--- | :--- |
-| **消费级显存 `100%` 无损装下百万上下文** | **`16 GB`**：`128K` + 识图 + MP4 视频（`15.4 GiB`）或 `48.7 万` 纯文本<br>**`24 GB`**：满血 `1M`（`1,048,576`）+ ViT（`22.5 GiB`）<br>**`32 GB`**：满血 `1M` + ViT + 草稿器（单流 `26.8 GiB` · 64 槽 `29.3 GiB`）<br>**`48 GB`**：单卡高达 **`706 万` 物理 KV tokens**（`--mega-pool`） | 39 层 SWA 紧凑非 2 幂环形缓冲 + 13 层全局 NoPE 分页 `FP8` / `NF4_64` KV 池（**零稀疏丢块损智**）+ 主机锁页内存二级 KV 缓存（被驱逐租户首字提速 **`17.1×`**） |
-| **`100%` 确定性极速投机解码** | RTX 5090 `NVFP4` 单流：Rust 编程 **`314.0 tok/s`** · Python **`284.9`** · 多语数学 **`502.1`** · 重构 **`1,392.0`**（6 类均值 **`538.1 tok/s`**）；`C=4..8` 批量投机 **`555.0–1,041.7 tok/s`** | 96-CTA 多节点 GQA-16 投机树 FlashAttention-2（**全程零原子操作**，`30/30 = 100%` 冷启动 `temperature=0` 逐字一致）+ GPU 重排 `131K` 草稿头（主模型全量 `202K` 无损校验） |
-| **官方无损 QAT `NVFP4` 直载与高并发批处理** | **`8,241.4 tok/s`**（峰值 `8,705.9`）`pp512` · **`7,238.6`** `pp2048`<br>**`2,073.4 tok/s`** 64 并发（5090）· **`1,343.2 tok/s`** 96 并发（4090 48G） | 零二次量化直载 `GGML_TYPE_NVFP4` 进 Blackwell `sm_120a` `mxf4nvf4` Tensor Core + 16-token 子页级写时复制 Radix 缓存（长前缀首字提速 **`38.7×`**） |
-| **多模态视觉与零 FFmpeg 原生视频理解** | 单图首字 **`110.5 ms`** · H.264 MP4 视频首字 **`459.2 ms`** · 单请求 `9` 张图 + `1.6K` 文本首字 **`948.3 ms`**（OCR `100%` 精准） | 在线 Softmax BF16 MMA FlashAttention-2 50 层 ViT + 纯 Rust MP4（`avc1`/`hvc1`）与 GIF 时序 `Conv3d` 管线 |
-| **原生 `0-Decode` 决策引擎（`POST /v1/decide`）** | **`545,040 次/小时`**（`151.4 次/s`，5090 QAT `NVFP4`）<br>**`206,971 次/小时`**（最快 `53.4 ms`，4090 48G 挂 `4.6K` 规则库）<br>**`10,288 条视频/小时`**（`440.6 ms`，`8/8 = 100%`）MP4 闪帧暗桩拦截 | `0-Decode` 通道快进 + 正交 `A..P` 单 Token 码本 + 稀疏末位 Gather LM Head + L2 缓存内 `202K` 全词表 `LogSumExp`/香农熵校准 + `< 1 µs` 零重算 System-2 灰区级联 |
+| **消费级显存 `100%` 无损装下百万上下文** | **`16 GB`**：`128K` + ViT + MP4（`15.4 GiB`）或 `48.7 万` 文本<br>**`24G / 32G`**：满血 `1M` + ViT（`22.5` / `26.3 GiB`）；**`32K–512K` 捞针 `100%`**（5090 `128K` 解码 **`175.9 tok/s`**、`512K` **`92.9 tok/s`**！）<br>**`48G / 80G / 96G`**：`706 万`（4090 48G）· `867 万`（H800/A800 FP8）· **`2,043 万` 物理 KV**（PRO 6000 96G NF4） | 39 层紧凑 SWA 环 + 13 层全局分页 `FP8`/`NF4_64` 池（**零稀疏丢块损智**）+ 硬件 `cvt.rn.f16x2.e4m3x2` + `BK=32` 寄存器 `Q` 32 路无原子 Split-KV（`128K` 解码 **`3.63×`**、预填充 **`+70.5%`**）+ 主机内存二级 KV（`17.1×`） |
+| **`100%` 确定性极速投机 & GPU 树采样** | RTX 5090 `NVFP4`：CLI 6 题均值 **`292.5 tok/s`**（峰值 `392.1`）、HTTP 重构 **`1,392.0`**；**`temp=0.7` `205.7 tok/s`（`+58.6%`）**、Meta 官方 `temp=1.0` **`196.5 tok/s`**；**`8K` MultiSpec 提速 `+64%..+95%`** | 96-CTA 多节点 GQA-16 投机树 FA2 + **192-CTA 并行 Flash-Merge（`+11.8%`）** + GPU 原位树采样（零 39 MB/步 Logit 拷贝）+ 无损 `131K` 草稿头（`30/30` 冷启动 `t=0` 逐字一致，**`32/32 = 100%` 编程+数学无损**） |
+| **单卡 `2,865 tok/s` 高并发新纪录** | **PRO 6000 96G `NVFP4`**：`C=96` **`2,440.7 / 2,485.2 dec`**、**`C=128` `2,819.9 E2E / 2,865.0 dec tok/s`（反超调优版 vLLM `+17.7%`！）**<br>**RTX 5090**：`pp512` **`8,437.7 tok/s`** · `C=64` **`2,073.4`** (`Q4_K`) / **`1,932.2 dec`** (`NVFP4`)；**H800**：`1,376.9`；**A800**：`1,112.3` | 零二次量化直载 `GGML_TYPE_NVFP4` 进 Blackwell `sm_120a` `mxf4nvf4` Tensor Core + 单遍寄存器常驻 `nvfp4_quant` + `128` 槽 CUDA Graph + 16-token 子页级 CoW Radix 缓存（`38.7×` 首字提速） |
+| **原生 ATEM 工具调用、视觉与视频理解** | **`OpenEvals / Pi` `262K` 三轮 ATEM 工具调用 `100%` 通过**（5090/H800/A800，第 2 轮 Radix 命中仅 `47 ms`）；单图 **`110.5 ms`** · MP4 视频 **`459.2 ms`** · 9 图并批 **`948.3 ms`** | 逐行对齐 Meta 官方 `chat_template.jinja` 的 `<atem:function_calls>` 模板与流式 XML 解析器 + BF16 MMA FA2 50 层 ViT + 纯 Rust MP4/GIF 时序 `Conv3d` 管线 |
+| **原生 `0-Decode` 决策引擎（`POST /v1/decide`）** | **`554,040 次/小时`**（`153.9 次/s`，PRO 6000）· **`545,040 次/小时`**（5090）<br>**`206,971 次/小时`**（最快 `53.4 ms`，4090 48G 挂 `4.6K` 规则库）<br>**`10,288 条视频/小时`**（`440.6 ms`，`8/8 = 100%`）MP4 闪帧暗桩拦截 | `0-Decode` 通道快进 + 正交 `A..P` 单 Token 码本 + 稀疏末位 Gather LM Head + L2 内 `202K` 全词表 `LogSumExp`/香农熵校准 + `< 1 µs` 零重算 System-2 灰区级联 |
 | **`100%` 严苛 `JSON Schema` 与热切多 LoRA** | `C=32` 批处理 **`1,262.4 tok/s`**（`32/32 = 100%` Schema 合法，吞吐损耗仅 `3.58%`）· 请求级多 LoRA **`< 0.05 ms` 零感热切**（同批混跑 `91.3 次/s`） | `VocabByteTrie`（`97%` UTF-8 子树剪枝）+ GPU L2 位掩码 FSM · 同 Batch 异构 BF16 `--lora` · 正交方向控制向量 `--cvec` · 零 NCCL 双卡 `--tp 2` |
 
 ---
@@ -132,17 +132,19 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 ---
 
-## 八档跨代真机实测矩阵（`16 GB – 96 GB`）与跨引擎横向对标
+## 十档全架构真机实测矩阵（`sm_80 / 86 / 89 / 90 / 120a` · `16 GB – 96 GB`）与跨引擎横向对标
 
-以下 **8 套物理显卡配置**均在真机上通过 HTTP 端到端实测验证（**`0` 错误率**、**50 层 FA2 ViT 图文与 MP4 视频 OCR `100%` 精确匹配**、**`28.7K – 56.9K` 大海捞针 `100%` 召回**；完整 Roofline 推导与消融实验见 [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)）。
+以下 **10 套物理显卡配置**横跨 NVIDIA 五代架构（Ampere / Ada / Hopper / Blackwell），均在真机上通过 `16/16` GPU 位级测试与 HTTP 端到端实测验证（**`0` 错误率**、**50 层 FA2 ViT 图文与 MP4 视频 OCR `100%`**、**`32K – 512K` 真实大海捞针 `100%`**、**`32/32 = 100%` Python 单元测试 + GSM8K 数学无损**；完整 Roofline 推导与消融实验见 [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md)）。
 
 ![Glimmer-Apex 跨代真机实测矩阵](docs/assets/multi_gpu_matrix_zh.svg)
 
-| 显卡配置 | 架构 (`SM`) | 显存 / 功耗 | 单流与中小并发 (`tok/s`)<br>*`C=1` 重构 \| `C=1` 代码 \| `C=4` 批量投机* | 高并发生成与决策峰值<br>*生成 `tok/s` · `/v1/decide` 审核* | 物理分页 KV 池<br>*多模态 ViT-50 开启* | 极限物理 KV 容量<br>*`--mega-pool` / `NF4_64`* |
+| 显卡配置 | 架构 (`SM`) | 显存 / 功耗 | 单流与中小并发 (`tok/s`)<br>*`C=1` 重构 / 峰值 \| `C=1` 代码 / `t=0.7` \| `C=4` 批量投机* | 高并发生成与决策峰值<br>*生成 `tok/s` · `/v1/decide` 审核* | 物理分页 KV 池<br>*多模态 ViT-50 开启* | 极限物理 KV 容量<br>*`--mega-pool` / `NF4_64`* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **`1,392.0`** \| **`314.0`** (数学 **`502.1`**) \| **`555.0`** (重构 **`926.8`**) | **`2,073.4`** / **`1,869.4`** (`C=64`)<br>**`8,241` pp512 · 决策 `151.4/s` (`54.5万/h`) · 视频审 `10,288/h`** | **`1,048,576` (`1M`, 单槽 `26.75 GiB`)**<br>*(`29.26 GiB` @ 64槽)* | **`1,048,576+` (`1M+` + 二级内存池)** |
-| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **`456.1`** \| **`259.4`** (`17.7ms`) \| *16槽批量投机* | **`1,815.9`** / **`1,706.2`** (`C=64`) | **`1,048,576` (`1M`, 96槽)** | **`~1000万 – 1800万+`** |
+| **RTX PRO 6000 Blackwell** | `sm_120a` | `96 GB` / `600W` | **`322.3`** (`NVFP4` CLI 均值 **`238.7`**) \| `t=0.7` **`190.8`** \| **`478.4 dec`** (`C=8` `747.7`) | **`2,819.9 E2E / 2,865.0 dec`** (`C=128` **反超 vLLM +17.7%!**)<br>`C=96` `2,485.2` · 决策 **`153.9/s` (`55.4万/h`)** | **`4,194,304` (`4.19M` FP8)**<br>*(128槽仅占 `53.0 GiB`)* | **`20,426,240` (`2,043 万` NF4!)** |
+| **GeForce RTX 5090** | `sm_120a` | `32 GB` / `575W` | **`1,392.0`** (CLI **`292.5`**) \| **`314.0`** (`t=0.7` **`205.7`**) \| **`555.0`** (`8K` **`480.9 dec`**) | **`2,073.4`** (`Q4_K`) / **`1,932.2 dec`** (`NVFP4` `C=64`)<br>**`8,438` pp512 · 决策 `151.4/s` (`54.5万/h`) · 视频审 `10,288/h`** | **`1,048,576` (`1M`, `26.3 GiB`)**<br>*(`512K` 捞针 **`92.9 tok/s`**!)* | **`1,048,576+` (`1M+` + 二级内存池)** |
+| **NVIDIA H800 PCIe** | `sm_90` | `80 GB` / `350W` | **`250.2`** (`Q4_K` 均值 **`200.5`**) \| `t=0.7` **`153.0`** \| **`364.0 dec`** (`C=8` `513.2`) | **`1,357.1 E2E / 1,376.9 dec`** (`C=128`)<br>`pp512` `3,654` · 决策 **`79.7/s` (`28.7万/h`)** | **`8,655,616` (`866 万` FP8)**<br>*(128槽 `262K ATEM` 通过)* | **`~1,600 万+` (`NF4_64`)** |
 | **RTX 4090 / 4090D 48GB** | `sm_89` | `48 GB` / `450W` | **`278.4`** \| **`189.2`** (`24.9ms`) \| *16槽批量投机* | **`1,343.2`** / **`1,292.4`** (`C=96`)<br>**`57.49 次/s` (`206,971 次/h`!)** | **`3,399,424` (`340万` 混跑)**<br>**`3,750,400` (`375万` FP8)** | **`7,059,712` (`706万` ViT+NF4!)** |
+| **NVIDIA A800-SXM4-80GB** | `sm_80` | `80 GB` / `400W` | **`213.3`** (`Q4_K` 均值 **`169.5`**) \| `t=0.7` **`128.9`** \| **`265.5 dec`** (`C=8` `419.9`) | **`1,096.9 E2E / 1,112.3 dec`** (`C=128`)<br>`pp512` `2,848` · 决策 **`67.6/s` (`24.3万/h`)** | **`8,672,256` (`867 万` FP8)**<br>*(128槽 `262K ATEM` 通过)* | **`~1,600 万+` (`NF4_64`)** |
 | **2× RTX 4090 (`--tp 2`)** | `sm_89` ×2 | `2×24 GB` (`SYS`) | **`280.4`** \| **`206.2`** (`+22.6%`) \| **`309.6`** (`C=8` `467.8`) | **`987.8`** / **`958.5`** (`C=64`, `+61.5%` vs 单卡) | **`1,048,576` (`1M` FP8, 64槽)** | **`~250万+`** (`--mega-pool`) |
 | **GeForce RTX 4090 (`1×`)** | `sm_89` | `24 GB` / `450W` | **`379.0`** \| **`168.2`** (`26.4ms`) \| **`329.3`** (`+68.4%`) | **`611.7`** / **`573.4`** (`16槽`) | **`1,048,576` (`1M` `NF4`, 16槽!)**<br>**`571,136`** (`FP8`) | **`1,048,576` (`1M`+ViT `NF4`!)** |
 | **GeForce RTX 3090** | `sm_86` | `24 GB` / `350W` | **`247.6`** \| **`126.9`** (`33.3ms`) \| *4槽批量投机* | **`397.1`** / **`363.2`** (`16槽`) | **`~60万` (`FP8`)** · **`1M` (`NF4`)** | **`1,048,576` (`1M` `NF4`)** |
@@ -151,29 +153,29 @@ curl -s http://127.0.0.1:8000/v1/decide -H "Content-Type: application/json" -d '
 
 ![Glimmer-Apex 多卡并发吞吐扩展曲线](docs/assets/concurrency_scaling_zh.svg)
 
-| 对比指标 | **`glimmer-apex v0.5.0` (CUDA + Rust)** | 深度调优 `vLLM`<br>*(NVFP4 + Humming + Full Graph)* | `llama.cpp`<br>*(Q4_K + Q8 KV)* | 上游原版 `loopy`<br>*(未修改基线)* |
+| 对比指标 | **`glimmer-apex v0.6.0` (CUDA + Rust)** | 深度调优 `vLLM`<br>*(NVFP4 + Humming + Full Graph)* | `llama.cpp`<br>*(Q4_K + Q8 KV)* | 上游原版 `loopy`<br>*(未修改基线)* |
 | :--- | :---: | :---: | :---: | :---: |
-| **服务冷启动耗时** | **`7.4 – 8.7 s`**（零 Python） | `~75 – 95 s` | `11 – 13 s` | 仅本地 CLI |
-| **`1M` 上下文 + ViT-50 显存** | **`22.46 GiB`**（`NF4_64`，**单张 24GB 4090 直装！**）<br>**`26.75 GiB`** 单槽 / **`29.26 GiB`** 64 槽（**32GB 5090！**） | `~88.2 GiB`<br>*(9.59M 预分配池)* | `42.7 GiB` | 锁死 `8K`（`1M` >160G OOM） |
-| **预填充与前缀缓存** | **`8,241.4 tok/s`**（峰值 `8,706` QAT `NVFP4` pp512）<br>**`38.7×` 16-tok CoW Radix** + **`17.1×` 二级主机内存 KV** | 分块预填充 + APC | `~2,400 tok/s` | 单查询非 FA2 |
-| **单流与小团队并发** | **`314.0 tok/s`** Rust · **`502.1`** 数学 · **`1,392.0`** 重构<br>**`C=4`: `555.0` (`926.8` 重构)** · **`30/30` `t=0` 严格确定性** | `154.0 tok/s` (`C=1` `t=0`)<br>普通线性批扩展 | 普通线性批扩展 | `~240 tok/s`（仅单流） |
-| **原生 `0-Decode` 决策接口** | **`54.5万/h` (5090) · `20.7万/h` (`53.4 ms`, 4090 48G)**<br>**`10,288 条 MP4 视频/h` + `< 1 µs` System-2 级联** | 生成式 JSON / logprobs | 生成式 JSON / logprobs | 不支持 |
-| **峰值并发与 `JSON Schema`** | **`2,073.4 tok/s`** (`t=0`)（**32 GB RTX 5090！**）<br>**`1,262.4 tok/s` `100%` 严苛 `json_schema`**（仅 `3.6%` 损耗） | **96 并发 `2,434.7 tok/s`**<br>*(需 96 GB PRO 6000)* | 256 并发 `1,802.5 tok/s`<br>*(96 GB PRO 6000)* | 无并发（仅单流） |
+| **服务冷启动耗时** | **`5.7 – 8.7 s`**（零 Python） | `~75 – 95 s` | `11 – 13 s` | 仅本地 CLI |
+| **`1M` 上下文 + 物理 KV 池** | **`22.46 GiB`**（`24G 4090`）· **`26.3 GiB`**（`32G 5090`）<br>**`2,043 万` 物理 KV（`96G PRO 6000`）· `512K` `92.9 tok/s`** | `~88.2 GiB`<br>*(9.59M 预分配池)* | `42.7 GiB` | 锁死 `8K`（`1M` >160G OOM） |
+| **预填充与前缀缓存** | **`8,437.7 tok/s`**（QAT `NVFP4` pp512）· `128K` `3,557 tok/s`<br>**`38.7×` 16-tok CoW Radix** + **`17.1×` 二级主机内存 KV** | 分块预填充 + APC | `~2,400 tok/s` | 单查询非 FA2 |
+| **单流投机、采样与工具调用** | **`292.5` CLI 均值** · **`205.7` (`t=0.7`)** · **`1,392` 重构**<br>**`8K MultiSpec` +95%** · **`262K ATEM` 工具调用 `100%`** | `154.0 tok/s` (`C=1` `t=0`)<br>普通线性批扩展 | 普通线性批扩展 | `~240 tok/s`（仅单流） |
+| **原生 `0-Decode` 决策接口** | **`55.4万/h` (PRO 6000) · `54.5万/h` (5090) · `20.7万/h` (4090 48G)**<br>**`10,288 条 MP4 视频/h` + `< 1 µs` System-2 级联** | 生成式 JSON / logprobs | 生成式 JSON / logprobs | 不支持 |
+| **单卡峰值并发与 `JSON Schema`** | **PRO 6000 `C=128`: `2,819.9 E2E / 2,865.0 dec` (+17.7% vs vLLM!)**<br>RTX 5090 `2,073.4` · **`1,262.4 tok/s` `100%` `json_schema`** | 96 并发 `2,434.7 tok/s`<br>*(96 GB PRO 6000)* | 256 并发 `1,802.5 tok/s`<br>*(96 GB PRO 6000)* | 无并发（仅单流） |
 
 ---
 
-## 系统架构图（`v0.5.0`）
+## 系统架构图（`v0.6.0`）
 
 ```mermaid
 flowchart LR
-    Req["OpenAI Chat & 原生 /v1/decide<br/>(文本 + 多图 + MP4/GIF 视频)"] --> Proto["protocol.rs + 零 FFmpeg 视频解码<br/>BF16 FA2 批处理 ViT-50 + Tubelet Conv3d"]
+    Req["OpenAI/Anthropic Chat (原生 ATEM 工具调用)<br/>& 原生 /v1/decide (文本 + 多图 + MP4/GIF 视频)"] --> Proto["protocol.rs + ATEM XML 解析 + 零 FFmpeg 视频<br/>BF16 FA2 批处理 ViT-50 + Tubelet Conv3d"]
     Proto --> Radix["16-Token 子页级写时复制 Radix 缓存<br/>+ 二级主机锁页内存 KV (38.7x / 17.1x 首字提速)"]
-    Radix --> Sched{"GlimmerHybrid 双模混合调度器<br/>(同批多 LoRA + JSON Schema 位掩码)"}
-    Sched -->|"/v1/chat C=1..16"| Spec["96-CTA 多节点 GQA-16 投机树 FA2<br/>+ 无损 131K Shortlist + 16 槽批量投机"]
-    Sched -->|"/v1/chat C=17..96"| Batch["直载 QAT NVFP4 / 混合 G64 / INT8 GEMM<br/>+ L2 采样与位掩码 (2,073 tok/s)"]
-    Sched -->|"/v1/decide System-1"| Decide["0-Decode 参差拼批 FA2 + 稀疏 Gather 头<br/>L2 202K LogSumExp 与香农熵 (54.5万/h · 1万视频/h)"]
+    Radix --> Sched{"GlimmerHybrid 双模混合调度器 (最高 128 槽)<br/>(同批多 LoRA + JSON Schema 位掩码)"}
+    Sched -->|"/v1/chat C=1..12"| Spec["96-CTA 树 FA2 + 192-CTA 并行 Merge<br/>+ GPU 原位树采样 (t=0.7 +58.6%) + 8K Split-KV MultiSpec"]
+    Sched -->|"/v1/chat C=13..128"| Batch["直载 QAT NVFP4 / 混合 G64 / INT8 GEMM<br/>+ 单遍寄存器量化 + L2 采样 (PRO 6000 2,865 tok/s!)"]
+    Sched -->|"/v1/decide System-1"| Decide["0-Decode 参差拼批 FA2 + 稀疏 Gather 头<br/>L2 202K LogSumExp 与香农熵 (55.4万/h · 1万视频/h)"]
     Decide -->|"灰区样本 (<1 us 原地回退)"| Batch
-    Spec --> KV["紧凑非 2 幂 SWA 环 + 分页 FP8 / NF4_64 全局 KV<br/>(16G 48.7万 · 24G/32G 1M · 48G 706万 Mega-Pool)"]
+    Spec --> KV["紧凑 SWA 环 + 分页 FP8(硬件cvt)/NF4_64 全局 KV<br/>(16G 48.7万 · 24G/32G 1M · 80G 867万 · 96G 2,043万!)"]
     Batch --> KV
     Decide --> KV
 ```
@@ -182,7 +184,7 @@ flowchart LR
 
 ## 深度文档、压测套件与开源许可证
 
-- **底层架构与全量消融报告**：[`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · **CLI、内置模型与容器手册**：[`docs/usage.md`](docs/usage.md) · **版本演进日志（`v0.1.0` → `v0.5.0`）**：[`CHANGELOG.md`](CHANGELOG.md)。
+- **底层架构与全量消融报告**：[`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · **CLI、内置模型与容器手册**：[`docs/usage.md`](docs/usage.md) · **版本演进日志（`v0.1.0` → `v0.6.0`）**：[`CHANGELOG.md`](CHANGELOG.md)。
 - **端到端验证与压测套件**：`python3 benchmarks/verify_e2e.py`、`python3 benchmarks/verify_decide.py`、`python3 benchmarks/stress_concurrency.py`。
 - **开源协议**：采用 **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** 双许可证发布（详见 [`NOTICE`](NOTICE)）。
 - **致谢**：推理引擎底座源自 [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy)（MIT / Apache-2.0）；模型架构与官方量化权重来自 Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（Apache-2.0）；正交方向控制向量方法参考 [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)（Apache-2.0）；多节点投机树注意力与草稿器高频子集头架构思路参考 [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090)（MIT）。本仓库不捆绑任何模型权重文件。

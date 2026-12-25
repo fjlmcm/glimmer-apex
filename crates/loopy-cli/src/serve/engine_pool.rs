@@ -2314,7 +2314,7 @@ fn run_glimmer_batch_drain<'a>(
     let mut batch_sample_params: Vec<loopy_cuda::glimmer::GlmSampleParam> = Vec::with_capacity(max_slots);
     let mut batch_out_toks: Vec<u32> = Vec::with_capacity(max_slots);
     let mut batch_spec_out: Vec<Vec<u32>> = Vec::with_capacity(16);
-    let default_spec_c = (engine.dfl_max_slots() as usize).min(16);
+    let default_spec_c = (engine.dfl_max_slots() as usize).min(12);
     let batch_spec_max_c: usize = std::env::var("LOOPY_GLIMMER_BATCH_SPEC_MAX")
         .ok()
         .and_then(|v| v.trim().parse().ok())

@@ -74,22 +74,23 @@ __device__ __forceinline__ float glm_ld_parts(
     return v;
 }
 
-// Extended-range finite 8-bit float (kv8) encoders/decoders.
+// Extended-range finite 8-bit float (kv8, exact OCP FP8 E4M3 finite range [-448, 448]) encoders/decoders.
 __device__ __forceinline__ uint8_t f32_to_kv8(float x) {
     if (!(x == x) || x == 0.0f) {
         return 0u;
     }
-    x = fmaxf(-480.0f, fminf(480.0f, x));
+    x = fmaxf(-448.0f, fminf(448.0f, x));
     const uint32_t h = __half_as_ushort(__float2half_rn(x));
     const uint32_t sign = (h >> 8) & 0x80u;
     const uint32_t hmag = h & 0x7FFFu;
     const uint32_t exp5 = hmag >> 10;
     if (exp5 >= 9u) {
         const uint32_t r = hmag + 0x3Fu + ((hmag >> 7) & 1u);
-        if ((r >> 10) > 23u) {
-            return static_cast<uint8_t>(sign | 0x7Fu);
+        const uint32_t code = (r >> 7) - 0x40u;
+        if ((r >> 10) > 23u || code >= 0x7Eu) {
+            return static_cast<uint8_t>(sign | 0x7Eu);
         }
-        return static_cast<uint8_t>(sign | ((r >> 7) - 0x40u));
+        return static_cast<uint8_t>(sign | code);
     }
     const uint32_t sub = static_cast<uint32_t>(__float2int_rn(fabsf(x) * 512.0f));
     return sub == 0u ? 0u : static_cast<uint8_t>(sign | min(sub, 8u));
@@ -108,12 +109,19 @@ __device__ __forceinline__ uint16_t kv8_to_hbits(uint32_t b) {
 }
 
 __device__ __forceinline__ unsigned long long unpack_kv8x4(uint32_t w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h01, h23;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h01) : "h"(static_cast<uint16_t>(w & 0xFFFFu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h23) : "h"(static_cast<uint16_t>(w >> 16)));
+    return static_cast<unsigned long long>(h01) | (static_cast<unsigned long long>(h23) << 32);
+#else
     const uint32_t h0 = kv8_to_hbits(w & 0xFFu);
     const uint32_t h1 = kv8_to_hbits((w >> 8) & 0xFFu);
     const uint32_t h2 = kv8_to_hbits((w >> 16) & 0xFFu);
     const uint32_t h3 = kv8_to_hbits((w >> 24) & 0xFFu);
     return static_cast<unsigned long long>(h0 | (h1 << 16))
         | (static_cast<unsigned long long>(h2 | (h3 << 16)) << 32);
+#endif
 }
 
 // Non-linear sign-magnitude 4-bit NormalFloat (NF4_64) encoders/decoders for 4-bit Global KV.
@@ -216,7 +224,9 @@ struct GlmFastPrefillAttnArgs {
     uint32_t ring_tiles;
     const GlmFa2Tile* fa2_tiles;
     uint32_t n_fa2_tiles;
+    float* part;
     float* out;
+    uint32_t n_split;
     uint64_t y_seg_stride;
     uint32_t y_seg;
     uint32_t y_stride;

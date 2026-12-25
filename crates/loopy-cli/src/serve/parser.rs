@@ -144,14 +144,16 @@ enum ParserMode {
     GlimmerHeader,
     GlimmerThinking,
     GlimmerContent,
+    GlimmerToolCall,
     GlimmerBetween,
 }
 
-/// Incremental state-machine parser for Qwen4 and Gemma 4 thinking + tool calls.
+/// Incremental state-machine parser for Qwen4, Gemma 4, and Muse Glimmer thinking + tool calls.
 ///
 /// Handles:
 /// - Qwen4 `<think>...</think>` (including when `<think>` was already part of the prompt)
 /// - Gemma 4 `<|channel>thought\n...<channel|>`
+/// - Muse Glimmer `to=self` / `to=user` / `to=commentary` / `to=<tool_name>` + ATEM `<atem:function_calls>`
 /// - Qwen4 XML `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
 /// - JSON `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`
 #[derive(Debug, Clone)]
@@ -159,6 +161,7 @@ pub struct AssistantOutputParser {
     mode: ParserMode,
     buf: String,
     tool_schemas: HashMap<String, Value>,
+    glimmer_recipient: String,
     after_block_ws: bool,
     emitted_content_since_block: bool,
     expect_optional_newline: bool,
@@ -174,6 +177,7 @@ impl AssistantOutputParser {
             },
             buf: String::new(),
             tool_schemas,
+            glimmer_recipient: String::new(),
             after_block_ws: !initially_thinking,
             emitted_content_since_block: false,
             expect_optional_newline: false,
@@ -186,6 +190,7 @@ impl AssistantOutputParser {
             mode: ParserMode::GlimmerHeader,
             buf: String::new(),
             tool_schemas,
+            glimmer_recipient: String::new(),
             after_block_ws: false,
             emitted_content_since_block: false,
             expect_optional_newline: false,
@@ -221,6 +226,16 @@ impl AssistantOutputParser {
                 }
                 ParserMode::GlimmerThinking => push_reasoning(&mut events, &rem),
                 ParserMode::GlimmerContent => push_content(&mut events, &rem),
+                ParserMode::GlimmerToolCall => {
+                    let parsed = self.try_parse_glimmer_tool_calls(&rem);
+                    if !parsed.is_empty() {
+                        for tc in parsed {
+                            events.push(ParsedEvent::ToolCall(tc));
+                        }
+                    } else {
+                        push_content(&mut events, &rem);
+                    }
+                }
                 ParserMode::GlimmerHeader | ParserMode::GlimmerBetween => {}
             }
         }
@@ -336,11 +351,15 @@ impl AssistantOutputParser {
                         let recipient = header
                             .split_whitespace()
                             .find_map(|w| w.strip_prefix("to="))
-                            .unwrap_or("user");
+                            .unwrap_or("user")
+                            .to_string();
                         let next_mode = if recipient == "self" {
                             ParserMode::GlimmerThinking
-                        } else {
+                        } else if recipient == "user" || recipient == "commentary" {
                             ParserMode::GlimmerContent
+                        } else {
+                            self.glimmer_recipient = recipient;
+                            ParserMode::GlimmerToolCall
                         };
                         self.buf.drain(..pos + MSG_TAG.len());
                         self.mode = next_mode;
@@ -348,6 +367,31 @@ impl AssistantOutputParser {
                     }
                     if self.buf.len() > 96 && !self.buf.contains("to=") && !self.buf.contains("<|") {
                         self.mode = ParserMode::GlimmerContent;
+                        continue;
+                    }
+                    break;
+                }
+
+                ParserMode::GlimmerToolCall => {
+                    const GLIMMER_CLOSE: &[&str] = &["<|eom|>", "<|eot|>", "<|start|>"];
+                    if let Some((pos, tag_len)) = find_earliest_tag(&self.buf, GLIMMER_CLOSE) {
+                        let body = self.buf[..pos].to_string();
+                        let matched = self.buf[pos..pos + tag_len].to_string();
+                        self.buf.drain(..pos + tag_len);
+                        let parsed = self.try_parse_glimmer_tool_calls(&body);
+                        if !parsed.is_empty() {
+                            for tc in parsed {
+                                events.push(ParsedEvent::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            push_content(events, &body);
+                        }
+                        self.glimmer_recipient.clear();
+                        self.mode = if matched == "<|start|>" {
+                            ParserMode::GlimmerHeader
+                        } else {
+                            ParserMode::GlimmerBetween
+                        };
                         continue;
                     }
                     break;
@@ -500,6 +544,121 @@ impl AssistantOutputParser {
 
         None
     }
+
+    /// Parses Muse Glimmer 1.5 native ATEM `<atem:function_calls><atem:invoke name="...">...</atem:invoke></atem:function_calls>`
+    /// blocks (or falls back to raw JSON arguments addressed to `self.glimmer_recipient`).
+    fn try_parse_glimmer_tool_calls(&mut self, body: &str) -> Vec<ParsedToolCall> {
+        let mut out = Vec::new();
+        let mut rest = body;
+        while let Some(inv_pos) = rest.find("<atem:invoke") {
+            let after_tag = &rest[inv_pos + "<atem:invoke".len()..];
+            let Some(open_end) = after_tag.find('>') else {
+                break;
+            };
+            let attrs = &after_tag[..open_end];
+            let fn_name = extract_xml_attr(attrs, "name")
+                .map(|s| unescape_xml_attr(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.glimmer_recipient.clone());
+            let body_start = &after_tag[open_end + 1..];
+            let (inv_body, next_rest) = if let Some(close_pos) = body_start.find("</atem:invoke>") {
+                (&body_start[..close_pos], &body_start[close_pos + "</atem:invoke>".len()..])
+            } else {
+                (body_start, "")
+            };
+            if !fn_name.is_empty() {
+                let schema = self.tool_schemas.get(&fn_name);
+                let mut args_obj = serde_json::Map::new();
+                let mut prest = inv_body;
+                while let Some(p_pos) = prest.find("<atem:parameter") {
+                    let after_p = &prest[p_pos + "<atem:parameter".len()..];
+                    let Some(p_open_end) = after_p.find('>') else {
+                        break;
+                    };
+                    let p_attrs = &after_p[..p_open_end];
+                    let key = extract_xml_attr(p_attrs, "name")
+                        .map(|s| unescape_xml_attr(&s))
+                        .unwrap_or_default();
+                    let val_region = &after_p[p_open_end + 1..];
+                    let (raw_val, p_next) = if let Some(v_end) = val_region.find("</atem:parameter>") {
+                        (&val_region[..v_end], &val_region[v_end + "</atem:parameter>".len()..])
+                    } else {
+                        (val_region, "")
+                    };
+                    if !key.is_empty() {
+                        // Official Muse Glimmer ATEM spec: spaces for string values are NOT stripped!
+                        let parsed_val = coerce_param_value(raw_val, schema, &key);
+                        args_obj.insert(key, parsed_val);
+                    }
+                    prest = p_next;
+                }
+                if let Ok(arguments_json) = serde_json::to_string(&Value::Object(args_obj)) {
+                    out.push(ParsedToolCall {
+                        id: next_tool_call_id(),
+                        name: fn_name,
+                        arguments_json,
+                    });
+                }
+            }
+            rest = next_rest;
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        // Fallback: if model emitted a JSON object directly under `to=<tool_name>`
+        let trimmed = body.trim();
+        if trimmed.starts_with('{') && !self.glimmer_recipient.is_empty() {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    let args_val = val.get("arguments").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+                    let arguments_json = match args_val {
+                        Value::String(s) => s,
+                        other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
+                    };
+                    out.push(ParsedToolCall {
+                        id: next_tool_call_id(),
+                        name: name.to_string(),
+                        arguments_json,
+                    });
+                } else if val.is_object() {
+                    if let Ok(arguments_json) = serde_json::to_string(&val) {
+                        out.push(ParsedToolCall {
+                            id: next_tool_call_id(),
+                            name: self.glimmer_recipient.clone(),
+                            arguments_json,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let dq = format!("{key}=\"");
+    if let Some(p) = attrs.find(&dq) {
+        let rest = &attrs[p + dq.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(&rest[..end]);
+        }
+    }
+    let sq = format!("{key}='");
+    if let Some(p) = attrs.find(&sq) {
+        let rest = &attrs[p + sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(&rest[..end]);
+        }
+    }
+    None
+}
+
+fn unescape_xml_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 fn push_reasoning(events: &mut Vec<ParsedEvent>, s: &str) {
@@ -649,6 +808,57 @@ mod tests {
         assert_eq!(sb2.push("abcST"), ("abc".to_string(), None));
         assert_eq!(sb2.push("XYZ"), ("STXYZ".to_string(), None));
         assert_eq!(sb2.finish(), "");
+    }
+
+    #[test]
+    fn parses_glimmer_atem_reasoning_commentary_and_parallel_tools() {
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "read_file".to_string(),
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}}),
+        );
+        let mut p = AssistantOutputParser::new_glimmer(schemas);
+        let stream = concat!(
+            " to=self<|message|>Let me inspect ring.py.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Reading src/ring.py now.<|eom|>",
+            "<|start|>assistant to=read_file<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"read_file\">\n",
+            "<atem:parameter name=\"path\">src/ring.py</atem:parameter>\n",
+            "<atem:parameter name=\"limit\">42</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let mut evs = Vec::new();
+        for ch in stream.as_bytes().chunks(7) {
+            evs.extend(p.push(std::str::from_utf8(ch).unwrap()));
+        }
+        evs.extend(p.finish());
+        let reasoning: String = evs
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ReasoningDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = evs
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ContentDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tools: Vec<&ParsedToolCall> = evs
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ToolCall(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "Let me inspect ring.py.");
+        assert_eq!(content, "Reading src/ring.py now.");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "read_file");
+        let parsed_args: Value = serde_json::from_str(&tools[0].arguments_json).unwrap();
+        assert_eq!(parsed_args, json!({"path": "src/ring.py", "limit": 42}));
     }
 
     #[test]

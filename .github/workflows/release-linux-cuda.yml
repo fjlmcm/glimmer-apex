@@ -38,7 +38,7 @@ jobs:
 
           if [[ "${{ inputs.force_rebuild }}" != "true" ]] && [[ -n "$TAG" ]]; then
             for _ in 1 2 3 4; do
-              if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "loopy-linux-x64.gz"; then
+              if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "loopy-linux-x64.gz"; then
                 echo "exists=true" >> "$GITHUB_OUTPUT"
                 echo "Release $TAG already contains verified prebuilt loopy-linux-x64.gz; skipping redundant CUDA compile and proceeding straight to GHCR image publish."
                 exit 0

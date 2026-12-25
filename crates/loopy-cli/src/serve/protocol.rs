@@ -1019,18 +1019,14 @@ fn format_for_arch(
             format_inkling2_chat_with_effort(&simple, effort)
         }
         ModelArch::Glimmer => {
-            let simple: Vec<ChatMessage> = messages
-                .iter()
-                .map(|m| ChatMessage::new(m.role, m.content.clone()))
-                .collect();
             let strength = match opts.reasoning_effort {
                 ReasoningEffort::Off | ReasoningEffort::Low => 8,
                 ReasoningEffort::High => 256,
                 ReasoningEffort::XHigh => 512,
             };
-            loopy_gguf::format_glimmer_chat_with(
-                &simple,
-                loopy_gguf::ChatFormatOptions::default(),
+            loopy_gguf::format_glimmer_openai_chat(
+                messages,
+                opts,
                 strength,
                 Some(&crate::glimmer::utc_date_today()),
             )
@@ -1352,23 +1348,6 @@ pub async fn chat_completions(
         Err(problem) => return api.error(problem),
     };
     let prompt_text = if state.arch == ModelArch::Glimmer {
-        let mut simple: Vec<ChatMessage> = rich_messages
-            .iter()
-            .map(|m| ChatMessage::new(m.role, m.content.clone()))
-            .collect();
-        if let Some(ref ji) = opts.json_instruction {
-            if simple
-                .first()
-                .is_some_and(|m| matches!(m.role, ChatRole::System | ChatRole::Developer))
-            {
-                if !simple[0].content.is_empty() {
-                    simple[0].content.push_str("\n\n");
-                }
-                simple[0].content.push_str(ji);
-            } else {
-                simple.insert(0, ChatMessage::new(ChatRole::System, ji.clone()));
-            }
-        }
         let strength = if opts.json_instruction.is_some() && !explicit_thinking {
             8
         } else {
@@ -1380,9 +1359,13 @@ pub async fn chat_completions(
                     ReasoningEffort::XHigh => 512,
                 })
         };
-        loopy_gguf::format_glimmer_chat_with(
-            &simple,
-            loopy_gguf::ChatFormatOptions::default(),
+        let mut gl_opts = opts;
+        if let Some(ref mut instr) = gl_opts.tool_choice_instruction {
+            *instr = instr.replace("`<tool_call>`", "`to=<tool_name>` with `<atem:function_calls>`");
+        }
+        loopy_gguf::format_glimmer_openai_chat(
+            &rich_messages,
+            &gl_opts,
             strength,
             Some(&crate::glimmer::utc_date_today()),
         )

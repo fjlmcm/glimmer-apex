@@ -1,175 +1,140 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" role="img" aria-label="Glimmer-Apex v0.5.0 8-Configuration Cross-Architecture Measured Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 692" width="960" height="692" role="img" aria-label="Glimmer-Apex v0.6.0 10-Configuration Cross-Architecture Matrix">
   <defs>
-    <linearGradient id="bgM" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1019"/>
-      <stop offset="100%" stop-color="#111927"/>
-    </linearGradient>
-    <linearGradient id="g5090" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#34d399"/>
-    </linearGradient>
-    <linearGradient id="g6000" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#0284c7"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
-    <linearGradient id="g4090m" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#db2777"/>
-      <stop offset="100%" stop-color="#f472b6"/>
-    </linearGradient>
-    <linearGradient id="gTP2" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#0d9488"/>
-      <stop offset="100%" stop-color="#2dd4bf"/>
-    </linearGradient>
-    <linearGradient id="g4090" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#7c3aed"/>
-      <stop offset="100%" stop-color="#a78bfa"/>
-    </linearGradient>
-    <linearGradient id="g3090" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#d97706"/>
-      <stop offset="100%" stop-color="#fbbf24"/>
-    </linearGradient>
-    <linearGradient id="gL4" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#475569"/>
-      <stop offset="100%" stop-color="#94a3b8"/>
-    </linearGradient>
-    <linearGradient id="g16G" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#818cf8"/>
-    </linearGradient>
+    <linearGradient id="bgM" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
+    <linearGradient id="g5090" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+    <linearGradient id="g6000" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+    <linearGradient id="g4090m" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#db2777"/><stop offset="100%" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="gTP2" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient>
+    <linearGradient id="g4090" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#7c3aed"/><stop offset="100%" stop-color="#a78bfa"/></linearGradient>
+    <linearGradient id="g3090" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+    <linearGradient id="gL4" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#94a3b8"/></linearGradient>
+    <linearGradient id="g16G" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#818cf8"/></linearGradient>
   </defs>
-
   <style>
-    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-    .title { font-size: 18.6px; font-weight: 700; fill: #f8fafc; }
-    .sub { font-size: 11.6px; fill: #94a3b8; }
-    .col-hdr { font-size: 12.8px; font-weight: 700; fill: #e2e8f0; }
-    .col-sub { font-size: 10.6px; fill: #94a3b8; }
-    .gpu-name { font-size: 12.4px; font-weight: 700; fill: #f8fafc; }
-    .gpu-meta { font-size: 10.4px; fill: #94a3b8; }
-    .val { font-size: 11.0px; font-weight: 700; fill: #f1f5f9; }
+    .title { font-size: 18.2px; font-weight: 700; fill: #f8fafc; }
+    .sub { font-size: 11.2px; fill: #94a3b8; }
+    .col-hdr { font-size: 12.4px; font-weight: 700; fill: #e2e8f0; }
+    .col-sub { font-size: 10.3px; fill: #94a3b8; }
+    .gpu-name { font-size: 12.2px; font-weight: 700; }
+    .gpu-meta { font-size: 10.1px; fill: #94a3b8; }
+    .val { font-size: 10.5px; font-weight: 700; }
   </style>
+  <rect x="2" y="2" width="956" height="688" rx="14" fill="url(#bgM)" stroke="#263244" stroke-width="1.5"/>
+  <text x="32" y="34" class="font title">Glimmer-Apex v0.6.0 · 10-Config All-5-Arch Real-Hardware Matrix (sm_80 → sm_120a)</text>
+  <text x="32" y="53" class="font sub">All 10 GPU tiers (16G → 96G) passed 16/16 GPU tests &amp; HTTP suites (0 errors · 100% 32K–512K Needle · 32/32 Code+Math)</text>
 
-  <rect x="2" y="2" width="956" height="596" rx="14" fill="url(#bgM)" stroke="#263244" stroke-width="1.5"/>
+  <rect x="210" y="68" width="234" height="588" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <rect x="454" y="68" width="234" height="588" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
+  <rect x="698" y="68" width="240" height="588" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
 
-  <!-- Header -->
-  <text x="32" y="36" class="font title">Glimmer-Apex v0.5.0 · 8-Config Cross-Architecture Real-Hardware Matrix</text>
-  <text x="32" y="55" class="font sub">All 8 GPU tiers (16G → 96G) verified end-to-end over HTTP (0 errors · 100% exact FA2 ViT &amp; MP4 Video OCR · 100% Needle recall)</text>
-
-  <!-- Column Containers -->
-  <rect x="210" y="72" width="234" height="498" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-  <rect x="454" y="72" width="234" height="498" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-  <rect x="698" y="72" width="240" height="498" rx="9" fill="#131c2b" stroke="#243044" stroke-width="1"/>
-
-  <text x="224" y="94" class="font col-hdr">Single &amp; MultiSpec (tok/s)</text>
-  <text x="224" y="109" class="font col-sub">C=1 Lookup | Code | C=4 Spec</text>
-
-  <text x="468" y="94" class="font col-hdr">Peak Batch &amp; Decide</text>
-  <text x="468" y="109" class="font col-sub">Chat tok/s &amp; /v1/decide Rate</text>
-
-  <text x="712" y="94" class="font col-hdr">Physical Paged KV Pool</text>
-  <text x="712" y="109" class="font col-sub">Solid: ViT ON | Dashed: Max Pool</text>
-
-  <!-- ==================== ROW 1: GeForce RTX 5090 (32 GB) ==================== -->
-  <text x="26" y="140" class="font gpu-name" fill="#34d399">GeForce RTX 5090</text>
-  <text x="26" y="156" class="mono gpu-meta">32 GB · sm_120a · NVFP4</text>
-  <rect x="224" y="128" width="196" height="12" rx="3" fill="url(#g5090)"/>
-  <text x="224" y="155" class="mono val" fill="#34d399">1,392 | 314.0 (502 math) | 555</text>
-  <rect x="468" y="128" width="197" height="12" rx="3" fill="url(#g5090)"/>
-  <text x="468" y="155" class="mono val" fill="#34d399">2,073.4 tok/s · 151.4 dec/s</text>
-  <rect x="712" y="128" width="160" height="12" rx="3" fill="url(#g5090)"/>
-  <text x="712" y="155" class="mono val" fill="#34d399">1M (26.8G C1 · 29.3G 64s)</text>
-
-  <line x1="26" y1="167" x2="928" y2="167" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 2: RTX PRO 6000 Blackwell (96 GB) ==================== -->
-  <text x="26" y="194" class="font gpu-name" fill="#38bdf8">RTX PRO 6000</text>
-  <text x="26" y="210" class="mono gpu-meta">96 GB · sm_120a · 600W</text>
-  <rect x="224" y="182" width="151" height="12" rx="3" fill="url(#g6000)"/>
-  <text x="224" y="209" class="mono val" fill="#38bdf8">456.1 | 259.4 | ViT 378.6</text>
-  <rect x="468" y="182" width="173" height="12" rx="3" fill="url(#g6000)"/>
-  <text x="468" y="209" class="mono val" fill="#38bdf8">1,815.9 (t=0) · 1,706 (t=0.7)</text>
-  <rect x="712" y="182" width="212" height="12" rx="3" fill="none" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="182" width="160" height="12" rx="3" fill="url(#g6000)"/>
-  <text x="712" y="209" class="mono val" fill="#38bdf8">1,048.6K (1M @ 96s · 10M+ Cap)</text>
-
-  <line x1="26" y1="221" x2="928" y2="221" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 3: RTX 4090 / 4090D 48GB ==================== -->
-  <text x="26" y="248" class="font gpu-name" fill="#f472b6">RTX 4090 / 4090D 48G</text>
-  <text x="26" y="264" class="mono gpu-meta">48 GB · sm_89 · 450W</text>
-  <rect x="224" y="236" width="108" height="12" rx="3" fill="url(#g4090m)"/>
-  <text x="224" y="263" class="mono val" fill="#fbcfe8">278.4 | 189.2 | ViT 327.2</text>
-  <rect x="468" y="236" width="128" height="12" rx="3" fill="url(#g4090m)"/>
-  <text x="468" y="263" class="mono val" fill="#fbcfe8">1,343.2 tok/s · 206,971 dec/h</text>
-  <rect x="712" y="236" width="210" height="12" rx="3" fill="none" stroke="#f472b6" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="236" width="192" height="12" rx="3" fill="url(#g4090m)"/>
-  <text x="712" y="263" class="mono val" fill="#fbcfe8">3.40M Hybrid · 7.06M Mega NF4!</text>
-
-  <line x1="26" y1="275" x2="928" y2="275" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 4: 2x RTX 4090 (48 GB Zero-NCCL TP=2) ==================== -->
-  <text x="26" y="302" class="font gpu-name" fill="#2dd4bf">2x RTX 4090 (TP=2)</text>
-  <text x="26" y="318" class="mono gpu-meta">2x24 GB · Zero-NCCL SYS</text>
-  <rect x="224" y="290" width="103" height="12" rx="3" fill="url(#gTP2)"/>
-  <text x="224" y="317" class="mono val" fill="#99f6e4">280.4 | 206.2 | 309.6 (468 C8)</text>
-  <rect x="468" y="290" width="94" height="12" rx="3" fill="url(#gTP2)"/>
-  <text x="468" y="317" class="mono val" fill="#99f6e4">987.8 (t=0) · 958.5 (t=0.7)</text>
-  <rect x="712" y="290" width="184" height="12" rx="3" fill="none" stroke="#2dd4bf" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="290" width="160" height="12" rx="3" fill="url(#gTP2)"/>
-  <text x="712" y="317" class="mono val" fill="#99f6e4">1M FP8 (64s · 2.5M+ Max)</text>
-
-  <line x1="26" y1="329" x2="928" y2="329" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 5: GeForce RTX 4090 (24 GB) ==================== -->
-  <text x="26" y="356" class="font gpu-name" fill="#c4b5fd">GeForce RTX 4090</text>
-  <text x="26" y="372" class="mono gpu-meta">24 GB · sm_89 · 450W</text>
-  <rect x="224" y="344" width="125" height="12" rx="3" fill="url(#g4090)"/>
-  <text x="224" y="371" class="mono val" fill="#ddd6fe">379.0 | 168.2 | 329.3 (+68%!)</text>
-  <rect x="468" y="344" width="58" height="12" rx="3" fill="url(#g4090)"/>
-  <text x="468" y="371" class="mono val" fill="#ddd6fe">611.7 (t=0) · 573.4 (t=0.7)</text>
-  <rect x="712" y="344" width="160" height="12" rx="3" fill="none" stroke="#a78bfa" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="344" width="88" height="12" rx="3" fill="url(#g4090)"/>
-  <text x="712" y="371" class="mono val" fill="#ddd6fe">571K FP8 · Full 1M (NF4!)</text>
-
-  <line x1="26" y1="383" x2="928" y2="383" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 6: GeForce RTX 3090 (24 GB) ==================== -->
-  <text x="26" y="410" class="font gpu-name" fill="#fcd34d">GeForce RTX 3090</text>
-  <text x="26" y="426" class="mono gpu-meta">24 GB · sm_86 · 350W</text>
-  <rect x="224" y="398" width="82" height="12" rx="3" fill="url(#g3090)"/>
-  <text x="224" y="425" class="mono val" fill="#fde68a">247.6 | 126.9 | ViT 172.5</text>
-  <rect x="468" y="398" width="38" height="12" rx="3" fill="url(#g3090)"/>
-  <text x="468" y="425" class="mono val" fill="#fde68a">397.1 (t=0) · 363.2 (t=0.7)</text>
-  <rect x="712" y="398" width="160" height="12" rx="3" fill="none" stroke="#fbbf24" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="398" width="90" height="12" rx="3" fill="url(#g3090)"/>
-  <text x="712" y="425" class="mono val" fill="#fde68a">~600K FP8 · 1,048.6K (1M NF4)</text>
-
-  <line x1="26" y1="437" x2="928" y2="437" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 7: NVIDIA L4 (24 GB ECC -> 22.5 GiB) ==================== -->
-  <text x="26" y="464" class="font gpu-name" fill="#cbd5e1">NVIDIA L4 (ECC)</text>
-  <text x="26" y="480" class="mono gpu-meta">22.5 GiB · sm_89 · 72W</text>
-  <rect x="224" y="452" width="35" height="12" rx="3" fill="url(#gL4)"/>
-  <text x="224" y="479" class="mono val" fill="#cbd5e1">105.0 |  49.8 | ViT  65.8</text>
-  <rect x="468" y="452" width="18" height="12" rx="3" fill="url(#gL4)"/>
-  <text x="468" y="479" class="mono val" fill="#cbd5e1">180.8 (t=0) · 169.9 (t=0.7)</text>
-  <rect x="712" y="452" width="118" height="12" rx="3" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="452" width="38" height="12" rx="3" fill="url(#gL4)"/>
-  <text x="712" y="479" class="mono val" fill="#cbd5e1">211K+ FP8 · ~729K+ NF4/Text</text>
-
-  <line x1="26" y1="491" x2="928" y2="491" stroke="#1e293b" stroke-width="1"/>
-
-  <!-- ==================== ROW 8: NVIDIA RTX A4000 (16 GB Tier) ==================== -->
-  <text x="26" y="518" class="font gpu-name" fill="#a5b4fc">RTX A4000 (16GB Tier)</text>
-  <text x="26" y="534" class="mono gpu-meta">16 GB · sm_86 · 140W G64</text>
-  <rect x="224" y="506" width="16" height="12" rx="3" fill="url(#g16G)"/>
-  <text x="224" y="533" class="mono val" fill="#c7d2fe">26.2 ViT+MP4 | 25.0 (82% BW)</text>
-  <rect x="468" y="506" width="11" height="12" rx="3" fill="url(#g16G)"/>
-  <text x="468" y="533" class="mono val" fill="#c7d2fe">65.6 tok/s (C=8, UD-IQ3_M)</text>
-  <rect x="712" y="506" width="76" height="12" rx="3" fill="none" stroke="#818cf8" stroke-width="1.3" stroke-dasharray="3,2"/>
-  <rect x="712" y="506" width="22" height="12" rx="3" fill="url(#g16G)"/>
-  <text x="712" y="533" class="mono val" fill="#c7d2fe">128K ViT+MP4 · 487K Text NF4!</text>
-
-  <text x="480" y="584" text-anchor="middle" class="mono" font-size="10.6" fill="#94a3b8">v0.5.0 Unlocks: 16GB 30B+Video · 24GB Full 1M+ViT · 32GB 5090 8,241 tok/s QAT NVFP4 &amp; 545K dec/h · 48GB 7.06M KV</text>
+  <text x="224" y="89" class="font col-hdr">Single &amp; MultiSpec (tok/s)</text>
+  <text x="224" y="104" class="font col-sub">C=1 Peak | t=0.7 | C=4 Spec</text>
+  <text x="468" y="89" class="font col-hdr">Peak Batch &amp; Decide</text>
+  <text x="468" y="104" class="font col-sub">Chat tok/s &amp; /v1/decide</text>
+  <text x="712" y="89" class="font col-hdr">Physical Paged KV Pool</text>
+  <text x="712" y="104" class="font col-sub">Solid: Active | Dashed: Max Pool</text>
+  
+  <text x="26" y="132" class="font gpu-name" fill="#34d399">RTX PRO 6000</text>
+  <text x="26" y="147" class="mono gpu-meta">96 GB · sm_120a · NVFP4</text>
+  <rect x="224" y="120" width="140" height="11" rx="3" fill="url(#g5090)"/>
+  <text x="224" y="146" class="mono val" fill="#34d399">322 | 191 (t0.7) | 478 C4</text>
+  <rect x="468" y="120" width="204" height="11" rx="3" fill="url(#g5090)"/>
+  <text x="468" y="146" class="mono val" fill="#34d399">2,865 dec (+17.7%!) · 554K/h</text>
+  <rect x="712" y="120" width="214" height="11" rx="3" fill="none" stroke="#34d399" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="120" width="150" height="11" rx="3" fill="url(#g5090)"/>
+  <text x="712" y="146" class="mono val" fill="#34d399">4.19M FP8 · 20.43M NF4!</text>
+  <line x1="26" y1="157" x2="928" y2="157" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="185" class="font gpu-name" fill="#38bdf8">GeForce RTX 5090</text>
+  <text x="26" y="200" class="mono gpu-meta">32 GB · sm_120a · NVFP4</text>
+  <rect x="224" y="173" width="198" height="11" rx="3" fill="url(#g6000)"/>
+  <text x="224" y="199" class="mono val" fill="#38bdf8">1,392 | 292.5 CLI | 206 t0.7</text>
+  <rect x="468" y="173" width="148" height="11" rx="3" fill="url(#g6000)"/>
+  <text x="468" y="199" class="mono val" fill="#38bdf8">2,073 (NVFP4 1,932) · 545K/h</text>
+  <rect x="712" y="173" width="136" height="11" rx="3" fill="none" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="173" width="128" height="11" rx="3" fill="url(#g6000)"/>
+  <text x="712" y="199" class="mono val" fill="#38bdf8">1M (26.3G · 512K 92.9 tok/s)</text>
+  <line x1="26" y1="210" x2="928" y2="210" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="238" class="font gpu-name" fill="#c084fc">NVIDIA H800 PCIe</text>
+  <text x="26" y="253" class="mono gpu-meta">80 GB · sm_90 · 350W</text>
+  <rect x="224" y="226" width="104" height="11" rx="3" fill="url(#g4090)"/>
+  <text x="224" y="252" class="mono val" fill="#c084fc">250 | 200.5 Q4K | 364 C4</text>
+  <rect x="468" y="226" width="98" height="11" rx="3" fill="url(#g4090)"/>
+  <text x="468" y="252" class="mono val" fill="#c084fc">1,376.9 dec (C=128) · 287K/h</text>
+  <rect x="712" y="226" width="192" height="11" rx="3" fill="none" stroke="#c084fc" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="226" width="168" height="11" rx="3" fill="url(#g4090)"/>
+  <text x="712" y="252" class="mono val" fill="#c084fc">8.66M FP8 · ~16M+ NF4</text>
+  <line x1="26" y1="263" x2="928" y2="263" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="291" class="font gpu-name" fill="#f472b6">RTX 4090 / 4090D 48G</text>
+  <text x="26" y="306" class="mono gpu-meta">48 GB · sm_89 · 450W</text>
+  <rect x="224" y="279" width="108" height="11" rx="3" fill="url(#g4090m)"/>
+  <text x="224" y="305" class="mono val" fill="#f472b6">278.4 | 189.2 | ViT 327.2</text>
+  <rect x="468" y="279" width="96" height="11" rx="3" fill="url(#g4090m)"/>
+  <text x="468" y="305" class="mono val" fill="#f472b6">1,343.2 (C=96) · 207K/h!</text>
+  <rect x="712" y="279" width="182" height="11" rx="3" fill="none" stroke="#f472b6" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="279" width="152" height="11" rx="3" fill="url(#g4090m)"/>
+  <text x="712" y="305" class="mono val" fill="#f472b6">3.40M Mix · 7.06M Mega NF4</text>
+  <line x1="26" y1="316" x2="928" y2="316" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="344" class="font gpu-name" fill="#2dd4bf">A800-SXM4-80GB</text>
+  <text x="26" y="359" class="mono gpu-meta">80 GB · sm_80 · 400W</text>
+  <rect x="224" y="332" width="86" height="11" rx="3" fill="url(#gTP2)"/>
+  <text x="224" y="358" class="mono val" fill="#2dd4bf">213 | 169.5 Q4K | 266 C4</text>
+  <rect x="468" y="332" width="79" height="11" rx="3" fill="url(#gTP2)"/>
+  <text x="468" y="358" class="mono val" fill="#2dd4bf">1,112.3 dec (C=128) · 243K/h</text>
+  <rect x="712" y="332" width="192" height="11" rx="3" fill="none" stroke="#2dd4bf" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="332" width="168" height="11" rx="3" fill="url(#gTP2)"/>
+  <text x="712" y="358" class="mono val" fill="#2dd4bf">8.67M FP8 · ~16M+ NF4</text>
+  <line x1="26" y1="369" x2="928" y2="369" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="397" class="font gpu-name" fill="#5eead4">2x RTX 4090 (TP=2)</text>
+  <text x="26" y="412" class="mono gpu-meta">2x24 GB · Zero-NCCL SYS</text>
+  <rect x="224" y="385" width="94" height="11" rx="3" fill="url(#gTP2)"/>
+  <text x="224" y="411" class="mono val" fill="#5eead4">280.4 | 206.2 | 309.6 C4</text>
+  <rect x="468" y="385" width="70" height="11" rx="3" fill="url(#gTP2)"/>
+  <text x="468" y="411" class="mono val" fill="#5eead4">987.8 (t=0) · 958.5 (t=0.7)</text>
+  <rect x="712" y="385" width="150" height="11" rx="3" fill="none" stroke="#5eead4" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="385" width="128" height="11" rx="3" fill="url(#gTP2)"/>
+  <text x="712" y="411" class="mono val" fill="#5eead4">1M FP8 (64s · 2.5M+ Max)</text>
+  <line x1="26" y1="422" x2="928" y2="422" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="450" class="font gpu-name" fill="#a78bfa">GeForce RTX 4090</text>
+  <text x="26" y="465" class="mono gpu-meta">24 GB · sm_89 · 450W</text>
+  <rect x="224" y="438" width="118" height="11" rx="3" fill="url(#g4090)"/>
+  <text x="224" y="464" class="mono val" fill="#a78bfa">379.0 | 168.2 | 329.3 C4</text>
+  <rect x="468" y="438" width="44" height="11" rx="3" fill="url(#g4090)"/>
+  <text x="468" y="464" class="mono val" fill="#a78bfa">611.7 (t=0) · 573.4 (t=0.7)</text>
+  <rect x="712" y="438" width="128" height="11" rx="3" fill="none" stroke="#a78bfa" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="438" width="72" height="11" rx="3" fill="url(#g4090)"/>
+  <text x="712" y="464" class="mono val" fill="#a78bfa">571K FP8 · Full 1M NF4!</text>
+  <line x1="26" y1="475" x2="928" y2="475" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="503" class="font gpu-name" fill="#fcd34d">GeForce RTX 3090</text>
+  <text x="26" y="518" class="mono gpu-meta">24 GB · sm_86 · 350W</text>
+  <rect x="224" y="491" width="78" height="11" rx="3" fill="url(#g3090)"/>
+  <text x="224" y="517" class="mono val" fill="#fcd34d">247.6 | 126.9 | ViT 172.5</text>
+  <rect x="468" y="491" width="28" height="11" rx="3" fill="url(#g3090)"/>
+  <text x="468" y="517" class="mono val" fill="#fcd34d">397.1 (t=0) · 363.2 (t=0.7)</text>
+  <rect x="712" y="491" width="128" height="11" rx="3" fill="none" stroke="#fcd34d" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="491" width="74" height="11" rx="3" fill="url(#g3090)"/>
+  <text x="712" y="517" class="mono val" fill="#fcd34d">~600K FP8 · Full 1M NF4</text>
+  <line x1="26" y1="528" x2="928" y2="528" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="556" class="font gpu-name" fill="#cbd5e1">NVIDIA L4 (ECC)</text>
+  <text x="26" y="571" class="mono gpu-meta">22.5 GiB · sm_89 · 72W</text>
+  <rect x="224" y="544" width="34" height="11" rx="3" fill="url(#gL4)"/>
+  <text x="224" y="570" class="mono val" fill="#cbd5e1">105.0 |  49.8 | ViT  65.8</text>
+  <rect x="468" y="544" width="13" height="11" rx="3" fill="url(#gL4)"/>
+  <text x="468" y="570" class="mono val" fill="#cbd5e1">180.8 (t=0) · 169.9 (t=0.7)</text>
+  <rect x="712" y="544" width="96" height="11" rx="3" fill="none" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="544" width="36" height="11" rx="3" fill="url(#gL4)"/>
+  <text x="712" y="570" class="mono val" fill="#cbd5e1">211K+ FP8 · 729K+ Text</text>
+  <line x1="26" y1="581" x2="928" y2="581" stroke="#1e293b" stroke-width="1"/>
+  <text x="26" y="609" class="font gpu-name" fill="#a5b4fc">RTX A4000 (16GB)</text>
+  <text x="26" y="624" class="mono gpu-meta">16 GB · sm_86 · 140W G64</text>
+  <rect x="224" y="597" width="16" height="11" rx="3" fill="url(#g16G)"/>
+  <text x="224" y="623" class="mono val" fill="#a5b4fc">26.2 ViT+MP4 | 25.0 (82% BW)</text>
+  <rect x="468" y="597" width="8" height="11" rx="3" fill="url(#g16G)"/>
+  <text x="468" y="623" class="mono val" fill="#a5b4fc">65.6 tok/s (C=8, UD-IQ3_M)</text>
+  <rect x="712" y="597" width="68" height="11" rx="3" fill="none" stroke="#a5b4fc" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <rect x="712" y="597" width="22" height="11" rx="3" fill="url(#g16G)"/>
+  <text x="712" y="623" class="mono val" fill="#a5b4fc">128K ViT+MP4 · 487K Text</text>
+  
+  <text x="480" y="676" text-anchor="middle" class="mono" font-size="10.2" fill="#94a3b8">v0.6.0 Records: PRO 6000 2,865 tok/s (+17.7% vs vLLM) &amp; 20.43M KV · 5090 512K 92.9 tok/s · H800/A800 8.67M KV</text>
 </svg>
