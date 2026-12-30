@@ -1,110 +1,118 @@
-# HTTP API
+# Glimmer-Apex HTTP API Reference (`v0.7.0`)
 
-[Quickstart](../README.md#quickstart) · [Python clients](usage.md#python-clients) · [Streaming](#streaming) · [Errors](#errors) · [Upgrading](#upgrading)
+[Quickstart](../README.md#quickstart) · [Usage Guide](usage.md) · [Multimodal Vision & Zero-FFmpeg Video](#multimodal-vision--zero-ffmpeg-video) · [Native `0-Decode` Decision Engine (`POST /v1/decide`)](#native-0-decode-multimodal-decision-engine-post-v1decide) · [Streaming](#streaming) · [Errors](#errors)
 
-One server loads one model. Use `http://127.0.0.1:8080/v1` as the OpenAI base URL and `http://127.0.0.1:8080` for Anthropic. Send JSON with `Content-Type: application/json`. The request body limit is 16 MiB.
+One `loopy serve` process serves **Meta Muse Glimmer 1.5 (30B)** across both general text/multimodal generation (`POST /v1/chat/completions`, `POST /v1/messages`) and native `0-decode` calibrated decision making (`POST /v1/decide`) simultaneously. Use `http://127.0.0.1:8000/v1` as the OpenAI base URL and `http://127.0.0.1:8000` for Anthropic (`deploy_local_gpu.sh` and Docker bind `8000`; bare `loopy serve` without `--port` defaults to `8080`). Send JSON with `Content-Type: application/json`.
 
 ## Routes
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /v1/models` | List the primary model ID first, then accepted aliases |
-| `GET /v1/models/{id}` | Look up one ID, including names such as `org/model` |
-| `POST /v1/chat/completions` | Generate an assistant message |
-| `POST /v1/completions` | Continue one raw text prompt |
-| `POST /v1/messages` | Generate an Anthropic-style message |
-| `GET /v1/status` | Inspect context size, output default, queue limit, timeout, throughput and active requests |
-| `GET /metrics` | Read Prometheus metrics |
-| `GET /health` | See the model, backend and readiness state |
-| `GET /ready` | Check readiness. Returns 503 while draining |
+| `GET /v1/models` & `GET /v1/models/{id}` | List the loaded primary model ID, accepted aliases, and active Multi-LoRA adapter IDs |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (text, `image_url`, zero-FFmpeg `video_url` MP4/MOV/WebM/GIF, `video_frames`, native Meta ATEM tool-calling, `to=self` reasoning tiers, GPU token-bitmask `json_schema`) |
+| `POST /v1/completions` | Raw text completion (supports `min_tokens`, `ignore_eos`, GPU L2 sampling, and concurrent batching) |
+| `POST /v1/messages` | Anthropic Messages API (including native `type: "image"` blocks, `thinking` blocks, and tools) |
+| **`POST /v1/decide`** | **Native `0-Decode` 30B Multimodal & Flash-Frame Video Decision Engine: orthogonal `A..P` single-token codebook, `202,048`-vocab L2 `LogSumExp` & Shannon entropy calibration, and `< 1 µs` System-2 `to=self` rollback cascade** |
+| `GET /v1/status` | Inspect context size, physical Global KV pool capacity (`FP8` / `NF4_64` / `NVFP4`), Tier-2 host cache hits, throughput, and active slots |
+| `GET /metrics` | Prometheus metrics (TTFT/TPOT histograms, KV page occupancy, speculative acceptance, decision QPS) |
+| `GET /health` & `GET /v1/health` | Model, backend, `vision: true/false`, `vision_dynamic`, and readiness state (`InferMesh` & OpenAI compatible) |
+| `GET /ready` | Readiness probe (`200` when ready, `503` while draining) |
 
-When authentication is enabled, send `Authorization: Bearer <key>` or `x-api-key: <key>` to `/v1/*` and `/metrics`. The UI, health and readiness routes remain public. See [network settings](usage.md#authentication-and-network-access).
+When authentication is enabled (`LOOPY_API_KEY` or `--api-key`), send `Authorization: Bearer <key>` or `x-api-key: <key>` to `/v1/*` and `/metrics`.
 
-Use the exact `model` ID or alias listed by the server. If omitted, Loopy uses the primary ID. Set `--model-alias` to expose a stable name across file changes. Loopy echoes the selected ID in the response.
-
-## Generation
-
-These are minimal request bodies for a default local server. SDKs may require additional fields such as `model`. All three endpoints support `stream`, which defaults to `false`.
-
-**OpenAI chat** accepts a nonempty `messages` array. Use `system`, `developer`, `user`, `assistant` or `tool` roles. Pass a string or text parts for content. An assistant message with tool calls can omit content.
+## Chat Completions, Native ATEM Tools, Reasoning & GPU JSON Schema
 
 ```json
-{"messages":[{"role":"user","content":"Explain a KV cache in one sentence."}],"max_completion_tokens":64}
+{
+  "model": "Muse-Glimmer-1.5-30B-Apex",
+  "messages": [{"role": "user", "content": "Implement an O(1) LRU cache in Python."}],
+  "temperature": 0.0,
+  "max_completion_tokens": 512
+}
 ```
 
-**Text completion** accepts one string or a one-element string array. Send separate requests for multiple prompts. The scheduler can batch concurrent requests.
-
-```json
-{"prompt":"The capital of France is","max_tokens":8,"stop":["\n"]}
-```
-
-**Anthropic Messages** accepts `user` and `assistant` messages. Put system instructions in the top-level `system` field. Use `stop_sequences` for custom stops.
-
-```json
-{"system":"Keep it brief.","messages":[{"role":"user","content":"What is a token?"}],"max_tokens":64}
-```
-
-### Defaults and limits
+### Defaults, Sampling & `v0.7.0` 4-Suite Evaluation Fields
 
 | Field | Default | Behavior |
 | --- | --- | --- |
-| `max_tokens` | 2,048 | Positive output limit. Chat also accepts `max_completion_tokens`. Send only one. |
-| `temperature` | 0 | Greedy by default. Range 0 to 2 for OpenAI routes, 0 to 1 for Messages. |
-| `top_p` | 0.95 | Range 0 to 1 |
-| `top_k` | 64 | Nonnegative integer. Zero disables the cutoff. |
-| `stop` or `stop_sequences` | None | Up to 16 nonempty strings, 256 bytes each. OpenAI also accepts one string. The response excludes the matched stop. |
-| `n` | 1 | OpenAI routes support one choice. |
-| `stream` | `false` | Set to `true` for server-sent events. |
+| `max_tokens` / `max_completion_tokens` | `2048` | Positive output limit; when `to=self` reasoning is active, `LOOPY_GLIMMER_THINK_RESERVE` (default `64`) reserves budget so `to=user` answers are never clipped |
+| `min_tokens` & `ignore_eos` | `0` / `false` | Suppress EOS/EOT tokens on GPU & host until `min_tokens` are emitted (`club-3090` fixed-budget matrix compatible) |
+| `temperature` | `0` | Greedy by default (`100%` cold deterministic via zero-atomic Split-KV); `temp > 0` runs in-kernel GPU tree sampling (`347.7 tok/s` @ `t=0.7` on PRO 6000) |
+| `top_p` / `top_k` / `min_p` | `0.95` / `64` / `0` | Executed directly inside GPU L2 (`192 B` D2H instead of `38.8 MB` host logit transfers) |
+| `presence_penalty` / `frequency_penalty` / `repetition_penalty` | `0` / `0` / `1.0` | Supported across single-stream and `C=1..128` batching |
+| `reasoning_effort` | `medium` / model default | Accepts `off`, `low`, `medium`, `high`, `xhigh` (`enable_thinking: true/false` also supported); reasoning streams in `delta.reasoning_content` / `message.reasoning_content` |
+| `response_format` | unconstrained | Pass `{"type": "json_schema", "json_schema": {...}}` for **`100%` schema-valid** GPU `VocabByteTrie` token-bitmask enforcement (`~3.6%` overhead at `C=32`) |
+| `tools` & `tool_choice` | none | Formatted into Meta's native **ATEM XML** (`<atem:function_calls><atem:invoke ...>`) and streamed/parsed back into standard OpenAI `tool_calls` / Anthropic `tool_use` (`100%` `OpenEvals / Pi` verified at `262K`) |
 
-OpenAI routes also accept an unsigned 64-bit `seed`. The server uses a fixed seed by default. `min_p` ranges from 0 to 1. Both `presence_penalty` and `frequency_penalty` range from -2 to 2. All three default to 0. `repetition_penalty` ranges from 0.1 to 10 and defaults to 1.
+### Response Accounting & Telemetry Headers
 
-Check `greedy_only` in `/health` or `/v1/status`. Gemma with multiple slots requires greedy decoding without penalties. To sample, run `loopy serve gemma4-26b --parallel 1`. Qwen4 and Inkling 2 serving require CUDA.
+- `usage` reports `prompt_tokens`, `completion_tokens`, `total_tokens`, plus `usage.prompt_tokens_details.cached_tokens` and `usage.cached_tokens` (`truetok` 16-token Sub-Page CoW Radix & Tier-2 Host DRAM cache hits).
+- Non-streaming responses emit `x-loopy-ttft-ms` and `x-loopy-decode-tok-s`.
+- When multiple `--lora <id=path>` adapters are loaded, pass `"model": "<adapter_id>"` per request for `0.0 ms` heterogeneous intra-batch Multi-LoRA routing.
 
-`--max-tokens` sets the default when the client omits a limit. The server caps output at the remaining context after chat formatting and tokenization. A prompt that leaves no room for output gets HTTP 400. The default `--ctx-size` is 16,384. Inkling 2 can report a lower limit if an engine has less capacity.
+## Multimodal Vision & Zero-FFmpeg Video
 
-### Tools, reasoning and JSON
+When started with `--mmproj glimmer-mmproj` (or `--mmproj glimmer-mmproj --vision-dynamic` for **`0 GiB` idle GPU VRAM**), `glimmer-apex` encodes `1..9+` images and temporal video tubelets natively in pure Rust + BF16 Tensor-Core FlashAttention-2 (`50`-layer `1.95B` ViT, zero Python, zero external `ffmpeg` dependency required for native MP4/MOV/GIF/PNG/JPEG/WebP):
 
-- Gemma and Qwen4 accept OpenAI function tools and Anthropic tools with an `input_schema`. Each tool needs a unique name. Return results with the matching `tool_call_id` or `tool_use_id`. Loopy never executes tools.
-- OpenAI `tool_choice` accepts `auto`, `none`, `required` or a named function. Messages accepts `auto`, `none`, `any` or `tool` in the choice object's `type` field. A named choice must refer to a declared tool.
-- Chat `reasoning_effort` accepts `off`, `low`, `medium`, `high` and `xhigh`. Medium maps to high. Explicit effort overrides `enable_thinking`, then the server default applies. Messages maps enabled thinking to high. Loopy does not enforce a separate thinking budget or issue thinking signatures.
-- On Gemma and Qwen4, tool choice and JSON response formats guide the prompt. Always validate generated arguments and JSON before using them. Loopy does not enforce a grammar or a strict schema. Inkling 2 rejects tool history, active tools and JSON output modes.
+```json
+{
+  "model": "Muse-Glimmer-1.5-30B-Apex",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<BASE64_MP4>"}, "fps": 1.0, "max_frames": 8},
+        {"type": "text", "text": "List every scene transition and visible banner code in order."}
+      ]
+    }
+  ],
+  "temperature": 0.0,
+  "max_tokens": 256
+}
+```
 
-## Reading a response
+Static `image_url` parts, pre-extracted `{"type": "video_frames", "frames": [...]}`, and Anthropic `{"type": "image", "source": {"type": "base64", ...}}` blocks are all supported.
 
-| Endpoint | Where to read the reply | How generation ended |
-| --- | --- | --- |
-| Chat | `choices[0].message.content` can be null when the model returns `message.tool_calls`. Reasoning appears in `message.reasoning_content` when present. | `choices[0].finish_reason` is `stop`, `length` or `tool_calls`. |
-| Text completion | `choices[0].text` | `choices[0].finish_reason` is `stop` or `length`. |
-| Messages | Read each block in `content` by its `type`, which can be `text`, `thinking` or `tool_use`. | `stop_reason` is `end_turn`, `max_tokens`, `tool_use` or `stop_sequence`. For a custom stop, `stop_sequence` holds the matched string. |
+## Native `0-Decode` Multimodal Decision Engine (`POST /v1/decide`)
 
-OpenAI responses report `prompt_tokens`, `completion_tokens` and `total_tokens` in `usage`. Messages reports `input_tokens` and `output_tokens`. For non-streaming requests, check the `x-loopy-ttft-ms` and `x-loopy-decode-tok-s` headers for time to first token and decode speed.
+`POST /v1/decide` fast-forwards past `to=self` directly to the final `to=user` token, evaluates an orthogonal single-token `A..P` codebook (`2..=16` labels) with exact `202,048`-vocab `LogSumExp` and Shannon entropy $H_{\text{vocab}}$ in **0 decode steps** (`554,040 decisions/h` short-prompt on PRO 6000; `206,971/h` with `4.6K` policy + ViT on 4090 48G; `10,288 videos/h` MP4 flash-frame moderation on 5090), and escalates uncertain gray-zone items into `to=self` System-2 reasoning via a **`< 1 µs` zero-re-prefill 7-token rollback**:
+
+```json
+{
+  "system_policy": "Classify each upload as SAFE, SPAM, or TROJAN_BANNER.",
+  "input": "Audit this user submission.",
+  "images": ["data:image/png;base64,<BASE64_PNG>"],
+  "labels": ["SAFE", "SPAM", "TROJAN_BANNER"],
+  "cascade_threshold": 0.90,
+  "cascade_max_tokens": 160
+}
+```
+
+Response body:
+
+```json
+{
+  "decision": "TROJAN_BANNER",
+  "confidence": 0.9941,
+  "probabilities": {"SAFE": 0.0021, "SPAM": 0.0038, "TROJAN_BANNER": 0.9941},
+  "calibration": {"label_mass": 0.9964, "vocab_entropy": 0.0412, "escalated": false},
+  "usage": {"prompt_tokens": 4589, "cached_tokens": 4544, "completion_tokens": 0}
+}
+```
 
 ## Streaming
 
-For OpenAI routes, set `"stream_options":{"include_usage":true}` with `"stream":true`. Read chat text from `choices[0].delta.content` or completion text from `choices[0].text`. The final usage event has an empty `choices` array. Check for it before indexing. A successful stream ends with `[DONE]`. See the [chat](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) and [completion](https://developers.openai.com/api/reference/resources/completions/methods/create) stream options.
-
-For Messages, read input tokens from `message_start`, process the content block events, then read the stop reason and output count from `message_delta`. Success ends with `message_stop`. See [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming).
-
-Check every event for an error, even after HTTP 200. An OpenAI error can precede `[DONE]`. Messages sends an `error` event without a successful stop. Treat a dropped connection as incomplete. Closing a stream signals cancellation. An in-flight prefill or GPU step may finish first.
+- **OpenAI SSE**: Set `"stream": true` (and optional `"stream_options": {"include_usage": true}`). Stream terminates with `data: [DONE]`.
+- **Anthropic SSE**: Standard `message_start`, `content_block_start`, `content_block_delta` (`text_delta` / `thinking_delta` / `input_json_delta`), `message_delta`, and `message_stop` events.
 
 ## Errors
 
-Use `x-request-id` or `request-id` to correlate a request. Clients can supply `X-Request-Id` up to 128 ASCII characters. OpenAI errors expose `error.message`, `error.type`, `error.code` and a nullable `error.param`. Messages HTTP errors include `type: "error"`, `error.type`, `error.message` and `request_id`. See [Anthropic error handling](https://platform.claude.com/docs/en/api/errors).
-
-| HTTP | What to do |
+| HTTP | Meaning |
 | --- | --- |
-| 400 | Check JSON, roles, unsupported settings, sampling ranges and context length. |
-| 401 | Check the client key against the server key. |
-| 404 or 405 | Check the model ID, path and HTTP method. |
-| 413 or 415 | Reduce the body size or send JSON with the correct content type. |
-| 429 | The queue is full. Back off before retrying. The default `--max-queue` is 64. |
-| 500 or 503 | Check worker health and server logs. |
-| 504 | The request exceeded `--timeout-secs`, which defaults to 300 seconds and includes time waiting in the queue. |
-
-## Upgrading
-
-The routes remain under `/v1`. This is a text inference subset. Loopy does not implement OpenAI Responses, embeddings, media input or hosted tools. Unrecognized extra fields may be ignored. Loopy accepts the Anthropic version header but does not negotiate feature versions.
-
-For clients moving from the previous build, replace placeholder model IDs with a listed ID or omit the field. Send one prompt per request and only one output limit. Invalid roles, unsupported content, invalid sampling ranges and unsupported Gemma batch sampling now return errors. Raw completion streams now send usage separately, like chat streams.
-
-To check a running local server, install `openai` and `anthropic` in a Python environment and run `python scripts/test_api_clients.py --port 8080` from the repository root. Set `LOOPY_API_KEY` in that shell if needed.
+| `400` | Invalid JSON, media payload, missing `--mmproj` on visual requests, or prompt exceeding `--ctx-size` |
+| `401` | Missing or invalid API key |
+| `404` / `405` | Unknown model/LoRA ID or HTTP route |
+| `413` / `415` | Payload exceeds body limit or missing `application/json` |
+| `429` | Request queue full (`--max-queue`, default `64`) |
+| `500` / `503` | Engine error or graceful drain in progress |
+| `504` | Request exceeded `--timeout-secs` (default `300`) |

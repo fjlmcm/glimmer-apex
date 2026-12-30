@@ -177,7 +177,7 @@ flowchart LR
     Sched -->|"/v1/chat C=13..128"| Batch["Direct QAT NVFP4 / Mixed-G64 / INT8 GEMM<br/>+ Single-Pass Reg Quant + L2 Sampling (PRO 6000 2,865 tok/s!)"]
     Sched -->|"/v1/decide System-1"| Decide["0-Decode Ragged FA2 + Sparse Gather Head<br/>L2 202K LogSumExp & Entropy (554K/h · 10.3K vid/h)"]
     Decide -->|"Gray-Zone (<1 us Rollback)"| Batch
-    Spec --> KV["Compact SWA Rings + Paged FP8(hw cvt)/NF4_64 KV<br/>(16G 487K · 24G/32G 1M · 80G 8.67M · 96G 20.43M!)"]
+    Spec --> KV["Compact SWA Rings + Paged FP8(hw cvt)/NF4_64/NVFP4 KV<br/>(16G 487K · 24G/32G 1M · 80G 8.67M · 96G 21.44M!)"]
     Batch --> KV
     Decide --> KV
 ```
@@ -186,7 +186,7 @@ flowchart LR
 
 ## Documentation, Verification & License
 
-- **Deep Architecture & Full Benchmark Report**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · **CLI, Models & Docker Guide**: [`docs/usage.md`](docs/usage.md) · **Release History (`v0.1.0` → `v0.6.0`)**: [`CHANGELOG.md`](CHANGELOG.md).
+- **Deep Architecture & Full Benchmark Report**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · **CLI, Models & Docker Guide**: [`docs/usage.md`](docs/usage.md) · **Release History (`v0.1.0` → `v0.7.0`)**: [`CHANGELOG.md`](CHANGELOG.md).
 - **End-to-End Verification Suites**: `python3 benchmarks/verify_e2e.py`, `python3 benchmarks/verify_decide.py`, and `python3 benchmarks/stress_concurrency.py`.
 - **License**: Dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** at your option (see [`NOTICE`](NOTICE)).
 - **Credits**: Built upon [`itsthecsguy/loopy`](https://github.com/itsthecsguy/loopy) (MIT / Apache-2.0); model architecture and quantized checkpoints by Meta [`Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0); orthogonal control-vector methodology inspired by [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) (Apache-2.0); multi-node speculative tree attention and drafter shortlist architectural ideas inspired by [`Koki-dec/muse-glimmer-photon-5090`](https://github.com/Koki-dec/muse-glimmer-photon-5090) (MIT). No model weights are bundled in this repository.

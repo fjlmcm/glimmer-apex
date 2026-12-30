@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 558" width="960" height="558" role="img" aria-label="Glimmer-Apex v0.6.0 原生多模态与视频决策引擎实测">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 558" width="960" height="558" role="img" aria-label="Glimmer-Apex v0.7.0 原生多模态与视频决策引擎实测">
   <defs>
     <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
     <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
@@ -20,7 +20,7 @@
     .val-am { font-size: 11.5px; font-weight: 700; fill: #fbbf24; }
   </style>
   <rect x="2" y="2" width="956" height="554" rx="14" fill="url(#bgGrad)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="35" class="font title">Glimmer-Apex v0.6.0 · 原生 30B 多模态与视频闪帧决策引擎 (POST /v1/decide)</text>
+  <text x="32" y="35" class="font title">Glimmer-Apex v0.7.0 · 原生 30B 多模态与视频闪帧决策引擎 (POST /v1/decide)</text>
   <text x="32" y="54" class="font subtitle">PRO 6000 55.4万/h · 5090 54.5万/h · H800 28.7万/h · 4090 48G 20.7万/h (4.6K规则) · MP4 10,288条/h</text>
 
   <rect x="24" y="70" width="912" height="154" rx="10" fill="#131c2b" stroke="#243044" stroke-width="1"/>
@@ -67,9 +67,9 @@
   <text x="42" y="427" class="font panel-title">3. 单卡物理分页 KV 超大池实测容量 (--mega-pool · 真机实测)</text>
   <text x="918" y="427" text-anchor="end" class="font panel-sub">零稀疏丢块 · 100% 无损分页 FP8 / NF4_64 超大池</text>
 
-  <text x="42" y="454" class="font lbl">PRO 6000 96G (--mega-pool NF4_64)</text>
+  <text x="42" y="454" class="font lbl">PRO 6000 96G (--mega-pool NVFP4)</text>
   <rect x="336" y="441" width="236" height="16" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="581" y="454" class="mono val-hi">20,426,240 tokens (2,043万 · 93.8 GiB · 7.5s 启动!)</text>
+  <text x="581" y="454" class="mono val-hi">21,437,696 tokens (2,144万 NVFP4 · 2,043万 NF4 · 93.8 GiB!)</text>
 
   <text x="42" y="478" class="font lbl">H800 / A800 80G (--mega-pool FP8)</text>
   <rect x="336" y="465" width="100" height="16" rx="4" fill="url(#cyanGrad)"/>

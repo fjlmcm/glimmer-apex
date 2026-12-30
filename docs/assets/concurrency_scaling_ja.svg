@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 444" width="960" height="444" role="img" aria-label="Glimmer-Apex v0.6.0 マルチGPU並列スケーリング曲線">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 444" width="960" height="444" role="img" aria-label="Glimmer-Apex v0.7.0 マルチGPU並列スケーリング曲線">
   <defs>
     <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1019"/><stop offset="100%" stop-color="#111927"/></linearGradient>
     <linearGradient id="areaPro" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#10b981" stop-opacity="0.20"/><stop offset="100%" stop-color="#10b981" stop-opacity="0.01"/></linearGradient>
@@ -12,7 +12,7 @@
     .leg { font-size: 10.5px; fill: #cbd5e1; }
   </style>
   <rect x="2" y="2" width="956" height="440" rx="14" fill="url(#bg2)" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" class="font title">Glimmer-Apex v0.6.0 · マルチスロット投機＆連続バッチ拡張曲線 (C = 1 → 128)</text>
+  <text x="32" y="34" class="font title">Glimmer-Apex v0.7.0 · マルチスロット投機＆連続バッチ拡張曲線 (C = 1 → 128)</text>
   <text x="32" y="53" class="font sub">実機 HTTP デコード合計スループット (tok/s, 0エラー) · PRO 6000 (短プロンプト mt=256) C=128 で 2,865 tok/s！</text>
 
   <line x1="28" y1="73" x2="44" y2="73" stroke="#34d399" stroke-width="3"/><text x="49" y="77" class="font leg">PRO 6000 (96G NVFP4)</text>
@@ -69,5 +69,5 @@
   <circle cx="648" cy="280.0" r="3.8" fill="#fbbf24" stroke="#0b1019" stroke-width="1.2"/>
   <text x="648" y="295.0" text-anchor="middle" class="mono" font-size="10.1" font-weight="700" fill="#fbbf24">988 (TP=2)</text>
 
-  <text x="480" y="420" text-anchor="middle" class="font axis">v0.6.0 (短プロンプト mt=256): PRO 6000 2,820 E2E / 2,865 dec (C=128) · H800 1,357/1,377 · A800 1,097/1,112</text>
+  <text x="480" y="420" text-anchor="middle" class="font axis">v0.7.0: PRO 6000 DSpark C=64 1,772 dec (+14.8%) / C=80 1,986 dec · Raw C=128 2,820 E2E / 2,865 dec · H800 1,377 · A800 1,112</text>
 </svg>

@@ -177,7 +177,7 @@ flowchart LR
     Sched -->|"/v1/chat C=13..128"| Batch["直载 QAT NVFP4 / 混合 G64 / INT8 GEMM<br/>+ 单遍寄存器量化 + L2 采样 (PRO 6000 2,865 tok/s!)"]
     Sched -->|"/v1/decide System-1"| Decide["0-Decode 参差拼批 FA2 + 稀疏 Gather 头<br/>L2 202K LogSumExp 与香农熵 (55.4万/h · 1万视频/h)"]
     Decide -->|"灰区样本 (<1 us 原地回退)"| Batch
-    Spec --> KV["紧凑 SWA 环 + 分页 FP8(硬件cvt)/NF4_64 全局 KV<br/>(16G 48.7万 · 24G/32G 1M · 80G 867万 · 96G 2,043万!)"]
+    Spec --> KV["紧凑 SWA 环 + 分页 FP8(硬件cvt)/NF4_64/NVFP4 全局 KV<br/>(16G 48.7万 · 24G/32G 1M · 80G 867万 · 96G 2,144万!)"]
     Batch --> KV
     Decide --> KV
 ```
