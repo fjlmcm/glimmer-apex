@@ -195,6 +195,96 @@ __device__ __forceinline__ unsigned long long unpack_nf4x4_v(uint32_t w32, bool 
     return static_cast<unsigned long long>(u01) | (static_cast<unsigned long long>(u23) << 32);
 }
 
+// Unit-scale Block-16 NVFP4 Global KV (`E2M1` + `UE4M3` per 16 dims = 72 B/head/tok, 288 B/layer/tok).
+__device__ __forceinline__ uint8_t glm_nvfp4_kv_ue4m3_up(float s) {
+    if (!(s > 0.0f)) return 0u;
+    if (s >= 448.0f) return 0x7Eu;
+    if (s < 0.015625f) {
+        const uint32_t c = static_cast<uint32_t>(ceilf(s * 512.0f));
+        return static_cast<uint8_t>(c > 8u ? 8u : c);
+    }
+    const uint32_t b = __float_as_uint(s);
+    int e = static_cast<int>((b >> 23) & 0xFFu) - 127;
+    uint32_t m = ((b & 0x7FFFFFu) + 0xFFFFFu) >> 20;
+    if (m == 8u) {
+        m = 0u;
+        ++e;
+    }
+    const uint32_t c = (static_cast<uint32_t>(e + 7) << 3) | m;
+    return static_cast<uint8_t>(c > 0x7Eu ? 0x7Eu : c);
+}
+
+__device__ __forceinline__ float glm_nvfp4_kv_ue4m3_val(uint32_t c) {
+    const uint32_t e = (c >> 3) & 0xFu;
+    const uint32_t m = c & 7u;
+    if (e == 0u) return static_cast<float>(m) * 0.001953125f;
+    return __uint_as_float(((e + 120u) << 23) | (m << 20));
+}
+
+__device__ __forceinline__ uint32_t glm_nvfp4_kv_e2m1_1(float v) {
+    const float a = fabsf(v);
+    const uint32_t c = static_cast<uint32_t>(a > 0.25f) + static_cast<uint32_t>(a >= 0.75f)
+        + static_cast<uint32_t>(a > 1.25f) + static_cast<uint32_t>(a >= 1.75f)
+        + static_cast<uint32_t>(a > 2.5f) + static_cast<uint32_t>(a >= 3.5f)
+        + static_cast<uint32_t>(a > 5.0f);
+    return (c != 0u && v < 0.0f) ? (c | 8u) : c;
+}
+
+__device__ __forceinline__ uint8_t glm_nvfp4_kv_e2m1x2(float v0, float v1) {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    unsigned short r;
+    asm("{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, %2, %1; mov.b16 %0, {p, 0}; }"
+        : "=h"(r)
+        : "f"(v0), "f"(v1));
+    uint32_t out = static_cast<uint32_t>(r) & 0xFFu;
+    out &= 0x77u | (((out & 0x77u) + 0x77u) & 0x88u);
+    return static_cast<uint8_t>(out);
+#else
+    return static_cast<uint8_t>(glm_nvfp4_kv_e2m1_1(v0) | (glm_nvfp4_kv_e2m1_1(v1) << 4));
+#endif
+}
+
+__device__ __forceinline__ void e2m1x4_to_h2_unit(uint32_t c16, __half2& h01, __half2& h23) {
+    const uint32_t m4 = c16 & 0x7777u;
+    const uint32_t hi_pos = __byte_perm(0x3E3C3800u, 0x46444240u, m4);
+    const uint32_t hi_neg = __byte_perm(0xBEBCB800u, 0xC6C4C2C0u, m4);
+    const uint32_t hi4 = __byte_perm(hi_pos, hi_neg, 0x3210u | ((c16 & 0x8888u) >> 1));
+    const uint32_t b01 = __byte_perm(0u, hi4, 0x5140u);
+    const uint32_t b23 = __byte_perm(0u, hi4, 0x7362u);
+    h01 = *reinterpret_cast<const __half2*>(&b01);
+    h23 = *reinterpret_cast<const __half2*>(&b23);
+}
+
+__device__ __forceinline__ unsigned long long unpack_nvfp4x4_k(uint32_t c16, uint8_t sf_u8) {
+    __half2 h01, h23;
+    e2m1x4_to_h2_unit(c16, h01, h23);
+    const __half s = __ushort_as_half(kv8_to_hbits(sf_u8));
+    const __half2 s2 = __half2half2(s);
+    const __half2 r01 = __hmul2(h01, s2);
+    const __half2 r23 = __hmul2(h23, s2);
+    uint32_t u01, u23;
+    __builtin_memcpy(&u01, &r01, 4);
+    __builtin_memcpy(&u23, &r23, 4);
+    return static_cast<unsigned long long>(u01) | (static_cast<unsigned long long>(u23) << 32);
+}
+
+__device__ __forceinline__ unsigned long long unpack_nvfp4x4_v(uint32_t w32, bool hi_nib, uint32_t sf4_u32) {
+    uint32_t x = (hi_nib ? (w32 >> 4) : w32) & 0x0F0F0F0Fu;
+    x = (x | (x >> 4)) & 0x00FF00FFu;
+    const uint32_t c16 = (x | (x >> 8)) & 0xFFFFu;
+    __half2 h01, h23;
+    e2m1x4_to_h2_unit(c16, h01, h23);
+    const unsigned long long s4_bits = unpack_kv8x4(sf4_u32);
+    const uint32_t sb01 = static_cast<uint32_t>(s4_bits);
+    const uint32_t sb23 = static_cast<uint32_t>(s4_bits >> 32);
+    const __half2 r01 = __hmul2(h01, *reinterpret_cast<const __half2*>(&sb01));
+    const __half2 r23 = __hmul2(h23, *reinterpret_cast<const __half2*>(&sb23));
+    uint32_t u01, u23;
+    __builtin_memcpy(&u01, &r01, 4);
+    __builtin_memcpy(&u23, &r23, 4);
+    return static_cast<unsigned long long>(u01) | (static_cast<unsigned long long>(u23) << 32);
+}
+
 // Zeroes FP16 V-fragment lanes at key offsets >= `rem` (`0 <= rem < 16`) inside a 16-key V tile
 // so Tensor Core `mma.m16n8k16` never sees stale future KV exponents multiplied by `0.0`.
 __device__ __forceinline__ unsigned long long glm_mask_vtile_u64(
@@ -235,6 +325,8 @@ struct GlmFastPrefillAttnArgs {
     const uint8_t* kv_v4;
     const __half* kv_ks;
     const __half* kv_vs;
+    const uint8_t* kv_k_sf;
+    const uint8_t* kv_v_sf;
     const uint32_t* page_table;
     uint32_t max_pages;
     uint32_t ring_tiles;
@@ -329,6 +421,8 @@ struct GlmFastTreeAttnArgs {
     const uint8_t* kv_v4;
     const __half* kv_ks;
     const __half* kv_vs;
+    const uint8_t* kv_k_sf;
+    const uint8_t* kv_v_sf;
     const __half* node_k;
     const __half* node_v;
     const uint32_t* page_table;
@@ -447,6 +541,8 @@ struct GlmFastBatchAttnArgs {
     const uint8_t* kv_v4;
     const __half* kv_ks;
     const __half* kv_vs;
+    const uint8_t* kv_k_sf;
+    const uint8_t* kv_v_sf;
     const uint32_t* page_table;
     uint32_t max_pages;
     uint32_t ring_tiles;
@@ -534,6 +630,7 @@ cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const Gl
 cudaError_t glm_launch_fast_batch_attn(cudaStream_t stream, bool pdl, const GlmFastBatchAttnArgs& a);
 cudaError_t glm_launch_fast_tree_attn(cudaStream_t stream, bool pdl, const GlmFastTreeAttnArgs& a);
 cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
+cudaError_t glm_launch_fast_small_g256_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
 cudaError_t glm_launch_nvfp4_quant(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
 cudaError_t glm_launch_fast_quant_only_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
 cudaError_t glm_launch_quant_bf16_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantBf16Args& a);

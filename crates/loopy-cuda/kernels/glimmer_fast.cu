@@ -390,8 +390,13 @@ __global__ void __launch_bounds__(256, 2) glm_prefill_attn_flash_kernel(GlmFastP
                     const uint32_t f_off = st * 16u + tk * 4u;
                     const uint32_t c16 = loopy_ld_act(
                         reinterpret_cast<const uint16_t*>(a.kv_k4 + krow_idx * 64u + (f_off >> 1)));
-                    const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (st >> 2));
-                    sm.kv.sk_u64[sub][u] = unpack_nf4x4_k(c16, sc);
+                    if (a.kv_k_sf != nullptr) {
+                        const uint8_t sf = loopy_ld_act(a.kv_k_sf + krow_idx * 8u + st);
+                        sm.kv.sk_u64[sub][u] = unpack_nvfp4x4_k(c16, sf);
+                    } else {
+                        const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (st >> 2));
+                        sm.kv.sk_u64[sub][u] = unpack_nf4x4_k(c16, sc);
+                    }
                 } else if (a.kv_k8 != nullptr) {
                     const uint64_t off =
                         (static_cast<uint64_t>(pt * 16u + gk) * a.n_kv_heads + c) * hd + tk * 4u + h_half * k_oct + st * 16u;
@@ -409,11 +414,19 @@ __global__ void __launch_bounds__(256, 2) glm_prefill_attn_flash_kernel(GlmFastP
                     const uint64_t v_off =
                         ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 64u + (e >> 1)) * 16u + tk * 4u;
                     const uint32_t w32 = loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v4 + v_off));
-                    const uint64_t s_off =
-                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (oc >> 3)) * 16u + tk * 4u;
-                    const unsigned long long s4 =
-                        loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
-                    v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                    if (a.kv_v_sf != nullptr) {
+                        const uint64_t sf_off =
+                            ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 8u + (e >> 4)) * 16u + tk * 4u;
+                        const uint32_t sf4 =
+                            loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v_sf + sf_off));
+                        v64 = unpack_nvfp4x4_v(w32, (e & 1u) != 0u, sf4);
+                    } else {
+                        const uint64_t s_off =
+                            ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (oc >> 3)) * 16u + tk * 4u;
+                        const unsigned long long s4 =
+                            loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
+                        v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                    }
                 } else if (a.kv_v8 != nullptr) {
                     const uint64_t off =
                         (static_cast<uint64_t>(pt) * a.n_kv_heads + c) * hd * 16u + gk * 16u + tk * 4u + oc * 128u;
@@ -844,8 +857,13 @@ __global__ void __launch_bounds__(Q_WARPS * 32, 3) glm_prefill_attn_gqa16_flash_
                     const uint64_t krow_idx = pk * a.n_kv_heads + c;
                     const uint32_t c16 = loopy_ld_act(
                         reinterpret_cast<const uint16_t*>(a.kv_k4 + krow_idx * 64u + (f_off >> 1)));
-                    const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (f_off >> 6));
-                    k64 = unpack_nf4x4_k(c16, sc);
+                    if (a.kv_k_sf != nullptr) {
+                        const uint8_t sf = loopy_ld_act(a.kv_k_sf + krow_idx * 8u + (f_off >> 4));
+                        k64 = unpack_nvfp4x4_k(c16, sf);
+                    } else {
+                        const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (f_off >> 6));
+                        k64 = unpack_nf4x4_k(c16, sc);
+                    }
                 } else if (a.kv_k8 != nullptr) {
                     const uint64_t off = (static_cast<uint64_t>(pt * 16u + lk) * a.n_kv_heads + c) * hd + f_off;
                     k64 = unpack_kv8x4(loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_k8 + off)));
@@ -863,11 +881,19 @@ __global__ void __launch_bounds__(Q_WARPS * 32, 3) glm_prefill_attn_gqa16_flash_
                 const uint64_t v_off =
                     ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 64u + (e >> 1)) * 16u + tk * 4u;
                 const uint32_t w32 = loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v4 + v_off));
-                const uint64_t s_off =
-                    ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (e >> 6)) * 16u + tk * 4u;
-                const unsigned long long s4 =
-                    loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
-                v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                if (a.kv_v_sf != nullptr) {
+                    const uint64_t sf_off =
+                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 8u + (e >> 4)) * 16u + tk * 4u;
+                    const uint32_t sf4 =
+                        loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v_sf + sf_off));
+                    v64 = unpack_nvfp4x4_v(w32, (e & 1u) != 0u, sf4);
+                } else {
+                    const uint64_t s_off =
+                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (e >> 6)) * 16u + tk * 4u;
+                    const unsigned long long s4 =
+                        loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
+                    v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                }
             } else if (a.kv_v8 != nullptr) {
                 const uint64_t off =
                     (static_cast<uint64_t>(pt) * a.n_kv_heads + c) * (hd * 16u) + e * 16u + tk * 4u;
@@ -1254,8 +1280,13 @@ __global__ void __launch_bounds__(128, 3) glm_batch_ragged_attn_gqa16_kernel(Glm
                         const uint64_t krow_idx = pk * a.n_kv_heads + c;
                         const uint32_t c16 = loopy_ld_act(
                             reinterpret_cast<const uint16_t*>(a.kv_k4 + krow_idx * 64u + (f_off >> 1)));
-                        const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (f_off >> 6));
-                        k64 = unpack_nf4x4_k(c16, sc);
+                        if (a.kv_k_sf != nullptr) {
+                            const uint8_t sf = loopy_ld_act(a.kv_k_sf + krow_idx * 8u + (f_off >> 4));
+                            k64 = unpack_nvfp4x4_k(c16, sf);
+                        } else {
+                            const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (f_off >> 6));
+                            k64 = unpack_nf4x4_k(c16, sc);
+                        }
                     } else if (a.kv_k8 != nullptr) {
                         const uint64_t off = (static_cast<uint64_t>(pt * 16u + lk) * a.n_kv_heads + c) * hd + f_off;
                         k64 = unpack_kv8x4(loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_k8 + off)));
@@ -1273,11 +1304,19 @@ __global__ void __launch_bounds__(128, 3) glm_batch_ragged_attn_gqa16_kernel(Glm
                     const uint64_t v_off =
                         ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 64u + (e >> 1)) * 16u + tk * 4u;
                     const uint32_t w32 = loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v4 + v_off));
-                    const uint64_t s_off =
-                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (e >> 6)) * 16u + tk * 4u;
-                    const unsigned long long s4 =
-                        loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
-                    v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                    if (a.kv_v_sf != nullptr) {
+                        const uint64_t sf_off =
+                            ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 8u + (e >> 4)) * 16u + tk * 4u;
+                        const uint32_t sf4 =
+                            loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v_sf + sf_off));
+                        v64 = unpack_nvfp4x4_v(w32, (e & 1u) != 0u, sf4);
+                    } else {
+                        const uint64_t s_off =
+                            ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (e >> 6)) * 16u + tk * 4u;
+                        const unsigned long long s4 =
+                            loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
+                        v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                    }
                 } else if (a.kv_v8 != nullptr) {
                     const uint64_t off =
                         (static_cast<uint64_t>(pt) * a.n_kv_heads + c) * (hd * 16u) + e * 16u + tk * 4u;
@@ -1645,8 +1684,13 @@ __global__ void __launch_bounds__(256, 2) glm_tree_attn_flash_kernel(GlmFastTree
                     const uint32_t f_off = st * 16u + tk * 4u;
                     const uint32_t c16 = loopy_ld_act(
                         reinterpret_cast<const uint16_t*>(a.kv_k4 + krow_idx * 64u + (f_off >> 1)));
-                    const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (st >> 2));
-                    sm.kv.sk_u64[sub][u] = unpack_nf4x4_k(c16, sc);
+                    if (a.kv_k_sf != nullptr) {
+                        const uint8_t sf = loopy_ld_act(a.kv_k_sf + krow_idx * 8u + st);
+                        sm.kv.sk_u64[sub][u] = unpack_nvfp4x4_k(c16, sf);
+                    } else {
+                        const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (st >> 2));
+                        sm.kv.sk_u64[sub][u] = unpack_nf4x4_k(c16, sc);
+                    }
                 } else if (a.kv_k8 != nullptr) {
                     const uint64_t off =
                         (static_cast<uint64_t>(pt * 16u + gk) * a.n_kv_heads + c) * hd + tk * 4u + h_half * k_oct + st * 16u;
@@ -1664,11 +1708,19 @@ __global__ void __launch_bounds__(256, 2) glm_tree_attn_flash_kernel(GlmFastTree
                     const uint64_t v_off =
                         ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 64u + (e >> 1)) * 16u + tk * 4u;
                     const uint32_t w32 = loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v4 + v_off));
-                    const uint64_t s_off =
-                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (oc >> 3)) * 16u + tk * 4u;
-                    const unsigned long long s4 =
-                        loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
-                    v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                    if (a.kv_v_sf != nullptr) {
+                        const uint64_t sf_off =
+                            ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 8u + (e >> 4)) * 16u + tk * 4u;
+                        const uint32_t sf4 =
+                            loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v_sf + sf_off));
+                        v64 = unpack_nvfp4x4_v(w32, (e & 1u) != 0u, sf4);
+                    } else {
+                        const uint64_t s_off =
+                            ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (oc >> 3)) * 16u + tk * 4u;
+                        const unsigned long long s4 =
+                            loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
+                        v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                    }
                 } else if (a.kv_v8 != nullptr) {
                     const uint64_t off =
                         (static_cast<uint64_t>(pt) * a.n_kv_heads + c) * hd * 16u + gk * 16u + tk * 4u + oc * 128u;
@@ -2201,8 +2253,13 @@ __global__ void __launch_bounds__(Q_WARPS * 32, 3) glm_prefill_attn_gqa16_flash_
                     const uint64_t krow_idx = pk * a.n_kv_heads + c;
                     const uint32_t c16 = loopy_ld_act(
                         reinterpret_cast<const uint16_t*>(a.kv_k4 + krow_idx * 64u + (f_off >> 1)));
-                    const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (f_off >> 6));
-                    k64 = unpack_nf4x4_k(c16, sc);
+                    if (a.kv_k_sf != nullptr) {
+                        const uint8_t sf = loopy_ld_act(a.kv_k_sf + krow_idx * 8u + (f_off >> 4));
+                        k64 = unpack_nvfp4x4_k(c16, sf);
+                    } else {
+                        const __half sc = loopy_ld_act(a.kv_ks + krow_idx * 2u + (f_off >> 6));
+                        k64 = unpack_nf4x4_k(c16, sc);
+                    }
                 } else if (a.kv_k8 != nullptr) {
                     const uint64_t off = (static_cast<uint64_t>(pt * 16u + lk) * a.n_kv_heads + c) * hd + f_off;
                     k64 = unpack_kv8x4(loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_k8 + off)));
@@ -2220,11 +2277,19 @@ __global__ void __launch_bounds__(Q_WARPS * 32, 3) glm_prefill_attn_gqa16_flash_
                 const uint64_t v_off =
                     ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 64u + (e >> 1)) * 16u + tk * 4u;
                 const uint32_t w32 = loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v4 + v_off));
-                const uint64_t s_off =
-                    ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (e >> 6)) * 16u + tk * 4u;
-                const unsigned long long s4 =
-                    loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
-                v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                if (a.kv_v_sf != nullptr) {
+                    const uint64_t sf_off =
+                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 8u + (e >> 4)) * 16u + tk * 4u;
+                    const uint32_t sf4 =
+                        loopy_ld_act(reinterpret_cast<const uint32_t*>(a.kv_v_sf + sf_off));
+                    v64 = unpack_nvfp4x4_v(w32, (e & 1u) != 0u, sf4);
+                } else {
+                    const uint64_t s_off =
+                        ((static_cast<uint64_t>(pt) * a.n_kv_heads + c) * 2u + (e >> 6)) * 16u + tk * 4u;
+                    const unsigned long long s4 =
+                        loopy_ld_act(reinterpret_cast<const unsigned long long*>(a.kv_vs + s_off));
+                    v64 = unpack_nf4x4_v(w32, (e & 1u) != 0u, s4);
+                }
             } else if (a.kv_v8 != nullptr) {
                 const uint64_t off =
                     (static_cast<uint64_t>(pt) * a.n_kv_heads + c) * (hd * 16u) + e * 16u + tk * 4u;
@@ -2776,6 +2841,152 @@ __global__ void __launch_bounds__(256, 2) glm_fast_gemm_tiled_med_kernel(GlmFast
             if (tok < a.n_tok) {
                 out[static_cast<uint64_t>(tok) * a.out_stride + row] = acc[o][i] * loopy_ld_act(a.scale + tok);
             }
+        }
+    }
+}
+
+// 6-Warp Intra-CTA Split-K G256 W4A8 INT8 Tensor-Core GEMM (`M = 1..32`, `sm_80..sm_120`):
+// Pre-seeds `-8 * gsum` directly into `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` accumulators,
+// streams weights via `__ldcs` (`L2::evict_first`) with double-buffered register prefetch, reduces
+// all `KWARPS = 6` K-splits inside 3..12 KiB shared memory (`0` global FP32 Split-K partials!),
+// and saturates all SMs on RTX 3090 / 4090 / A800 / H800 / 5090 GGUF Q4_K decode & tree verification!
+template <int NTG, int KWARPS>
+__global__ void __launch_bounds__(KWARPS * 32, 2) glm_gemm_g256_intrak_s8_kernel(GlmFastGemmArgs a) {
+    __shared__ float sm_red[KWARPS][16][8 * NTG];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t tig = lane & 3u;
+    const uint32_t grp = lane >> 2;
+    const uint32_t rt = blockIdx.y;
+
+    const uint32_t g0 = static_cast<uint32_t>(static_cast<uint64_t>(warp) * a.n_groups / static_cast<uint32_t>(KWARPS));
+    const uint32_t g1 = static_cast<uint32_t>(static_cast<uint64_t>(warp + 1u) * a.n_groups / static_cast<uint32_t>(KWARPS));
+    const bool live = rt < a.n_rt && g0 < g1;
+    const uint8_t* tp = a.tiles + (static_cast<uint64_t>(rt) * a.n_groups + g0) * kTile;
+
+    // Prefetch first static weight tile before PDL wait so weight latency hides behind producer epilogue.
+    uint4 wn[4] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+    float4 gn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (live) {
+        const uint4* wp = reinterpret_cast<const uint4*>(tp + lane * 64u);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wn[i] = __ldcs(wp + i);
+        }
+        gn = __ldcs(reinterpret_cast<const float4*>(tp + 2048u + grp * 16u));
+    }
+    GLM_PDL_GEMM_WAIT();
+    if (rt >= a.n_rt) {
+        GLM_PDL_GEMM_EPILOGUE();
+        return;
+    }
+
+    const int8_t* codes_base = glm_pdl_barrier(a.codes);
+    const int32_t* gsum_base = glm_pdl_barrier(a.gsum);
+    const float* scale_base = glm_pdl_barrier(a.scale);
+
+    float acc[NTG][4];
+    #pragma unroll
+    for (int tg = 0; tg < NTG; ++tg) {
+        acc[tg][0] = 0.0f;
+        acc[tg][1] = 0.0f;
+        acc[tg][2] = 0.0f;
+        acc[tg][3] = 0.0f;
+    }
+
+    for (uint32_t g = g0; g < g1; ++g, tp += kTile) {
+        const uint4 w[4] = {wn[0], wn[1], wn[2], wn[3]};
+        const float4 gt = gn;
+        if (g + 1u < g1) {
+            const uint4* wp = reinterpret_cast<const uint4*>(tp + kTile + lane * 64u);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                wn[i] = __ldcs(wp + i);
+            }
+            gn = __ldcs(reinterpret_cast<const float4*>(tp + kTile + 2048u + grp * 16u));
+        }
+
+        int32_t gs[NTG][2];
+        int32_t c_tg[NTG][4];
+        #pragma unroll
+        for (int tg = 0; tg < NTG; ++tg) {
+            const uint32_t ta = static_cast<uint32_t>(tg) * 8u + 2u * tig;
+            const int32_t sa = ta < a.n_tok ? loopy_ld_act(gsum_base + static_cast<uint64_t>(ta) * a.gsum_stride + g) : 0;
+            const int32_t sb = (ta + 1u) < a.n_tok ? loopy_ld_act(gsum_base + static_cast<uint64_t>(ta + 1u) * a.gsum_stride + g) : 0;
+            gs[tg][0] = sa;
+            gs[tg][1] = sb;
+            // Pre-seed `-8 * gsum` zero-point sum directly into Tensor Core s32 accumulators (`0` extra ALU ops)!
+            c_tg[tg][0] = -8 * sa;
+            c_tg[tg][1] = -8 * sb;
+            c_tg[tg][2] = -8 * sa;
+            c_tg[tg][3] = -8 * sb;
+        }
+
+        #pragma unroll
+        for (uint32_t hb = 0; hb < 2u; ++hb) {
+            uint4 bq[NTG][2];
+            #pragma unroll
+            for (int tg = 0; tg < NTG; ++tg) {
+                const uint32_t tok = static_cast<uint32_t>(tg) * 8u + grp;
+                if (tok < a.n_tok) {
+                    const uint64_t at = static_cast<uint64_t>(tok) * a.code_stride + g * 256u + tig * 64u + hb * 32u;
+                    bq[tg][0] = loopy_ld_act(reinterpret_cast<const uint4*>(codes_base + at));
+                    bq[tg][1] = loopy_ld_act(reinterpret_cast<const uint4*>(codes_base + at + 16u));
+                } else {
+                    bq[tg][0] = make_uint4(0u, 0u, 0u, 0u);
+                    bq[tg][1] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            #pragma unroll
+            for (uint32_t s4 = 0; s4 < 4u; ++s4) {
+                const uint32_t s = hb * 4u + s4;
+                const uint4 wv = w[s >> 1];
+                const uint32_t lo = (s & 1u) ? wv.z : wv.x;
+                const uint32_t hi = (s & 1u) ? wv.w : wv.y;
+                const uint32_t av[4] = {spread4(lo), spread4(lo >> 16), spread4(hi), spread4(hi >> 16)};
+                #pragma unroll
+                for (int tg = 0; tg < NTG; ++tg) {
+                    const uint4 bv = bq[tg][s4 >> 1];
+                    mma_s8(c_tg[tg], av, (s4 & 1u) ? bv.z : bv.x, (s4 & 1u) ? bv.w : bv.y);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int tg = 0; tg < NTG; ++tg) {
+            const float sa_f = static_cast<float>(gs[tg][0]);
+            const float sb_f = static_cast<float>(gs[tg][1]);
+            acc[tg][0] = fmaf(gt.x, static_cast<float>(c_tg[tg][0]), fmaf(gt.y, sa_f, acc[tg][0]));
+            acc[tg][1] = fmaf(gt.x, static_cast<float>(c_tg[tg][1]), fmaf(gt.y, sb_f, acc[tg][1]));
+            acc[tg][2] = fmaf(gt.z, static_cast<float>(c_tg[tg][2]), fmaf(gt.w, sa_f, acc[tg][2]));
+            acc[tg][3] = fmaf(gt.z, static_cast<float>(c_tg[tg][3]), fmaf(gt.w, sb_f, acc[tg][3]));
+        }
+    }
+
+    GLM_PDL_GEMM_EPILOGUE();
+    #pragma unroll
+    for (int tg = 0; tg < NTG; ++tg) {
+        const uint32_t ta_l = static_cast<uint32_t>(tg) * 8u + 2u * tig;
+        sm_red[warp][grp][ta_l] = acc[tg][0];
+        sm_red[warp][grp][ta_l + 1u] = acc[tg][1];
+        sm_red[warp][grp + 8u][ta_l] = acc[tg][2];
+        sm_red[warp][grp + 8u][ta_l + 1u] = acc[tg][3];
+    }
+    __syncthreads();
+
+    constexpr uint32_t kTotalOut = 16u * 8u * static_cast<uint32_t>(NTG);
+    for (uint32_t idx = tid; idx < kTotalOut; idx += static_cast<uint32_t>(KWARPS) * 32u) {
+        const uint32_t row = idx / (8u * static_cast<uint32_t>(NTG));
+        const uint32_t tok = idx - row * (8u * static_cast<uint32_t>(NTG));
+        if (tok < a.n_tok) {
+            float sum = sm_red[0][row][tok];
+            #pragma unroll
+            for (int w = 1; w < KWARPS; ++w) {
+                sum += sm_red[w][row][tok];
+            }
+            a.out[static_cast<uint64_t>(tok) * a.out_stride + rt * 16u + row] =
+                sum * loopy_ld_act(scale_base + tok);
         }
     }
 }
@@ -6235,9 +6446,28 @@ cudaError_t glm_launch_fast_tree_attn(cudaStream_t stream, bool pdl, const GlmFa
     return loopy_launch_pdl_if(pdl, glm_tree_flash_merge_kernel, dim3(a.n_kv_heads, a.n_tok, n_hsub), dim3(256), 0, stream, a);
 }
 
+cudaError_t glm_launch_fast_small_g256_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a) {
+    if (a.n_tok == 0u || a.n_rt == 0u) {
+        return cudaSuccess;
+    }
+    constexpr int kW = 6;
+    const dim3 grid(1u, a.n_rt);
+    const dim3 block(kW * 32u);
+    if (a.n_tok <= 8u) {
+        return loopy_launch_pdl_if(pdl, glm_gemm_g256_intrak_s8_kernel<1, kW>, grid, block, 0, stream, a);
+    }
+    if (a.n_tok <= 16u) {
+        return loopy_launch_pdl_if(pdl, glm_gemm_g256_intrak_s8_kernel<2, kW>, grid, block, 0, stream, a);
+    }
+    if (a.n_tok <= 24u) {
+        return loopy_launch_pdl_if(pdl, glm_gemm_g256_intrak_s8_kernel<3, kW>, grid, block, 0, stream, a);
+    }
+    return loopy_launch_pdl_if(pdl, glm_gemm_g256_intrak_s8_kernel<4, kW>, grid, block, 0, stream, a);
+}
+
 cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a) {
     const uint32_t y_ctas16 = ((a.n_rt + 15u) / 16u) * a.k_split;
-    if (a.wmode == GLM_WMODE_G256 && a.n_tok <= 64u && y_ctas16 < 80u) {
+    if (a.wmode == GLM_WMODE_G256 && a.n_tok <= 64u && y_ctas16 < 160u) {
         const uint32_t noct = a.n_tok <= 32u ? 4u : (a.n_tok <= 48u ? 6u : 8u);
         const dim3 mgrid((a.n_tok + 8u * noct - 1u) / (8u * noct), ((a.n_rt + 7u) / 8u) * a.k_split);
         if (noct == 4u) {

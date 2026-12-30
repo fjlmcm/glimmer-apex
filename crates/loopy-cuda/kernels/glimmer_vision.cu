@@ -904,11 +904,129 @@ struct VisLayer {
     bool is_full = false;
 };
 
+// Pinned host arena for `--vision-dynamic` (0 GiB idle GPU VRAM; 2-layer ping-pong H2D streaming).
+struct VisHostArena {
+    std::vector<std::pair<void*, bool>> ptrs;
+    uint64_t bytes = 0;
+
+    cudaError_t alloc_bytes(uint8_t** out, uint64_t nb) {
+        if (nb == 0) {
+            *out = nullptr;
+            return cudaSuccess;
+        }
+        void* p = nullptr;
+        bool pinned = false;
+        if (cudaHostAlloc(&p, static_cast<size_t>(nb), cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+            pinned = true;
+        } else {
+            cudaGetLastError();
+            if (posix_memalign(&p, 256u, static_cast<size_t>(nb)) != 0 || p == nullptr) {
+                return cudaErrorMemoryAllocation;
+            }
+            pinned = false;
+        }
+        ptrs.push_back({p, pinned});
+        bytes += nb;
+        *out = static_cast<uint8_t*>(p);
+        return cudaSuccess;
+    }
+
+    template <typename T>
+    cudaError_t upload(T** out, const T* host, uint64_t count) {
+        if (count == 0) {
+            *out = nullptr;
+            return cudaSuccess;
+        }
+        uint8_t* raw = nullptr;
+        const uint64_t nb = count * sizeof(T);
+        VIS_TRY(alloc_bytes(&raw, nb));
+        memcpy(raw, host, static_cast<size_t>(nb));
+        *out = reinterpret_cast<T*>(raw);
+        return cudaSuccess;
+    }
+
+    void release() {
+        for (const auto& entry : ptrs) {
+            if (entry.first != nullptr) {
+                if (entry.second) cudaFreeHost(entry.first);
+                else free(entry.first);
+            }
+        }
+        ptrs.clear();
+        bytes = 0;
+    }
+};
+
+struct VisMatOffset {
+    uint64_t off_w = UINT64_MAX;
+    uint64_t off_q8 = UINT64_MAX;
+    uint64_t off_s = UINT64_MAX;
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+
+    VisMat bind(uint8_t* base) const {
+        VisMat m = {};
+        if (off_w != UINT64_MAX) m.w = reinterpret_cast<uint16_t*>(base + off_w);
+        if (off_q8 != UINT64_MAX) m.w_q8 = reinterpret_cast<int8_t*>(base + off_q8);
+        if (off_s != UINT64_MAX) m.w_s = reinterpret_cast<uint16_t*>(base + off_s);
+        m.rows = rows;
+        m.cols = cols;
+        return m;
+    }
+};
+
+struct VisDynLayerLayout {
+    VisMatOffset qkv, out, ffn_up, ffn_dn;
+    uint64_t off_ln1_w = 0, off_ln1_b = 0, off_ln2_w = 0, off_ln2_b = 0;
+    uint64_t off_qkv_b = 0, off_out_b = 0, off_ffn_up_b = 0, off_ffn_dn_b = 0;
+    uint64_t total_bytes = 0;
+
+    VisLayer bind(uint8_t* base, bool is_full) const {
+        VisLayer l = {};
+        l.qkv = qkv.bind(base);
+        l.out = out.bind(base);
+        l.ffn_up = ffn_up.bind(base);
+        l.ffn_dn = ffn_dn.bind(base);
+        l.ln1_w = reinterpret_cast<float*>(base + off_ln1_w);
+        l.ln1_b = reinterpret_cast<float*>(base + off_ln1_b);
+        l.ln2_w = reinterpret_cast<float*>(base + off_ln2_w);
+        l.ln2_b = reinterpret_cast<float*>(base + off_ln2_b);
+        l.qkv_b = reinterpret_cast<float*>(base + off_qkv_b);
+        l.out_b = reinterpret_cast<float*>(base + off_out_b);
+        l.ffn_up_b = reinterpret_cast<float*>(base + off_ffn_up_b);
+        l.ffn_dn_b = reinterpret_cast<float*>(base + off_ffn_dn_b);
+        l.is_full = is_full;
+        return l;
+    }
+};
+
+struct VisDynStemLayout {
+    VisMatOffset patch, patch_t0, patch_t1;
+    uint64_t off_pre_ln_w = 0, off_pre_ln_b = 0;
+    uint64_t off_pos_table = UINT64_MAX;
+    uint64_t total_bytes = 0;
+};
+
+struct VisDynProjLayout {
+    VisMatOffset mm0, mm1, mm2;
+    uint64_t off_post_ln_w = 0, off_post_ln_b = 0;
+    uint64_t total_bytes = 0;
+};
+
 struct VisCtx {
     GlmVisDesc d = {};
     VisArena arena;
+    VisHostArena stage_host_arena;
+    VisHostArena packed_host_arena;
     cudaStream_t stream = nullptr;
+    cudaStream_t xfer_stream = nullptr;
+    cudaEvent_t ev_xfer[2] = {nullptr, nullptr};
+    cudaEvent_t ev_comp[2] = {nullptr, nullptr};
+    bool dynamic_mode = false;
     bool finalized = false;
+    uint8_t* ext_scratch = nullptr;
+    uint64_t ext_scratch_bytes = 0;
+
     VisMat patch, patch_t0, patch_t1, mm0, mm1, mm2;
     float* pre_ln_w = nullptr;
     float* pre_ln_b = nullptr;
@@ -916,6 +1034,14 @@ struct VisCtx {
     float* post_ln_b = nullptr;
     float* pos_table = nullptr;
     std::vector<VisLayer> layers;
+
+    // Contiguous packed pinned-host blobs for `--vision-dynamic` single-DMA streaming.
+    VisDynStemLayout dyn_stem_layout;
+    VisDynLayerLayout dyn_layer_layout;
+    VisDynProjLayout dyn_proj_layout;
+    uint8_t* dyn_stem_host = nullptr;
+    std::vector<uint8_t*> dyn_layer_host;
+    uint8_t* dyn_proj_host = nullptr;
 
     // Scratch buffers for up to max_patches.
     uint16_t* d_patches = nullptr;
@@ -975,8 +1101,14 @@ inline bool vis_force_bf16() {
     return e != nullptr && (e[0] == '1' || e[0] == 't' || e[0] == 'T');
 }
 
-cudaError_t upload_vis_mat(
-    VisArena& ar, VisMat& m, const uint16_t* src, uint32_t rows, uint32_t cols,
+inline bool vis_env_dynamic() {
+    const char* e = getenv("LOOPY_GLIMMER_VISION_DYNAMIC");
+    return e != nullptr && (e[0] == '1' || e[0] == 't' || e[0] == 'T' || e[0] == 'o' || e[0] == 'O');
+}
+
+template <typename ArenaT>
+cudaError_t upload_vis_mat_into(
+    ArenaT& ar, VisMat& m, const uint16_t* src, uint32_t rows, uint32_t cols,
     uint32_t want_rows, uint32_t want_cols
 ) {
     if (src == nullptr || rows != want_rows || cols != want_cols || m.ready()
@@ -1021,6 +1153,273 @@ cudaError_t upload_vis_mat(
     return cudaSuccess;
 }
 
+cudaError_t upload_vis_mat(
+    VisCtx* c, VisMat& m, const uint16_t* src, uint32_t rows, uint32_t cols,
+    uint32_t want_rows, uint32_t want_cols
+) {
+    if (c->dynamic_mode) {
+        return upload_vis_mat_into(c->stage_host_arena, m, src, rows, cols, want_rows, want_cols);
+    }
+    return upload_vis_mat_into(c->arena, m, src, rows, cols, want_rows, want_cols);
+}
+
+void pack_host_mat(const VisMat& src, uint8_t* dst_base, uint64_t& cursor, VisMatOffset* out_off) {
+    VisMatOffset mo = {};
+    mo.rows = src.rows;
+    mo.cols = src.cols;
+    const uint64_t total = static_cast<uint64_t>(src.rows) * src.cols;
+    if (src.w != nullptr) {
+        mo.off_w = cursor;
+        const uint64_t nb = total * sizeof(uint16_t);
+        if (dst_base != nullptr) memcpy(dst_base + cursor, src.w, static_cast<size_t>(nb));
+        cursor += align256(nb);
+    } else if (src.w_q8 != nullptr && src.w_s != nullptr) {
+        mo.off_q8 = cursor;
+        const uint64_t nb_q = total * sizeof(int8_t);
+        if (dst_base != nullptr) memcpy(dst_base + cursor, src.w_q8, static_cast<size_t>(nb_q));
+        cursor += align256(nb_q);
+        mo.off_s = cursor;
+        const uint64_t nb_s = static_cast<uint64_t>(src.rows) * (src.cols >> 5) * sizeof(uint16_t);
+        if (dst_base != nullptr) memcpy(dst_base + cursor, src.w_s, static_cast<size_t>(nb_s));
+        cursor += align256(nb_s);
+    }
+    if (out_off != nullptr) *out_off = mo;
+}
+
+void pack_host_f32(const float* src, uint64_t count, uint8_t* dst_base, uint64_t& cursor, uint64_t* out_off) {
+    if (out_off != nullptr) *out_off = cursor;
+    const uint64_t nb = count * sizeof(float);
+    if (dst_base != nullptr && src != nullptr) {
+        memcpy(dst_base + cursor, src, static_cast<size_t>(nb));
+    }
+    cursor += align256(nb);
+}
+
+// Temporary per-call GPU activation + 2-layer ping-pong workspace for `--vision-dynamic`
+// (borrows `c->ext_scratch` from the target LLM's `work_slab` when large enough, else `cudaMalloc`/`cudaFree`).
+struct VisDynWorkspace {
+    VisCtx* ctx = nullptr;
+    uint8_t* owned_gpu = nullptr;
+    uint8_t* weight_base = nullptr;
+    uint8_t* ping_pong[2] = {nullptr, nullptr};
+    VisMat patch = {}, patch_t0 = {}, patch_t1 = {};
+    VisMat mm0 = {}, mm1 = {}, mm2 = {};
+    float* pre_ln_w = nullptr;
+    float* pre_ln_b = nullptr;
+    float* post_ln_w = nullptr;
+    float* post_ln_b = nullptr;
+    float* pos_table = nullptr;
+
+    // Saved resident pointers (restored on destruction)
+    uint32_t saved_max_tiles = 0;
+
+    ~VisDynWorkspace() {
+        if (ctx != nullptr && ctx->dynamic_mode) {
+            ctx->d_patches = nullptr;
+            ctx->d_pos_emb = nullptr;
+            ctx->d_stage0_tail = nullptr;
+            ctx->stage0_tail_bytes = 0;
+            ctx->d_cos = nullptr;
+            ctx->d_sin = nullptr;
+            ctx->d_inv_perm = nullptr;
+            ctx->d_tiles_win = nullptr;
+            ctx->d_tiles_full = nullptr;
+            ctx->d_merge_desc = nullptr;
+            ctx->d_x = nullptr;
+            ctx->d_ln = nullptr;
+            ctx->d_qkv = nullptr;
+            ctx->d_q = nullptr;
+            ctx->d_k = nullptr;
+            ctx->d_v = nullptr;
+            ctx->d_attn = nullptr;
+            ctx->d_ffn = nullptr;
+            ctx->d_post = nullptr;
+            ctx->d_shuf = nullptr;
+            ctx->d_mm0 = nullptr;
+            ctx->d_mm1 = nullptr;
+            ctx->d_mm2 = nullptr;
+            ctx->max_tiles = saved_max_tiles;
+        }
+        if (owned_gpu != nullptr) {
+            cudaFree(owned_gpu);
+            owned_gpu = nullptr;
+        }
+    }
+
+    cudaError_t init(VisCtx* c, uint32_t n_patches) {
+        ctx = c;
+        if (!c->dynamic_mode) {
+            patch = c->patch;
+            patch_t0 = c->patch_t0;
+            patch_t1 = c->patch_t1;
+            mm0 = c->mm0;
+            mm1 = c->mm1;
+            mm2 = c->mm2;
+            pre_ln_w = c->pre_ln_w;
+            pre_ln_b = c->pre_ln_b;
+            post_ln_w = c->post_ln_w;
+            post_ln_b = c->post_ln_b;
+            pos_table = c->pos_table;
+            return cudaSuccess;
+        }
+
+        const GlmVisDesc& d = c->d;
+        const uint64_t mp = n_patches;
+        const uint32_t merge_sq = d.merge_size * d.merge_size;
+        const uint64_t mm = (mp + merge_sq - 1u) / merge_sq;
+        saved_max_tiles = c->max_tiles;
+        const uint64_t mtiles = mp > 64ull ? mp : 64ull;
+
+        const uint64_t b_cos = align256(mp * (d.head_dim / 2u) * sizeof(float));
+        const uint64_t b_sin = align256(mp * (d.head_dim / 2u) * sizeof(float));
+        const uint64_t b_perm = align256(mp * sizeof(uint32_t));
+        const uint64_t b_twin = align256(mtiles * sizeof(VisAttnTile));
+        const uint64_t b_tfull = align256(mtiles * sizeof(VisAttnTile));
+        const uint64_t b_mdesc = align256(mm * sizeof(uint4));
+        const uint64_t b_x = align256(mp * d.hidden * sizeof(float));
+        const uint64_t b_ln = align256(mp * d.hidden * sizeof(uint16_t));
+        const uint64_t persist_b = b_cos + b_sin + b_perm + b_twin + b_tfull + b_mdesc + b_x + b_ln;
+
+        const uint64_t s0_patches = align256(mp * d.patch_in_pad * sizeof(uint16_t));
+        const uint64_t s0_posemb = align256(mp * d.hidden * sizeof(float));
+        const uint64_t stage0_b = s0_patches + s0_posemb;
+
+        const uint64_t s1_qkv = align256(mp * 3u * d.hidden * sizeof(float));
+        const uint64_t s1_q = align256(mp * d.hidden * sizeof(uint16_t));
+        const uint64_t s1_k = align256(mp * d.hidden * sizeof(uint16_t));
+        const uint64_t s1_v = align256(mp * d.hidden * sizeof(uint16_t));
+        const uint64_t s1_attn = align256(mp * d.hidden * sizeof(uint16_t));
+        const uint64_t stage1a_b = s1_qkv + s1_q + s1_k + s1_v + s1_attn;
+        const uint64_t stage1b_b = align256(mp * d.ff * sizeof(uint16_t));
+
+        const uint64_t s2_post = align256(mp * d.hidden * sizeof(float));
+        const uint64_t s2_shuf = align256(mm * d.hidden * merge_sq * sizeof(uint16_t));
+        const uint64_t s2_mm0 = align256(mm * d.proj_dim * sizeof(uint16_t));
+        const uint64_t s2_mm1 = align256(mm * d.proj_dim * sizeof(uint16_t));
+        const uint64_t s2_mm2 = align256(mm * d.llm_dim * sizeof(float));
+        const uint64_t stage2_b = s2_post + s2_shuf + s2_mm0 + s2_mm1 + s2_mm2;
+
+        uint64_t scratch_b = stage0_b;
+        if (stage1a_b > scratch_b) scratch_b = stage1a_b;
+        if (stage1b_b > scratch_b) scratch_b = stage1b_b;
+        if (stage2_b > scratch_b) scratch_b = stage2_b;
+
+        const uint64_t stem_plus_pingpong = c->dyn_stem_layout.total_bytes + 2ull * c->dyn_layer_layout.total_bytes;
+        const uint64_t weight_region_b = stem_plus_pingpong > c->dyn_proj_layout.total_bytes
+            ? stem_plus_pingpong
+            : c->dyn_proj_layout.total_bytes;
+        const uint64_t total_need = persist_b + scratch_b + weight_region_b;
+
+        uint8_t* base = nullptr;
+        if (c->ext_scratch != nullptr && c->ext_scratch_bytes >= total_need) {
+            base = c->ext_scratch;
+        } else {
+            VIS_TRY(cudaMalloc(reinterpret_cast<void**>(&owned_gpu), static_cast<size_t>(total_need)));
+            base = owned_gpu;
+        }
+
+        uint64_t cur = 0;
+        c->d_cos = reinterpret_cast<float*>(base + cur); cur += b_cos;
+        c->d_sin = reinterpret_cast<float*>(base + cur); cur += b_sin;
+        c->d_inv_perm = reinterpret_cast<uint32_t*>(base + cur); cur += b_perm;
+        c->d_tiles_win = reinterpret_cast<VisAttnTile*>(base + cur); cur += b_twin;
+        c->d_tiles_full = reinterpret_cast<VisAttnTile*>(base + cur); cur += b_tfull;
+        c->d_merge_desc = reinterpret_cast<uint4*>(base + cur); cur += b_mdesc;
+        c->d_x = reinterpret_cast<float*>(base + cur); cur += b_x;
+        c->d_ln = reinterpret_cast<uint16_t*>(base + cur); cur += b_ln;
+        c->max_tiles = static_cast<uint32_t>(mtiles);
+
+        uint8_t* slab = base + cur;
+        cur += scratch_b;
+        c->d_patches = reinterpret_cast<uint16_t*>(slab);
+        c->d_pos_emb = reinterpret_cast<float*>(slab + s0_patches);
+        c->d_stage0_tail = slab + stage0_b;
+        c->stage0_tail_bytes = scratch_b > stage0_b ? (scratch_b - stage0_b) : 0ull;
+        c->d_qkv = reinterpret_cast<float*>(slab);
+        c->d_q = reinterpret_cast<uint16_t*>(slab + s1_qkv);
+        c->d_k = reinterpret_cast<uint16_t*>(slab + s1_qkv + s1_q);
+        c->d_v = reinterpret_cast<uint16_t*>(slab + s1_qkv + s1_q + s1_k);
+        c->d_attn = reinterpret_cast<uint16_t*>(slab + s1_qkv + s1_q + s1_k + s1_v);
+        c->d_ffn = reinterpret_cast<uint16_t*>(slab);
+        c->d_post = reinterpret_cast<float*>(slab);
+        c->d_shuf = reinterpret_cast<uint16_t*>(slab + s2_post);
+        c->d_mm0 = reinterpret_cast<uint16_t*>(slab + s2_post + s2_shuf);
+        c->d_mm1 = reinterpret_cast<uint16_t*>(slab + s2_post + s2_shuf + s2_mm0);
+        c->d_mm2 = reinterpret_cast<float*>(slab + s2_post + s2_shuf + s2_mm0 + s2_mm1);
+
+        weight_base = base + cur;
+        ping_pong[0] = weight_base + c->dyn_stem_layout.total_bytes;
+        ping_pong[1] = ping_pong[0] + c->dyn_layer_layout.total_bytes;
+
+        // Stream stem weights onto `c->stream` and preload Layer 0 onto `c->xfer_stream` concurrently!
+        VIS_TRY(cudaMemcpyAsync(
+            weight_base, c->dyn_stem_host, static_cast<size_t>(c->dyn_stem_layout.total_bytes),
+            cudaMemcpyHostToDevice, c->stream));
+        patch = c->dyn_stem_layout.patch.bind(weight_base);
+        patch_t0 = c->dyn_stem_layout.patch_t0.bind(weight_base);
+        patch_t1 = c->dyn_stem_layout.patch_t1.bind(weight_base);
+        pre_ln_w = reinterpret_cast<float*>(weight_base + c->dyn_stem_layout.off_pre_ln_w);
+        pre_ln_b = reinterpret_cast<float*>(weight_base + c->dyn_stem_layout.off_pre_ln_b);
+        if (c->dyn_stem_layout.off_pos_table != UINT64_MAX) {
+            pos_table = reinterpret_cast<float*>(weight_base + c->dyn_stem_layout.off_pos_table);
+        }
+
+        if (d.n_layers > 0u) {
+            VIS_TRY(cudaMemcpyAsync(
+                ping_pong[0], c->dyn_layer_host[0], static_cast<size_t>(c->dyn_layer_layout.total_bytes),
+                cudaMemcpyHostToDevice, c->xfer_stream));
+            VIS_TRY(cudaEventRecord(c->ev_xfer[0], c->xfer_stream));
+        }
+        return cudaSuccess;
+    }
+
+    cudaError_t prepare_layer(uint32_t il, VisLayer& out_layer) {
+        if (!ctx->dynamic_mode) {
+            out_layer = ctx->layers[il];
+            return cudaSuccess;
+        }
+        const uint32_t slot = il & 1u;
+        if (il + 1u < ctx->d.n_layers) {
+            const uint32_t next_slot = (il + 1u) & 1u;
+            if (il + 1u >= 2u) {
+                VIS_TRY(cudaStreamWaitEvent(ctx->xfer_stream, ctx->ev_comp[next_slot], 0));
+            }
+            VIS_TRY(cudaMemcpyAsync(
+                ping_pong[next_slot],
+                ctx->dyn_layer_host[il + 1u],
+                static_cast<size_t>(ctx->dyn_layer_layout.total_bytes),
+                cudaMemcpyHostToDevice,
+                ctx->xfer_stream));
+            VIS_TRY(cudaEventRecord(ctx->ev_xfer[next_slot], ctx->xfer_stream));
+        }
+        VIS_TRY(cudaStreamWaitEvent(ctx->stream, ctx->ev_xfer[slot], 0));
+        out_layer = ctx->dyn_layer_layout.bind(ping_pong[slot], ctx->layers[il].is_full);
+        return cudaSuccess;
+    }
+
+    cudaError_t finish_layer(uint32_t il) {
+        if (!ctx->dynamic_mode) {
+            return cudaSuccess;
+        }
+        return cudaEventRecord(ctx->ev_comp[il & 1u], ctx->stream);
+    }
+
+    cudaError_t load_projector() {
+        if (!ctx->dynamic_mode) {
+            return cudaSuccess;
+        }
+        VIS_TRY(cudaMemcpyAsync(
+            weight_base, ctx->dyn_proj_host, static_cast<size_t>(ctx->dyn_proj_layout.total_bytes),
+            cudaMemcpyHostToDevice, ctx->stream));
+        mm0 = ctx->dyn_proj_layout.mm0.bind(weight_base);
+        mm1 = ctx->dyn_proj_layout.mm1.bind(weight_base);
+        mm2 = ctx->dyn_proj_layout.mm2.bind(weight_base);
+        post_ln_w = reinterpret_cast<float*>(weight_base + ctx->dyn_proj_layout.off_post_ln_w);
+        post_ln_b = reinterpret_cast<float*>(weight_base + ctx->dyn_proj_layout.off_post_ln_b);
+        return cudaSuccess;
+    }
+};
+
 void launch_vis_gemm(
     cudaStream_t stream, const VisMat& W, const uint16_t* A, uint32_t M,
     const float* bias, const float* res, uint32_t epilogue,
@@ -1064,6 +1463,7 @@ int32_t loopy_glm_vis_create(const GlmVisDesc* desc, const uint8_t* layer_is_ful
         return cudaErrorMemoryAllocation;
     }
     c->d = d;
+    c->dynamic_mode = (d.flags & GLM_VIS_FLAG_DYNAMIC) != 0u || vis_env_dynamic();
     c->layers.resize(d.n_layers);
     for (uint32_t i = 0; i < d.n_layers; ++i) {
         c->layers[i].is_full = layer_is_full[i] != 0;
@@ -1072,6 +1472,16 @@ int32_t loopy_glm_vis_create(const GlmVisDesc* desc, const uint8_t* layer_is_ful
     if (e != cudaSuccess) {
         delete c;
         return e;
+    }
+    if (c->dynamic_mode) {
+        if (cudaStreamCreateWithFlags(&c->xfer_stream, cudaStreamNonBlocking) != cudaSuccess
+            || cudaEventCreateWithFlags(&c->ev_xfer[0], cudaEventDisableTiming) != cudaSuccess
+            || cudaEventCreateWithFlags(&c->ev_xfer[1], cudaEventDisableTiming) != cudaSuccess
+            || cudaEventCreateWithFlags(&c->ev_comp[0], cudaEventDisableTiming) != cudaSuccess
+            || cudaEventCreateWithFlags(&c->ev_comp[1], cudaEventDisableTiming) != cudaSuccess) {
+            loopy_glm_vis_destroy(reinterpret_cast<uint64_t>(c));
+            return cudaErrorInitializationError;
+        }
     }
     *out_handle = reinterpret_cast<uint64_t>(c);
     return cudaSuccess;
@@ -1084,8 +1494,22 @@ void loopy_glm_vis_destroy(uint64_t handle) {
     }
     if (c->stream != nullptr) {
         cudaStreamSynchronize(c->stream);
+    }
+    if (c->xfer_stream != nullptr) {
+        cudaStreamSynchronize(c->xfer_stream);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (c->ev_xfer[i] != nullptr) cudaEventDestroy(c->ev_xfer[i]);
+        if (c->ev_comp[i] != nullptr) cudaEventDestroy(c->ev_comp[i]);
+    }
+    if (c->xfer_stream != nullptr) {
+        cudaStreamDestroy(c->xfer_stream);
+    }
+    if (c->stream != nullptr) {
         cudaStreamDestroy(c->stream);
     }
+    c->stage_host_arena.release();
+    c->packed_host_arena.release();
     c->arena.release();
     delete c;
 }
@@ -1102,29 +1526,29 @@ int32_t loopy_glm_vis_set_bf16_mat(
     const uint32_t merge_sq = d.merge_size * d.merge_size;
     switch (slot) {
         case GLM_VIS_MAT_PATCH:
-            return upload_vis_mat(c->arena, c->patch, row_major_bf16, rows, cols, d.hidden, d.patch_in_pad);
+            return upload_vis_mat(c, c->patch, row_major_bf16, rows, cols, d.hidden, d.patch_in_pad);
         case GLM_VIS_MAT_PATCH_T0:
-            return upload_vis_mat(c->arena, c->patch_t0, row_major_bf16, rows, cols, d.hidden, d.patch_in_pad);
+            return upload_vis_mat(c, c->patch_t0, row_major_bf16, rows, cols, d.hidden, d.patch_in_pad);
         case GLM_VIS_MAT_PATCH_T1:
-            return upload_vis_mat(c->arena, c->patch_t1, row_major_bf16, rows, cols, d.hidden, d.patch_in_pad);
+            return upload_vis_mat(c, c->patch_t1, row_major_bf16, rows, cols, d.hidden, d.patch_in_pad);
         case GLM_VIS_MAT_QKV:
             if (layer >= d.n_layers) return cudaErrorInvalidValue;
-            return upload_vis_mat(c->arena, c->layers[layer].qkv, row_major_bf16, rows, cols, 3u * d.hidden, d.hidden);
+            return upload_vis_mat(c, c->layers[layer].qkv, row_major_bf16, rows, cols, 3u * d.hidden, d.hidden);
         case GLM_VIS_MAT_OUT:
             if (layer >= d.n_layers) return cudaErrorInvalidValue;
-            return upload_vis_mat(c->arena, c->layers[layer].out, row_major_bf16, rows, cols, d.hidden, d.hidden);
+            return upload_vis_mat(c, c->layers[layer].out, row_major_bf16, rows, cols, d.hidden, d.hidden);
         case GLM_VIS_MAT_FFN_UP:
             if (layer >= d.n_layers) return cudaErrorInvalidValue;
-            return upload_vis_mat(c->arena, c->layers[layer].ffn_up, row_major_bf16, rows, cols, d.ff, d.hidden);
+            return upload_vis_mat(c, c->layers[layer].ffn_up, row_major_bf16, rows, cols, d.ff, d.hidden);
         case GLM_VIS_MAT_FFN_DN:
             if (layer >= d.n_layers) return cudaErrorInvalidValue;
-            return upload_vis_mat(c->arena, c->layers[layer].ffn_dn, row_major_bf16, rows, cols, d.hidden, d.ff);
+            return upload_vis_mat(c, c->layers[layer].ffn_dn, row_major_bf16, rows, cols, d.hidden, d.ff);
         case GLM_VIS_MAT_MM0:
-            return upload_vis_mat(c->arena, c->mm0, row_major_bf16, rows, cols, d.proj_dim, d.hidden * merge_sq);
+            return upload_vis_mat(c, c->mm0, row_major_bf16, rows, cols, d.proj_dim, d.hidden * merge_sq);
         case GLM_VIS_MAT_MM1:
-            return upload_vis_mat(c->arena, c->mm1, row_major_bf16, rows, cols, d.proj_dim, d.proj_dim);
+            return upload_vis_mat(c, c->mm1, row_major_bf16, rows, cols, d.proj_dim, d.proj_dim);
         case GLM_VIS_MAT_MM2:
-            return upload_vis_mat(c->arena, c->mm2, row_major_bf16, rows, cols, d.llm_dim, d.proj_dim);
+            return upload_vis_mat(c, c->mm2, row_major_bf16, rows, cols, d.llm_dim, d.proj_dim);
         default:
             return cudaErrorInvalidValue;
     }
@@ -1189,6 +1613,9 @@ int32_t loopy_glm_vis_set_f32_vec(
     if (n != want || *dst != nullptr) {
         return cudaErrorInvalidValue;
     }
+    if (c->dynamic_mode) {
+        return c->stage_host_arena.upload(dst, values, n);
+    }
     return c->arena.upload(dst, values, n);
 }
 
@@ -1209,6 +1636,100 @@ int32_t loopy_glm_vis_finalize(uint64_t handle) {
             || l.qkv_b == nullptr || l.out_b == nullptr || l.ffn_up_b == nullptr || l.ffn_dn_b == nullptr) {
             return cudaErrorInvalidValue;
         }
+    }
+
+    if (c->dynamic_mode) {
+        // Pack stem, each of the 50 ViT blocks, and the projector MLP into contiguous 256B-aligned
+        // pinned host slabs so each layer streams H2D in a single async DMA transaction at 0 GiB idle VRAM!
+        {
+            uint64_t cur = 0;
+            pack_host_mat(c->patch, nullptr, cur, &c->dyn_stem_layout.patch);
+            if (c->patch_t0.ready()) pack_host_mat(c->patch_t0, nullptr, cur, &c->dyn_stem_layout.patch_t0);
+            if (c->patch_t1.ready()) pack_host_mat(c->patch_t1, nullptr, cur, &c->dyn_stem_layout.patch_t1);
+            pack_host_f32(c->pre_ln_w, d.hidden, nullptr, cur, &c->dyn_stem_layout.off_pre_ln_w);
+            pack_host_f32(c->pre_ln_b, d.hidden, nullptr, cur, &c->dyn_stem_layout.off_pre_ln_b);
+            if (c->pos_table != nullptr) {
+                pack_host_f32(c->pos_table, 32ull * 32ull * d.hidden, nullptr, cur, &c->dyn_stem_layout.off_pos_table);
+            }
+            c->dyn_stem_layout.total_bytes = cur;
+            VIS_TRY(c->packed_host_arena.alloc_bytes(&c->dyn_stem_host, cur));
+            cur = 0;
+            pack_host_mat(c->patch, c->dyn_stem_host, cur, nullptr);
+            if (c->patch_t0.ready()) pack_host_mat(c->patch_t0, c->dyn_stem_host, cur, nullptr);
+            if (c->patch_t1.ready()) pack_host_mat(c->patch_t1, c->dyn_stem_host, cur, nullptr);
+            pack_host_f32(c->pre_ln_w, d.hidden, c->dyn_stem_host, cur, nullptr);
+            pack_host_f32(c->pre_ln_b, d.hidden, c->dyn_stem_host, cur, nullptr);
+            if (c->pos_table != nullptr) {
+                pack_host_f32(c->pos_table, 32ull * 32ull * d.hidden, c->dyn_stem_host, cur, nullptr);
+            }
+        }
+
+        c->dyn_layer_host.resize(d.n_layers, nullptr);
+        for (uint32_t il = 0; il < d.n_layers; ++il) {
+            const VisLayer& l = c->layers[il];
+            uint64_t cur = 0;
+            VisDynLayerLayout& ly = c->dyn_layer_layout;
+            pack_host_mat(l.qkv, nullptr, cur, il == 0u ? &ly.qkv : nullptr);
+            pack_host_mat(l.out, nullptr, cur, il == 0u ? &ly.out : nullptr);
+            pack_host_mat(l.ffn_up, nullptr, cur, il == 0u ? &ly.ffn_up : nullptr);
+            pack_host_mat(l.ffn_dn, nullptr, cur, il == 0u ? &ly.ffn_dn : nullptr);
+            pack_host_f32(l.ln1_w, d.hidden, nullptr, cur, il == 0u ? &ly.off_ln1_w : nullptr);
+            pack_host_f32(l.ln1_b, d.hidden, nullptr, cur, il == 0u ? &ly.off_ln1_b : nullptr);
+            pack_host_f32(l.ln2_w, d.hidden, nullptr, cur, il == 0u ? &ly.off_ln2_w : nullptr);
+            pack_host_f32(l.ln2_b, d.hidden, nullptr, cur, il == 0u ? &ly.off_ln2_b : nullptr);
+            pack_host_f32(l.qkv_b, 3u * d.hidden, nullptr, cur, il == 0u ? &ly.off_qkv_b : nullptr);
+            pack_host_f32(l.out_b, d.hidden, nullptr, cur, il == 0u ? &ly.off_out_b : nullptr);
+            pack_host_f32(l.ffn_up_b, d.ff, nullptr, cur, il == 0u ? &ly.off_ffn_up_b : nullptr);
+            pack_host_f32(l.ffn_dn_b, d.hidden, nullptr, cur, il == 0u ? &ly.off_ffn_dn_b : nullptr);
+            if (il == 0u) {
+                ly.total_bytes = cur;
+            }
+            VIS_TRY(c->packed_host_arena.alloc_bytes(&c->dyn_layer_host[il], cur));
+            cur = 0;
+            uint8_t* dst = c->dyn_layer_host[il];
+            pack_host_mat(l.qkv, dst, cur, nullptr);
+            pack_host_mat(l.out, dst, cur, nullptr);
+            pack_host_mat(l.ffn_up, dst, cur, nullptr);
+            pack_host_mat(l.ffn_dn, dst, cur, nullptr);
+            pack_host_f32(l.ln1_w, d.hidden, dst, cur, nullptr);
+            pack_host_f32(l.ln1_b, d.hidden, dst, cur, nullptr);
+            pack_host_f32(l.ln2_w, d.hidden, dst, cur, nullptr);
+            pack_host_f32(l.ln2_b, d.hidden, dst, cur, nullptr);
+            pack_host_f32(l.qkv_b, 3u * d.hidden, dst, cur, nullptr);
+            pack_host_f32(l.out_b, d.hidden, dst, cur, nullptr);
+            pack_host_f32(l.ffn_up_b, d.ff, dst, cur, nullptr);
+            pack_host_f32(l.ffn_dn_b, d.hidden, dst, cur, nullptr);
+        }
+
+        {
+            uint64_t cur = 0;
+            pack_host_mat(c->mm0, nullptr, cur, &c->dyn_proj_layout.mm0);
+            pack_host_mat(c->mm1, nullptr, cur, &c->dyn_proj_layout.mm1);
+            pack_host_mat(c->mm2, nullptr, cur, &c->dyn_proj_layout.mm2);
+            pack_host_f32(c->post_ln_w, d.hidden, nullptr, cur, &c->dyn_proj_layout.off_post_ln_w);
+            pack_host_f32(c->post_ln_b, d.hidden, nullptr, cur, &c->dyn_proj_layout.off_post_ln_b);
+            c->dyn_proj_layout.total_bytes = cur;
+            VIS_TRY(c->packed_host_arena.alloc_bytes(&c->dyn_proj_host, cur));
+            cur = 0;
+            pack_host_mat(c->mm0, c->dyn_proj_host, cur, nullptr);
+            pack_host_mat(c->mm1, c->dyn_proj_host, cur, nullptr);
+            pack_host_mat(c->mm2, c->dyn_proj_host, cur, nullptr);
+            pack_host_f32(c->post_ln_w, d.hidden, c->dyn_proj_host, cur, nullptr);
+            pack_host_f32(c->post_ln_b, d.hidden, c->dyn_proj_host, cur, nullptr);
+        }
+
+        const bool had_pos_table = (c->pos_table != nullptr);
+        const bool had_temporal = (c->patch_t0.ready() && c->patch_t1.ready());
+        c->stage_host_arena.release();
+        // Keep non-null markers for validation checks while freeing staging copies.
+        c->pos_table = had_pos_table ? reinterpret_cast<float*>(c->dyn_stem_host + c->dyn_stem_layout.off_pos_table) : nullptr;
+        if (!had_temporal) {
+            c->patch_t0 = {};
+            c->patch_t1 = {};
+        }
+        c->max_tiles = d.max_patches;
+        c->finalized = true;
+        return cudaSuccess;
     }
 
     const uint64_t mp = d.max_patches;
@@ -1327,6 +1848,12 @@ int32_t loopy_glm_vis_encode(
         full_tiles.push_back(VisAttnTile{0u, n_patches, q0});
     }
 
+    VisDynWorkspace ws;
+    VIS_TRY(ws.init(c, n_patches));
+    if (win_tiles.size() > c->max_tiles) {
+        return cudaErrorInvalidValue;
+    }
+
     const cudaStream_t s = c->stream;
     const uint32_t half_hd = d.head_dim / 2u;
     VIS_TRY(cudaMemcpyAsync(
@@ -1359,16 +1886,17 @@ int32_t loopy_glm_vis_encode(
         cudaMemcpyHostToDevice, s));
 
     // 1. Patch linear projection + position embedding -> pre_ln -> d_x (in sparse order).
-    launch_vis_gemm(s, c->patch, c->d_patches, n_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
+    launch_vis_gemm(s, ws.patch, c->d_patches, n_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
     vis_ln_kernel<<<dim3(n_patches), dim3(256), 0, s>>>(
-        c->d_x, nullptr, c->pre_ln_w, c->pre_ln_b, c->d_x, nullptr, d.hidden, d.ln_eps);
+        c->d_x, nullptr, ws.pre_ln_w, ws.pre_ln_b, c->d_x, nullptr, d.hidden, d.ln_eps);
 
     // 2. 50 ViT transformer blocks (window_attention and full_attention).
     const float attn_scale = 1.0f / sqrtf(static_cast<float>(d.head_dim));
     const uint32_t n_win_tiles = static_cast<uint32_t>(win_tiles.size());
     const uint32_t n_full_tiles = static_cast<uint32_t>(full_tiles.size());
     for (uint32_t il = 0; il < d.n_layers; ++il) {
-        const VisLayer& l = c->layers[il];
+        VisLayer l = {};
+        VIS_TRY(ws.prepare_layer(il, l));
 
         // ln_1 -> QKV -> 2D RoPE -> Attention -> Out Proj (+ residual into d_x)
         vis_ln_kernel<<<dim3(n_patches), dim3(256), 0, s>>>(
@@ -1393,11 +1921,14 @@ int32_t loopy_glm_vis_encode(
             c->d_x, nullptr, l.ln2_w, l.ln2_b, nullptr, c->d_ln, d.hidden, d.ln_eps);
         launch_vis_gemm(s, l.ffn_up, c->d_ln, n_patches, l.ffn_up_b, nullptr, 1u, nullptr, c->d_ffn);
         launch_vis_gemm(s, l.ffn_dn, c->d_ffn, n_patches, l.ffn_dn_b, c->d_x, 2u, c->d_x, nullptr);
+        VIS_TRY(ws.finish_layer(il));
     }
+
+    VIS_TRY(ws.load_projector());
 
     // 3. Unpermute back to raster grid + post_ln + 2x2 interleaved pixel shuffle.
     vis_ln_kernel<<<dim3(n_patches), dim3(256), 0, s>>>(
-        c->d_x, c->d_inv_perm, c->post_ln_w, c->post_ln_b, c->d_post, nullptr, d.hidden, d.ln_eps);
+        c->d_x, c->d_inv_perm, ws.post_ln_w, ws.post_ln_b, c->d_post, nullptr, d.hidden, d.ln_eps);
 
     const uint32_t merge_sq = d.merge_size * d.merge_size;
     const uint32_t n_merged = n_patches / merge_sq;
@@ -1405,9 +1936,9 @@ int32_t loopy_glm_vis_encode(
         c->d_post, nullptr, c->d_shuf, grid_w, d.merge_size, d.hidden);
 
     // 4. Vision adapter (mm.0 + GELU -> mm.1 + GELU) -> vision projection (mm.2) -> perception_emb_norm.
-    launch_vis_gemm(s, c->mm0, c->d_shuf, n_merged, nullptr, nullptr, 1u, nullptr, c->d_mm0);
-    launch_vis_gemm(s, c->mm1, c->d_mm0, n_merged, nullptr, nullptr, 1u, nullptr, c->d_mm1);
-    launch_vis_gemm(s, c->mm2, c->d_mm1, n_merged, nullptr, nullptr, 0u, c->d_mm2, nullptr);
+    launch_vis_gemm(s, ws.mm0, c->d_shuf, n_merged, nullptr, nullptr, 1u, nullptr, c->d_mm0);
+    launch_vis_gemm(s, ws.mm1, c->d_mm0, n_merged, nullptr, nullptr, 1u, nullptr, c->d_mm1);
+    launch_vis_gemm(s, ws.mm2, c->d_mm1, n_merged, nullptr, nullptr, 0u, c->d_mm2, nullptr);
     vis_rms_norm_kernel<<<dim3(n_merged), dim3(256), 0, s>>>(c->d_mm2, d.llm_dim, d.rms_eps);
 
     VIS_TRY(cudaMemcpyAsync(
@@ -1415,6 +1946,9 @@ int32_t loopy_glm_vis_encode(
         static_cast<size_t>(n_merged) * d.llm_dim * sizeof(float),
         cudaMemcpyDeviceToHost, s));
     VIS_TRY(cudaStreamSynchronize(s));
+    if (c->xfer_stream != nullptr) {
+        VIS_TRY(cudaStreamSynchronize(c->xfer_stream));
+    }
     return cudaSuccess;
 }
 
@@ -1470,6 +2004,9 @@ int32_t loopy_glm_vis_encode_rgb_batch(
         return cudaErrorInvalidValue;
     }
 
+    VisDynWorkspace ws;
+    VIS_TRY(ws.init(c, total_patches));
+
     uint8_t* dyn_scratch = nullptr;
     uint8_t* img_scratch = c->d_stage0_tail;
     if (max_img_scratch > c->stage0_tail_bytes) {
@@ -1478,8 +2015,11 @@ int32_t loopy_glm_vis_encode_rgb_batch(
     }
 
     auto cleanup_and_ret = [&](cudaError_t err) -> int32_t {
+        cudaStreamSynchronize(c->stream);
+        if (c->xfer_stream != nullptr) {
+            cudaStreamSynchronize(c->xfer_stream);
+        }
         if (dyn_scratch != nullptr) {
-            cudaStreamSynchronize(c->stream);
             cudaFree(dyn_scratch);
         }
         return err;
@@ -1527,7 +2067,7 @@ int32_t loopy_glm_vis_encode_rgb_batch(
         }
 
         vis_prep_patches_kernel<<<dim3(np), dim3(256), 0, s>>>(
-            d_resized, c->pos_table, c->d_patches, c->d_pos_emb,
+            d_resized, ws.pos_table, c->d_patches, c->d_pos_emb,
             c->d_cos, c->d_sin, c->d_inv_perm,
             p_off, it.grid_h, it.grid_w, d.patch_in_pad, d.hidden, d.head_dim);
 
@@ -1581,9 +2121,9 @@ int32_t loopy_glm_vis_encode_rgb_batch(
     // 1. Single batched Patch linear projection (temporal `W0 * p_t0 + W1 * p_t1` for video pairs,
     //    or fused `(W0 + W1) * p` for static images) + position embedding -> pre_ln -> d_x.
     if (!any_temporal) {
-        launch_vis_gemm(s, c->patch, c->d_patches, total_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
+        launch_vis_gemm(s, ws.patch, c->d_patches, total_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
     } else {
-        launch_vis_gemm(s, c->patch_t0, c->d_patches, total_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
+        launch_vis_gemm(s, ws.patch_t0, c->d_patches, total_patches, nullptr, c->d_pos_emb, 2u, c->d_x, nullptr);
         uint32_t p_off1 = 0u;
         for (uint32_t i = 0; i < n_images; ++i) {
             const GlmVisRgbItem& it = items[i];
@@ -1617,17 +2157,21 @@ int32_t loopy_glm_vis_encode_rgb_batch(
                 d_resized, c->d_patches, p_off1, it.grid_h, it.grid_w, d.patch_in_pad);
             p_off1 += np;
         }
-        launch_vis_gemm(s, c->patch_t1, c->d_patches, total_patches, nullptr, c->d_x, 2u, c->d_x, nullptr);
+        launch_vis_gemm(s, ws.patch_t1, c->d_patches, total_patches, nullptr, c->d_x, 2u, c->d_x, nullptr);
     }
     vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
-        c->d_x, nullptr, c->pre_ln_w, c->pre_ln_b, c->d_x, nullptr, d.hidden, d.ln_eps);
+        c->d_x, nullptr, ws.pre_ln_w, ws.pre_ln_b, c->d_x, nullptr, d.hidden, d.ln_eps);
 
     // 2. Single batched 50-layer ViT pass reading the 2.06 GiB ViT weights ONCE across all `n_images`.
     const float attn_scale = 1.0f / sqrtf(static_cast<float>(d.head_dim));
     const uint32_t n_win_tiles = static_cast<uint32_t>(win_tiles.size());
     const uint32_t n_full_tiles = static_cast<uint32_t>(full_tiles.size());
     for (uint32_t il = 0; il < d.n_layers; ++il) {
-        const VisLayer& l = c->layers[il];
+        VisLayer l = {};
+        {
+            const cudaError_t ep = ws.prepare_layer(il, l);
+            if (ep != cudaSuccess) return cleanup_and_ret(ep);
+        }
 
         vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
             c->d_x, nullptr, l.ln1_w, l.ln1_b, nullptr, c->d_ln, d.hidden, d.ln_eps);
@@ -1650,18 +2194,27 @@ int32_t loopy_glm_vis_encode_rgb_batch(
             c->d_x, nullptr, l.ln2_w, l.ln2_b, nullptr, c->d_ln, d.hidden, d.ln_eps);
         launch_vis_gemm(s, l.ffn_up, c->d_ln, total_patches, l.ffn_up_b, nullptr, 1u, nullptr, c->d_ffn);
         launch_vis_gemm(s, l.ffn_dn, c->d_ffn, total_patches, l.ffn_dn_b, c->d_x, 2u, c->d_x, nullptr);
+        {
+            const cudaError_t ef = ws.finish_layer(il);
+            if (ef != cudaSuccess) return cleanup_and_ret(ef);
+        }
+    }
+
+    {
+        const cudaError_t el = ws.load_projector();
+        if (el != cudaSuccess) return cleanup_and_ret(el);
     }
 
     // 3. Unpermute all images back to per-image raster order + post_ln + multi-image 2x2 pixel shuffle.
     vis_ln_kernel<<<dim3(total_patches), dim3(256), 0, s>>>(
-        c->d_x, c->d_inv_perm, c->post_ln_w, c->post_ln_b, c->d_post, nullptr, d.hidden, d.ln_eps);
+        c->d_x, c->d_inv_perm, ws.post_ln_w, ws.post_ln_b, c->d_post, nullptr, d.hidden, d.ln_eps);
     vis_pixel_shuffle_kernel<<<dim3(total_merged), dim3(256), 0, s>>>(
         c->d_post, c->d_merge_desc, c->d_shuf, 0u, d.merge_size, d.hidden);
 
     // 4. Single batched MLP adapter (mm.0 -> mm.1 -> mm.2) + perception_emb_norm.
-    launch_vis_gemm(s, c->mm0, c->d_shuf, total_merged, nullptr, nullptr, 1u, nullptr, c->d_mm0);
-    launch_vis_gemm(s, c->mm1, c->d_mm0, n_images > 0 ? total_merged : 0u, nullptr, nullptr, 1u, nullptr, c->d_mm1);
-    launch_vis_gemm(s, c->mm2, c->d_mm1, total_merged, nullptr, nullptr, 0u, c->d_mm2, nullptr);
+    launch_vis_gemm(s, ws.mm0, c->d_shuf, total_merged, nullptr, nullptr, 1u, nullptr, c->d_mm0);
+    launch_vis_gemm(s, ws.mm1, c->d_mm0, n_images > 0 ? total_merged : 0u, nullptr, nullptr, 1u, nullptr, c->d_mm1);
+    launch_vis_gemm(s, ws.mm2, c->d_mm1, total_merged, nullptr, nullptr, 0u, c->d_mm2, nullptr);
     vis_rms_norm_kernel<<<dim3(total_merged), dim3(256), 0, s>>>(c->d_mm2, d.llm_dim, d.rms_eps);
 
     {
@@ -1672,6 +2225,9 @@ int32_t loopy_glm_vis_encode_rgb_batch(
         if (e4 != cudaSuccess) return cleanup_and_ret(e4);
     }
     const cudaError_t es = cudaStreamSynchronize(s);
+    if (c->xfer_stream != nullptr) {
+        cudaStreamSynchronize(c->xfer_stream);
+    }
     if (dyn_scratch != nullptr) {
         cudaFree(dyn_scratch);
     }
@@ -1684,6 +2240,16 @@ int32_t loopy_glm_vis_device_bytes(uint64_t handle, uint64_t* out) {
         return cudaErrorInvalidValue;
     }
     *out = c->arena.bytes;
+    return cudaSuccess;
+}
+
+int32_t loopy_glm_vis_set_scratch(uint64_t handle, void* ptr, uint64_t n_bytes) {
+    VisCtx* c = as_vis(handle);
+    if (c == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    c->ext_scratch = static_cast<uint8_t*>(ptr);
+    c->ext_scratch_bytes = (ptr != nullptr) ? n_bytes : 0ull;
     return cudaSuccess;
 }
 

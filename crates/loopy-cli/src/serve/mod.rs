@@ -627,10 +627,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let gguf = GgufFile::open(&model_path)?;
                     let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
                     let drafter = crate::glimmer::resolve_drafter(&model_path, args.assistant.as_deref());
-                    let mmproj = crate::glimmer::resolve_mmproj(
-                        &model_path,
-                        args.runtime_opts.mmproj.as_deref(),
-                    );
+                    let mmproj = if args.runtime_opts.vision_is_off() {
+                        None
+                    } else {
+                        crate::glimmer::resolve_mmproj(
+                            &model_path,
+                            args.runtime_opts.mmproj.as_deref(),
+                        )
+                    };
                     if let Some(ref mp) = mmproj {
                         anyhow::ensure!(
                             mp.exists(),
@@ -660,6 +664,36 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     }
                     if let Some(bits) = args.runtime_opts.kv_bits {
                         gopts.kv_bits = bits;
+                        gopts.fp8_kv = bits <= 8;
+                    }
+                    if let Some(kvt) = args.runtime_opts.kv_type {
+                        match kvt {
+                            crate::common::KvTypeArg::Fp16 | crate::common::KvTypeArg::Bf16 => {
+                                gopts.kv_bits = 16;
+                                gopts.fp8_kv = false;
+                                gopts.nvfp4_kv = Some(false);
+                            }
+                            crate::common::KvTypeArg::Fp8 => {
+                                gopts.kv_bits = 8;
+                                gopts.fp8_kv = true;
+                                gopts.nvfp4_kv = Some(false);
+                            }
+                            crate::common::KvTypeArg::Nf4 => {
+                                gopts.kv_bits = 4;
+                                gopts.fp8_kv = true;
+                                gopts.nvfp4_kv = Some(false);
+                            }
+                            crate::common::KvTypeArg::Nvfp4 => {
+                                gopts.kv_bits = 4;
+                                gopts.fp8_kv = true;
+                                gopts.nvfp4_kv = Some(true);
+                            }
+                        }
+                    }
+                    if args.runtime_opts.vision_is_dynamic() {
+                        gopts.vision_dynamic = true;
+                    } else if args.runtime_opts.vision_is_resident_explicit() {
+                        gopts.vision_dynamic = false;
                     }
                     if let Some(tp) = args.runtime_opts.tp {
                         gopts.tp = tp;
@@ -668,6 +702,10 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         gopts.nvfp4 = fp4;
                     }
                     if args.runtime_opts.mega_pool {
+                        gopts.mega_pool = true;
+                    } else if std::env::var("LOOPY_GLIMMER_MEGA_POOL").is_err() {
+                        // In server mode, automatically expand the shared Paged Global KV pool
+                        // across available GPU VRAM (e.g. 2.0M+ NVFP4 tokens on 32 GB RTX 5090).
                         gopts.mega_pool = true;
                     }
                     if let Some(gb) = args.runtime_opts.kv_host_cache_gb {
@@ -711,19 +749,31 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                             model_aliases.push(lname.clone());
                         }
                     }
+                    let kv_label = match (engine.options().kv_bits, engine.options().nvfp4_kv) {
+                        (4, Some(true)) => "nvfp4",
+                        (4, _) => "nf4",
+                        (8, _) => "fp8",
+                        _ => "fp16",
+                    };
+                    let vis_label = match (has_vis, engine.options().vision_dynamic) {
+                        (true, true) => "dynamic(0GiB-idle)",
+                        (true, false) => "resident",
+                        (false, _) => "off",
+                    };
                     eprintln!(
-                        "[glimmer] hybrid runtime ready: {:.2} GiB VRAM (GPU0 {:.2} GiB, tp={}), logical_ctx={}, physical_kv_tokens={} ({} pages, kv_bits={}, paged_swa={}, max_slots={}, dfl_slots={}, vision={}, loras={})",
+                        "[glimmer] hybrid runtime ready: {:.2} GiB VRAM (GPU0 {:.2} GiB, tp={}), logical_ctx={}, physical_kv_tokens={} ({} pages, kv_type={}, kv_bits={}, paged_swa={}, max_slots={}, dfl_slots={}, vision={}, loras={})",
                         engine.device_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
                         engine.device0_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
                         engine.options().tp,
                         eff_ctx,
                         phys_toks,
                         tot_pages,
+                        kv_label,
                         engine.options().kv_bits,
                         engine.options().paged_swa,
                         engine.max_slots(),
                         engine.dfl_max_slots(),
-                        has_vis,
+                        vis_label,
                         loaded_loras.len()
                     );
                     let stop_ids = crate::glimmer::glimmer_stop_ids(engine.config(), &tokenizer);

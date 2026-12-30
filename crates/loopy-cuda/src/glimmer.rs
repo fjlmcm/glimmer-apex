@@ -100,6 +100,7 @@ pub const GLM_FLAG_Q4_KV: u32 = 16;
 pub const GLM_FLAG_FAST_PREFILL: u32 = 32;
 pub const GLM_FLAG_NVFP4: u32 = 64;
 pub const GLM_FLAG_MEGA_POOL: u32 = 128;
+pub const GLM_FLAG_NVFP4_KV: u32 = 256;
 
 pub const GLM_DFL_MAT_FC: u32 = 0;
 pub const GLM_DFL_MAT_KV_ALL: u32 = 1;
@@ -147,6 +148,8 @@ pub const GLM_VIS_F32_OUT_B: u32 = 9;
 pub const GLM_VIS_F32_FFN_UP_B: u32 = 10;
 pub const GLM_VIS_F32_FFN_DN_B: u32 = 11;
 pub const GLM_VIS_F32_POS_TABLE: u32 = 12;
+
+pub const GLM_VIS_FLAG_DYNAMIC: u32 = 1;
 
 /// LM head work of a forward pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +234,7 @@ pub struct GlmVisDesc {
     pub proj_dim: u32,
     pub llm_dim: u32,
     pub max_patches: u32,
+    pub flags: u32,
     pub ln_eps: f32,
     pub rms_eps: f32,
 }
@@ -468,6 +472,7 @@ extern "C" {
     ) -> i32;
     fn loopy_glm_read(handle: u64, what: u32, tok: u32, out: *mut f32, n: u32) -> i32;
     fn loopy_glm_device_bytes(handle: u64, out: *mut u64) -> i32;
+    fn loopy_glm_borrow_scratch(handle: u64, out_ptr: *mut *mut u8, out_bytes: *mut u64) -> i32;
 
     fn loopy_glm_dfl_create(target: u64, desc: *const GlmDflDesc, out_handle: *mut u64) -> i32;
     fn loopy_glm_dfl_destroy(handle: u64);
@@ -586,6 +591,7 @@ extern "C" {
         out_embeds_f32: *mut f32,
     ) -> i32;
     fn loopy_glm_vis_device_bytes(handle: u64, out: *mut u64) -> i32;
+    fn loopy_glm_vis_set_scratch(handle: u64, ptr: *mut u8, n_bytes: u64) -> i32;
 }
 
 fn check(what: &str, err: i32) -> Result<()> {
@@ -1376,6 +1382,17 @@ impl GlmContext {
         check("glimmer device_bytes", unsafe { loopy_glm_device_bytes(self.handle, &mut out) })?;
         Ok(out)
     }
+
+    /// Synchronizes the target stream and returns `(device_ptr, bytes)` of the target's transient
+    /// intra-pass scratch slab so `--vision-dynamic` can stream ViT ping-pong layers at 0 extra VRAM.
+    pub fn borrow_scratch(&self) -> Result<(*mut u8, u64)> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut bytes: u64 = 0;
+        check("glimmer borrow_scratch", unsafe {
+            loopy_glm_borrow_scratch(self.handle, &mut ptr, &mut bytes)
+        })?;
+        Ok((ptr, bytes))
+    }
 }
 
 impl Drop for GlmContext {
@@ -1900,6 +1917,12 @@ impl GlmVisionContext {
             loopy_glm_vis_device_bytes(self.handle, &mut out)
         })?;
         Ok(out)
+    }
+
+    pub fn set_scratch(&mut self, ptr: *mut u8, n_bytes: u64) -> Result<()> {
+        check("glimmer vision set_scratch", unsafe {
+            loopy_glm_vis_set_scratch(self.handle, ptr, n_bytes)
+        })
     }
 }
 

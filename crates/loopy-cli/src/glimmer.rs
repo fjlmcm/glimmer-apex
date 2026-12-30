@@ -218,6 +218,36 @@ mod cuda {
         }
         if let Some(bits) = ropts.kv_bits {
             opts.kv_bits = bits;
+            opts.fp8_kv = bits <= 8;
+        }
+        if let Some(kvt) = ropts.kv_type {
+            match kvt {
+                crate::common::KvTypeArg::Fp16 | crate::common::KvTypeArg::Bf16 => {
+                    opts.kv_bits = 16;
+                    opts.fp8_kv = false;
+                    opts.nvfp4_kv = Some(false);
+                }
+                crate::common::KvTypeArg::Fp8 => {
+                    opts.kv_bits = 8;
+                    opts.fp8_kv = true;
+                    opts.nvfp4_kv = Some(false);
+                }
+                crate::common::KvTypeArg::Nf4 => {
+                    opts.kv_bits = 4;
+                    opts.fp8_kv = true;
+                    opts.nvfp4_kv = Some(false);
+                }
+                crate::common::KvTypeArg::Nvfp4 => {
+                    opts.kv_bits = 4;
+                    opts.fp8_kv = true;
+                    opts.nvfp4_kv = Some(true);
+                }
+            }
+        }
+        if ropts.vision_is_dynamic() {
+            opts.vision_dynamic = true;
+        } else if ropts.vision_is_resident_explicit() {
+            opts.vision_dynamic = false;
         }
         if let Some(tp) = ropts.tp {
             opts.tp = tp;
@@ -244,7 +274,9 @@ mod cuda {
                 opts.lora_specs.push(spec);
             }
         }
-        if let Some(m) = mmproj {
+        if ropts.vision_is_off() {
+            opts.mmproj_path = None;
+        } else if let Some(m) = mmproj {
             anyhow::ensure!(m.exists(), "Vision mmproj GGUF not found: {}", m.display());
             opts.mmproj_path = Some(m.to_path_buf());
         }
@@ -354,7 +386,11 @@ mod cuda {
             ..loopy_core::SamplingParams::default()
         };
         let drafter = resolve_drafter(model, args.assistant.as_deref());
-        let mmproj = resolve_mmproj(model, args.runtime_opts.mmproj.as_deref());
+        let mmproj = if args.runtime_opts.vision_is_off() {
+            None
+        } else {
+            resolve_mmproj(model, args.runtime_opts.mmproj.as_deref())
+        };
         let (use_drafter, draft_len) = resolve_glimmer_spec(args.spec, args.draft_len, drafter.is_some())?;
         let mut rt = load(
             model,
@@ -610,12 +646,22 @@ mod cuda {
     pub fn execute_bench(args: BenchArgs, entries: Option<&[PromptEntry]>) -> anyhow::Result<()> {
         let drafter = resolve_drafter(&args.model, args.assistant.as_deref());
         let (use_drafter, draft_len) = resolve_glimmer_spec(args.spec, args.draft_len, drafter.is_some())?;
+        let bench_mmproj = if args.runtime_opts.vision_is_off() {
+            None
+        } else if args.runtime_opts.mmproj.is_some()
+            || args.runtime_opts.vision_is_dynamic()
+            || args.runtime_opts.vision_is_resident_explicit()
+        {
+            resolve_mmproj(&args.model, args.runtime_opts.mmproj.as_deref())
+        } else {
+            None
+        };
         let mut rt = load(
             &args.model,
             drafter.as_deref().filter(|_| use_drafter),
             args.ctx_size,
             &args.runtime_opts,
-            args.runtime_opts.mmproj.as_deref(),
+            bench_mmproj.as_deref(),
         )?;
         let reps: usize = std::env::var("LOOPY_BENCH_REPS")
             .ok()

@@ -65,6 +65,7 @@ extern "C" {
 #define GLM_FLAG_FAST_PREFILL 32u // multi-query causal FlashAttention-2 prefill + FMA tiled prefill GEMM
 #define GLM_FLAG_NVFP4 64u        // Blackwell sm_120a native mxf4nvf4 block-scaled FP4 Tensor Core GEMM
 #define GLM_FLAG_MEGA_POOL 128u   // expand shared paged KV pool across all remaining GPU VRAM beyond kv_cap
+#define GLM_FLAG_NVFP4_KV 256u    // Unit-scale Block-16 NVFP4 (E2M1 + UE4M3, 288 B/layer/tok) Paged Global KV
 
 typedef struct {
     uint32_t n_layers;
@@ -239,6 +240,7 @@ int32_t loopy_glm_tree_commit_inject_draft_slot(
     uint32_t* out_tok, float* out_conf, uint32_t* n_out);
 int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_device_bytes(uint64_t handle, uint64_t* out);
+int32_t loopy_glm_borrow_scratch(uint64_t handle, void** out_ptr, uint64_t* out_bytes);
 
 // ---- Native Calibrated Decision Engine (0-Decode Multi-Slot Packed Classification) ----
 
@@ -403,6 +405,8 @@ int32_t loopy_glm_dfl_device_bytes(uint64_t handle, uint64_t* out);
 #define GLM_VIS_F32_FFN_DN_B 11u// [hidden]
 #define GLM_VIS_F32_POS_TABLE 12u // [32 * 32 * hidden]
 
+#define GLM_VIS_FLAG_DYNAMIC 1u // Stage 50-layer ViT in pinned host RAM (0 GiB idle VRAM) + 2-layer ping-pong stream
+
 typedef struct {
     uint32_t n_layers;          // 50
     uint32_t hidden;            // 1536
@@ -414,6 +418,7 @@ typedef struct {
     uint32_t proj_dim;          // 4096
     uint32_t llm_dim;           // 6656
     uint32_t max_patches;       // e.g. 4096 or 16384
+    uint32_t flags;             // bitmask of GLM_VIS_FLAG_*
     float ln_eps;               // 1e-5
     float rms_eps;              // 1e-6 (perception_emb_norm)
 } GlmVisDesc;
@@ -445,6 +450,7 @@ int32_t loopy_glm_vis_encode(
 int32_t loopy_glm_vis_encode_rgb_batch(
     uint64_t handle, uint32_t n_images, const GlmVisRgbItem* items, float* out_embeds_f32);
 int32_t loopy_glm_vis_device_bytes(uint64_t handle, uint64_t* out);
+int32_t loopy_glm_vis_set_scratch(uint64_t handle, void* ptr, uint64_t n_bytes);
 
 #ifdef __cplusplus
 }

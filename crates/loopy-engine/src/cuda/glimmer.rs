@@ -22,10 +22,10 @@ use loopy_cuda::glimmer::{
     GLM_DFL_F32_FFN_NORM, GLM_DFL_F32_K_NORM, GLM_DFL_F32_OUT_NORM, GLM_DFL_F32_Q_NORM,
     GLM_DFL_MAT_DOWN, GLM_DFL_MAT_FC, GLM_DFL_MAT_GU, GLM_DFL_MAT_KV_ALL, GLM_DFL_MAT_O,
     GLM_DFL_MAT_QKV, GLM_FLAG_FAST_PREFILL, GLM_FLAG_FP8_KV, GLM_FLAG_GRAPH, GLM_FLAG_MEGA_POOL,
-    GLM_FLAG_NVFP4, GLM_FLAG_PAGED_SWA, GLM_FLAG_PDL, GLM_FLAG_Q4_KV, GLM_MAT_DOWN, GLM_MAT_GU,
-    GLM_MAT_HEAD, GLM_MAT_O, GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS, GLM_MAX_TOK, GLM_MAX_TOPK,
-    GLM_PAGE_TOKENS, GLM_VEC_ATTN_NORM, GLM_VEC_CVEC, GLM_VEC_FFN_NORM, GLM_VEC_K_NORM,
-    GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
+    GLM_FLAG_NVFP4, GLM_FLAG_NVFP4_KV, GLM_FLAG_PAGED_SWA, GLM_FLAG_PDL, GLM_FLAG_Q4_KV,
+    GLM_MAT_DOWN, GLM_MAT_GU, GLM_MAT_HEAD, GLM_MAT_O, GLM_MAT_QKVG, GLM_MAX_BLOCK, GLM_MAX_TAPS,
+    GLM_MAX_TOK, GLM_MAX_TOPK, GLM_PAGE_TOKENS, GLM_VEC_ATTN_NORM, GLM_VEC_CVEC, GLM_VEC_FFN_NORM,
+    GLM_VEC_K_NORM, GLM_VEC_OUT_NORM, GLM_VEC_POST_ATTN, GLM_VEC_POST_FFN, GLM_VEC_Q_NORM,
 };
 use loopy_cuda::glimmer_layout::{
     pack_g256_embedding, pack_g256_tiles, pack_g64_4b_embedding, pack_g64_mixed_tiles,
@@ -142,10 +142,16 @@ pub struct GlimmerCudaOptions {
     pub cvec_scale: f32,
     /// Optional multimodal vision projector GGUF (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`).
     pub mmproj_path: Option<PathBuf>,
+    /// Stage the 50-layer ViT weights in pinned host RAM (`0 GiB` idle GPU VRAM) and stream
+    /// 2 ping-pong layers at a time into borrowed prefill scratch VRAM on demand.
+    pub vision_dynamic: bool,
     /// Store KV caches in 1-byte extended-range finite E4M3 (`kv8`, 2x capacity & bandwidth).
     pub fp8_kv: bool,
-    /// KV cache bit-width (`4` = NF4_64 paged global KV + FP8 SWA ring, `8` = FP8 E4M3, `16` = FP16).
+    /// KV cache bit-width (`4` = NVFP4/NF4_64 paged global KV + FP8 SWA ring, `8` = FP8 E4M3, `16` = FP16).
     pub kv_bits: u8,
+    /// Unit-scale Block-16 `NVFP4` (`E2M1 + UE4M3`, `288 B/layer/tok`) Global KV layout when `kv_bits == 4`.
+    /// `None` auto-enables `NVFP4` Global KV on Blackwell (`sm_120+`) and falls back to `NF4_64` on pre-Blackwell.
+    pub nvfp4_kv: Option<bool>,
     /// Multi-query causal FlashAttention-2 prefill + FMA tiled prefill GEMMs.
     pub fast_prefill: bool,
     /// Blackwell `sm_120a` native `mxf4nvf4` Tensor Core GEMM mode (`0`=off, `1`=1W×2A, `2`=exact 2W×2A, `3`=1W×1A).
@@ -211,8 +217,10 @@ impl Default for GlimmerCudaOptions {
             cvec_path: None,
             cvec_scale: 1.0,
             mmproj_path: None,
+            vision_dynamic: false,
             fp8_kv: true,
             kv_bits: 8,
+            nvfp4_kv: None,
             fast_prefill: true,
             nvfp4: 3,
             radix_cache: true,
@@ -250,12 +258,21 @@ impl GlimmerCudaOptions {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(d.cvec_scale);
-        let mmproj_path = std::env::var("LOOPY_GLIMMER_MMPROJ")
+        let mut mmproj_path = std::env::var("LOOPY_GLIMMER_MMPROJ")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "none" | "off" | "0" | "false"))
             .map(PathBuf::from);
-        let fp8_kv = env_flag("LOOPY_GLIMMER_FP8_KV", d.fp8_kv);
+        let mut vision_dynamic = env_flag("LOOPY_GLIMMER_VISION_DYNAMIC", d.vision_dynamic);
+        if let Ok(vmode) = std::env::var("LOOPY_GLIMMER_VISION") {
+            match vmode.trim().to_ascii_lowercase().as_str() {
+                "dynamic" | "stream" | "host" => vision_dynamic = true,
+                "resident" | "gpu" | "static" => vision_dynamic = false,
+                "off" | "none" | "0" | "false" => mmproj_path = None,
+                _ => {}
+            }
+        }
+        let mut fp8_kv = env_flag("LOOPY_GLIMMER_FP8_KV", d.fp8_kv);
         let tiny_gpu = loopy_cuda::CudaDevice::new(0)
             .ok()
             .is_some_and(|dev| dev.info().total_global_mem_bytes < (20usize << 30));
@@ -266,11 +283,45 @@ impl GlimmerCudaOptions {
         } else {
             d.kv_bits
         };
-        let kv_bits = std::env::var("LOOPY_GLIMMER_KV_BITS")
+        let mut kv_bits = std::env::var("LOOPY_GLIMMER_KV_BITS")
             .ok()
             .and_then(|v| v.trim().parse::<u8>().ok())
             .unwrap_or(default_bits);
-        let host_kv_cache_gb = std::env::var("LOOPY_GLIMMER_HOST_KV_GB")
+        let mut nvfp4_kv = match std::env::var("LOOPY_GLIMMER_NVFP4_KV") {
+            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" => Some(true),
+                "0" | "false" | "off" => Some(false),
+                _ => d.nvfp4_kv,
+            },
+            Err(_) => d.nvfp4_kv,
+        };
+        if let Ok(kvt) = std::env::var("LOOPY_GLIMMER_KV_TYPE") {
+            match kvt.trim().to_ascii_lowercase().as_str() {
+                "nvfp4" | "fp4" | "e2m1" => {
+                    kv_bits = 4;
+                    fp8_kv = true;
+                    nvfp4_kv = Some(true);
+                }
+                "nf4" | "q4" | "int4" => {
+                    kv_bits = 4;
+                    fp8_kv = true;
+                    nvfp4_kv = Some(false);
+                }
+                "fp8" | "e4m3" | "kv8" => {
+                    kv_bits = 8;
+                    fp8_kv = true;
+                    nvfp4_kv = Some(false);
+                }
+                "fp16" | "bf16" | "f16" => {
+                    kv_bits = 16;
+                    fp8_kv = false;
+                    nvfp4_kv = Some(false);
+                }
+                _ => {}
+            }
+        }
+        let host_kv_cache_gb = std::env::var("LOOPY_GLIMMER_HOST_KV_GIB")
+            .or_else(|_| std::env::var("LOOPY_GLIMMER_HOST_KV_GB"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -312,8 +363,10 @@ impl GlimmerCudaOptions {
             cvec_path,
             cvec_scale,
             mmproj_path,
+            vision_dynamic,
             fp8_kv,
             kv_bits,
+            nvfp4_kv,
             fast_prefill: env_flag("LOOPY_GLIMMER_FAST_PREFILL", d.fast_prefill),
             nvfp4: parse_nvfp4_env(d.nvfp4),
             radix_cache: env_flag("LOOPY_GLIMMER_RADIX_CACHE", d.radix_cache),
@@ -991,7 +1044,9 @@ impl CudaGlimmerEngine {
         opts.fp8_kv = opts.kv_bits <= 8;
 
         let mut tiny_vram = false;
+        let mut is_sm120 = false;
         if let Ok(dev) = loopy_cuda::CudaDevice::new(0) {
+            is_sm120 = dev.info().major >= 12;
             let mem = dev.info().total_global_mem_bytes;
             tiny_vram = opts.tp == 1 && mem < (20usize << 30);
             if std::env::var("LOOPY_GLIMMER_MAX_TOK").is_err()
@@ -1038,8 +1093,14 @@ impl CudaGlimmerEngine {
         } else {
             1
         };
+        let use_nvfp4_kv = opts.kv_bits == 4 && opts.nvfp4_kv.unwrap_or(is_sm120);
+        opts.nvfp4_kv = Some(use_nvfp4_kv);
         let kv_flag = match opts.kv_bits {
-            4 => GLM_FLAG_Q4_KV | GLM_FLAG_FP8_KV,
+            4 => {
+                GLM_FLAG_Q4_KV
+                    | GLM_FLAG_FP8_KV
+                    | (if use_nvfp4_kv { GLM_FLAG_NVFP4_KV } else { 0 })
+            }
             8 => GLM_FLAG_FP8_KV,
             _ => 0,
         };
@@ -1052,13 +1113,19 @@ impl CudaGlimmerEngine {
             | (if opts.mega_pool { GLM_FLAG_MEGA_POOL } else { 0 });
 
         // Load multimodal ViT on GPU 0 BEFORE creating/finalizing target shard(s) so `cudaMemGetInfo`
-        // inside `ctx.finalize()` sees exact remaining VRAM on GPU 0.
-        let vision = if let Some(ref mm_path) = opts.mmproj_path {
+        // inside `ctx.finalize()` sees exact remaining VRAM on GPU 0 (0.00 GiB when `vision_dynamic`).
+        let mut vision = if let Some(ref mm_path) = opts.mmproj_path {
             let mm_gguf = GgufFile::open(mm_path)?;
-            let vis = CudaGlimmerVision::load(&mm_gguf, d, config.rms_norm_eps)?;
+            let vis = CudaGlimmerVision::load_with_mode(
+                &mm_gguf,
+                d,
+                config.rms_norm_eps,
+                opts.vision_dynamic,
+            )?;
             eprintln!(
-                "[glimmer] loaded multimodal vision tower ({:.2} GiB VRAM, max_image_tokens={}) from {}",
+                "[glimmer] loaded multimodal vision tower ({:.2} GiB VRAM, dynamic={}, max_image_tokens={}) from {}",
                 vis.device_bytes()? as f64 / (1024.0 * 1024.0 * 1024.0),
+                opts.vision_dynamic,
                 vis.max_image_tokens(),
                 mm_path.display()
             );
@@ -1276,6 +1343,11 @@ impl CudaGlimmerEngine {
         }
 
         ctx.finalize()?;
+        if let Some(ref mut vis) = vision {
+            if let Ok((ptr, bytes)) = ctx.borrow_scratch() {
+                let _ = vis.set_scratch(ptr, bytes);
+            }
+        }
         if let Ok((_, max_host_pages, _, _)) = ctx.host_kv_stats() {
             if max_host_pages > 0 {
                 eprintln!(
@@ -1629,32 +1701,44 @@ impl CudaGlimmerEngine {
     }
 
     pub fn attach_vision(&mut self, mmproj_gguf: &GgufFile) -> Result<()> {
-        let vis = CudaGlimmerVision::load(
+        let mut vis = CudaGlimmerVision::load_with_mode(
             mmproj_gguf,
             self.config.hidden_size,
             self.config.rms_norm_eps,
+            self.opts.vision_dynamic,
         )?;
+        if let Ok((ptr, bytes)) = self.ctx.borrow_scratch() {
+            let _ = vis.set_scratch(ptr, bytes);
+        }
         self.vision = Some(vis);
         Ok(())
     }
 
     pub fn encode_image(&mut self, image_bytes: &[u8]) -> Result<(usize, Vec<f32>)> {
+        let scratch = self.ctx.borrow_scratch().ok();
         let vis = self.vision.as_mut().ok_or_else(|| {
             EngineError::Unsupported(
                 "multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)"
                     .into(),
             )
         })?;
+        if let Some((ptr, bytes)) = scratch {
+            let _ = vis.set_scratch(ptr, bytes);
+        }
         vis.encode_image(image_bytes)
     }
 
     pub fn encode_images_batch(&mut self, payloads: &[&[u8]]) -> Result<Vec<(usize, Vec<f32>)>> {
+        let scratch = self.ctx.borrow_scratch().ok();
         let vis = self.vision.as_mut().ok_or_else(|| {
             EngineError::Unsupported(
                 "multimodal image input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)"
                     .into(),
             )
         })?;
+        if let Some((ptr, bytes)) = scratch {
+            let _ = vis.set_scratch(ptr, bytes);
+        }
         vis.encode_images_batch(payloads)
     }
 
@@ -1662,12 +1746,16 @@ impl CudaGlimmerEngine {
         &mut self,
         media: &[GlimmerRawImage],
     ) -> Result<Vec<(usize, Vec<f32>)>> {
+        let scratch = self.ctx.borrow_scratch().ok();
         let vis = self.vision.as_mut().ok_or_else(|| {
             EngineError::Unsupported(
                 "multimodal image/video input requires --mmproj (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)"
                     .into(),
             )
         })?;
+        if let Some((ptr, bytes)) = scratch {
+            let _ = vis.set_scratch(ptr, bytes);
+        }
         vis.encode_raw_media_batch(media)
     }
 

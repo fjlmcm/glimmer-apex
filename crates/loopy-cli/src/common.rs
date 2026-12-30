@@ -43,6 +43,25 @@ pub enum RepackArg {
     All,
 }
 
+/// KV cache storage format for Muse Glimmer (`fp16`, `bf16`, `fp8`, `nf4`, or `nvfp4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KvTypeArg {
+    Fp16,
+    Bf16,
+    Fp8,
+    Nf4,
+    Nvfp4,
+}
+
+/// Multimodal vision tower residency mode for Muse Glimmer (`auto`, `resident`, `dynamic`, `off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VisionModeArg {
+    Auto,
+    Resident,
+    Dynamic,
+    Off,
+}
+
 /// Shared v2 runtime options across `run`, `serve`, and `bench`.
 #[derive(Debug, Clone, Args)]
 pub struct RuntimeOpts {
@@ -80,9 +99,21 @@ pub struct RuntimeOpts {
     #[arg(long)]
     pub mmproj: Option<std::path::PathBuf>,
 
-    /// KV cache quantization bit-width for Muse Glimmer (`4` = NF4_64 paged global KV for 1M+ViT on 24GB GPUs, `8` = default FP8 E4M3, `16` = FP16; falls back to `LOOPY_GLIMMER_KV_BITS`).
+    /// Multimodal vision tower residency for Muse Glimmer (`auto`, `resident`, `dynamic` = 0 GiB idle ViT VRAM via pinned host ping-pong streaming, `off` = skip mmproj; falls back to `LOOPY_GLIMMER_VISION`).
+    #[arg(long, value_enum)]
+    pub vision: Option<VisionModeArg>,
+
+    /// Stage the 50-layer ViT in pinned host RAM (`0 GiB` idle GPU VRAM) and stream 2 ping-pong layers into borrowed prefill scratch VRAM on demand (shorthand for `--vision dynamic`).
+    #[arg(long)]
+    pub vision_dynamic: bool,
+
+    /// KV cache quantization bit-width for Muse Glimmer (`4` = NVFP4/NF4_64 paged global KV, `8` = default FP8 E4M3, `16` = FP16; falls back to `LOOPY_GLIMMER_KV_BITS`).
     #[arg(long)]
     pub kv_bits: Option<u8>,
+
+    /// KV cache precision / layout for Muse Glimmer (`fp16`, `bf16`, `fp8`, `nf4`, or `nvfp4` unit-scale Block-16 E2M1+UE4M3 `3.66 KiB/tok` for 2.0M+ Global KV tokens; falls back to `LOOPY_GLIMMER_KV_TYPE`).
+    #[arg(long, value_enum)]
+    pub kv_type: Option<KvTypeArg>,
 
     /// Zero-NCCL CUDA P2P tensor-parallel degree across local GPUs for Muse Glimmer (`1` or `2`; falls back to `LOOPY_GLIMMER_TP`).
     #[arg(long)]
@@ -100,14 +131,26 @@ pub struct RuntimeOpts {
     #[arg(long, value_name = "[NAME=]PATH[:SCALE]")]
     pub lora: Vec<String>,
 
-    /// Tier-2 Pinned Host DRAM Radix KV Cache capacity in GiB for Muse Glimmer (`0` = disabled; falls back to `LOOPY_GLIMMER_HOST_KV_GB`).
-    #[arg(long, value_name = "GB")]
+    /// Tier-2 Pinned Host DDR5 DMA Prefix KV Cache capacity in GiB for Muse Glimmer (`0` = disabled; falls back to `LOOPY_GLIMMER_HOST_KV_GIB` / `LOOPY_GLIMMER_HOST_KV_GB`).
+    #[arg(long, visible_alias = "kv-host-cache-gib", value_name = "GIB")]
     pub kv_host_cache_gb: Option<f32>,
 }
 
 impl RuntimeOpts {
     pub fn draft_shortlist_or(&self, default: usize) -> usize {
         self.draft_shortlist.unwrap_or(default)
+    }
+
+    pub fn vision_is_off(&self) -> bool {
+        matches!(self.vision, Some(VisionModeArg::Off))
+    }
+
+    pub fn vision_is_dynamic(&self) -> bool {
+        self.vision_dynamic || matches!(self.vision, Some(VisionModeArg::Dynamic))
+    }
+
+    pub fn vision_is_resident_explicit(&self) -> bool {
+        matches!(self.vision, Some(VisionModeArg::Resident))
     }
 
     /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
@@ -130,7 +173,10 @@ impl Default for RuntimeOpts {
             cvec: None,
             cvec_scale: None,
             mmproj: None,
+            vision: None,
+            vision_dynamic: false,
             kv_bits: None,
+            kv_type: None,
             tp: None,
             nvfp4: None,
             mega_pool: false,

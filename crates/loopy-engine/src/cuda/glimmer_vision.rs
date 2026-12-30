@@ -5,9 +5,9 @@ use loopy_cuda::glimmer::{
     GlmVisBatchInput, GlmVisDesc, GlmVisionContext, GLM_VIS_F32_FFN_DN_B, GLM_VIS_F32_FFN_UP_B,
     GLM_VIS_F32_LN1_B, GLM_VIS_F32_LN1_W, GLM_VIS_F32_LN2_B, GLM_VIS_F32_LN2_W, GLM_VIS_F32_OUT_B,
     GLM_VIS_F32_POS_TABLE, GLM_VIS_F32_POST_LN_B, GLM_VIS_F32_POST_LN_W, GLM_VIS_F32_PRE_LN_B,
-    GLM_VIS_F32_PRE_LN_W, GLM_VIS_F32_QKV_B, GLM_VIS_MAT_FFN_DN, GLM_VIS_MAT_FFN_UP,
-    GLM_VIS_MAT_MM0, GLM_VIS_MAT_MM1, GLM_VIS_MAT_MM2, GLM_VIS_MAT_OUT, GLM_VIS_MAT_PATCH,
-    GLM_VIS_MAT_PATCH_T0, GLM_VIS_MAT_PATCH_T1, GLM_VIS_MAT_QKV,
+    GLM_VIS_F32_PRE_LN_W, GLM_VIS_F32_QKV_B, GLM_VIS_FLAG_DYNAMIC, GLM_VIS_MAT_FFN_DN,
+    GLM_VIS_MAT_FFN_UP, GLM_VIS_MAT_MM0, GLM_VIS_MAT_MM1, GLM_VIS_MAT_MM2, GLM_VIS_MAT_OUT,
+    GLM_VIS_MAT_PATCH, GLM_VIS_MAT_PATCH_T0, GLM_VIS_MAT_PATCH_T1, GLM_VIS_MAT_QKV,
 };
 use loopy_gguf::{dequantize_tensor_to_f32, GgmlType, GgufFile};
 
@@ -75,6 +75,15 @@ pub struct CudaGlimmerVision {
 
 impl CudaGlimmerVision {
     pub fn load(mmproj: &GgufFile, llm_dim: usize, llm_rms_eps: f32) -> Result<Self> {
+        Self::load_with_mode(mmproj, llm_dim, llm_rms_eps, false)
+    }
+
+    pub fn load_with_mode(
+        mmproj: &GgufFile,
+        llm_dim: usize,
+        llm_rms_eps: f32,
+        dynamic: bool,
+    ) -> Result<Self> {
         let n_layers = mmproj
             .get_u32("clip.vision.block_count")
             .unwrap_or(50) as usize;
@@ -129,6 +138,7 @@ impl CudaGlimmerVision {
             proj_dim: proj_dim as u32,
             llm_dim: llm_dim as u32,
             max_patches,
+            flags: if dynamic { GLM_VIS_FLAG_DYNAMIC } else { 0 },
             ln_eps,
             rms_eps: llm_rms_eps,
         };
@@ -318,6 +328,10 @@ impl CudaGlimmerVision {
 
     pub fn device_bytes(&self) -> Result<u64> {
         Ok(self.ctx.device_bytes()?)
+    }
+
+    pub fn set_scratch(&mut self, ptr: *mut u8, n_bytes: u64) -> Result<()> {
+        Ok(self.ctx.set_scratch(ptr, n_bytes)?)
     }
 
     fn encode_image_cpu_prep(&mut self, image_bytes: &[u8]) -> Result<(usize, Vec<f32>)> {

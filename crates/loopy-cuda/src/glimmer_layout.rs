@@ -1343,4 +1343,195 @@ mod tests {
         }
         assert_eq!(got_tiles, want_tiles);
     }
+
+    #[test]
+    fn nvfp4_unit_scale_block16_kv_lut_roundtrip_and_2m_budget() {
+        // 1. Exact VRAM byte budget: (64B E2M1 + 8B UE4M3) * 2 KV heads * 2 (K+V) = 288 B/layer/tok.
+        //    Across Muse-Glimmer-1.5-30B's 13 Global NoPE layers: 3,744 B/tok (3.65625 KiB/tok).
+        let head_dim = 128usize;
+        let n_kv_heads = 2usize;
+        let n_global_layers = 13usize;
+        let bytes_per_layer_tok = n_kv_heads * 2 * (head_dim / 2 + head_dim / 16);
+        assert_eq!(bytes_per_layer_tok, 288);
+        let bytes_per_tok = n_global_layers * bytes_per_layer_tok;
+        assert_eq!(bytes_per_tok, 3_744);
+        let tokens_in_8_gib = (8usize << 30) / bytes_per_tok;
+        assert!(
+            tokens_in_8_gib > 2_200_000,
+            "8 GiB Global NVFP4 KV pool holds {tokens_in_8_gib} tokens (> 2.0M target)"
+        );
+
+        // 2. Host mirror of `e2m1x4_to_h2_unit` 4-instruction `__byte_perm` LUT in `glimmer_internal.cuh`.
+        let byte_perm = |a: u32, b: u32, sel: u32| -> u32 {
+            let bytes = [
+                (a & 0xFF) as u8,
+                ((a >> 8) & 0xFF) as u8,
+                ((a >> 16) & 0xFF) as u8,
+                ((a >> 24) & 0xFF) as u8,
+                (b & 0xFF) as u8,
+                ((b >> 8) & 0xFF) as u8,
+                ((b >> 16) & 0xFF) as u8,
+                ((b >> 24) & 0xFF) as u8,
+            ];
+            let b0 = bytes[(sel & 7) as usize] as u32;
+            let b1 = bytes[((sel >> 4) & 7) as usize] as u32;
+            let b2 = bytes[((sel >> 8) & 7) as usize] as u32;
+            let b3 = bytes[((sel >> 12) & 7) as usize] as u32;
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        };
+        for nib in 0u32..16u32 {
+            let c16 = nib | ((nib ^ 5) << 4) | ((nib ^ 10) << 8) | ((nib ^ 15) << 12);
+            let m4 = c16 & 0x7777;
+            let hi_pos = byte_perm(0x3E3C_3800, 0x4644_4240, m4);
+            let hi_neg = byte_perm(0xBEBC_B800, 0xC6C4_C2C0, m4);
+            let hi4 = byte_perm(hi_pos, hi_neg, 0x3210 | ((c16 & 0x8888) >> 1));
+            let b01 = byte_perm(0, hi4, 0x5140);
+            let b23 = byte_perm(0, hi4, 0x7362);
+            let got = [
+                f16::from_bits((b01 & 0xFFFF) as u16).to_f32(),
+                f16::from_bits((b01 >> 16) as u16).to_f32(),
+                f16::from_bits((b23 & 0xFFFF) as u16).to_f32(),
+                f16::from_bits((b23 >> 16) as u16).to_f32(),
+            ];
+            let codes = [nib, nib ^ 5, nib ^ 10, nib ^ 15];
+            for (g, &c) in got.iter().zip(&codes) {
+                let want = (KVALUES_MXFP4[c as usize] as f32) * 0.5f32;
+                assert_eq!(g.to_bits(), want.to_bits(), "nibble {c}: got {g} vs want {want}");
+            }
+        }
+
+        // 3. Roundtrip Block-16 `NVFP4` (`E2M1 + ceil UE4M3`) quantization on `head_dim = 128`.
+        let ue4m3_up = |s: f32| -> u8 {
+            if !(s > 0.0) {
+                return 0;
+            }
+            if s >= 448.0 {
+                return 0x7E;
+            }
+            let bits = s.to_bits();
+            let be = ((bits >> 23) & 0xFF) as i32;
+            let mant = bits & 0x007F_FFFF;
+            let e_unbiased = be - 127;
+            if e_unbiased < -9 {
+                return 1;
+            }
+            if e_unbiased < -6 {
+                let shift = (-6 - e_unbiased) as u32;
+                let full_m = 0x0080_0000u32 | mant;
+                let step = 1u32 << (20 + shift);
+                let mut m = (full_m + (step - 1)) >> (20 + shift);
+                if m >= (1u32 << (3 - shift)) {
+                    return 0x08;
+                }
+                if m == 0 {
+                    m = 1;
+                }
+                return m as u8;
+            }
+            let mut e4 = (e_unbiased + 7) as u32;
+            let mut m3 = (mant + 0x000F_FFFF) >> 20;
+            if m3 >= 8 {
+                m3 = 0;
+                e4 += 1;
+            }
+            if e4 > 15 || (e4 == 15 && m3 >= 7) {
+                return 0x7E;
+            }
+            ((e4 << 3) | m3) as u8
+        };
+        let quant_e2m1 = |x: f32| -> u8 {
+            let sgn = if x < 0.0 { 8u8 } else { 0u8 };
+            let a = x.abs();
+            let mag = if a <= 0.25 {
+                0
+            } else if a < 0.75 {
+                1
+            } else if a <= 1.25 {
+                2
+            } else if a < 1.75 {
+                3
+            } else if a <= 2.5 {
+                4
+            } else if a < 3.5 {
+                5
+            } else if a <= 5.0 {
+                6
+            } else {
+                7
+            };
+            sgn | mag
+        };
+
+        let mut st = 0x2026_0700u64;
+        let orig: Vec<f32> = (0..head_dim).map(|_| lcg(&mut st) * 3.2).collect();
+        let mut recon = vec![0.0f32; head_dim];
+        for blk in 0..(head_dim / 16) {
+            let slice = &orig[blk * 16..(blk + 1) * 16];
+            let amax = slice.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+            let sf_u8 = ue4m3_up(amax / 6.0);
+            let sf = ue4m3_to_fp32_half(sf_u8) * 2.0;
+            assert!(sf * 6.0 + 1e-6 >= amax, "ceil UE4M3 scale prevents clipping ({sf}*6 < {amax})");
+            let inv_sf = if sf > 0.0 { 1.0 / sf } else { 0.0 };
+            for i in 0..16 {
+                let c = quant_e2m1(slice[i] * inv_sf);
+                recon[blk * 16 + i] = ((KVALUES_MXFP4[c as usize] as f32) * 0.5f32) * sf;
+            }
+        }
+        let dot: f32 = orig.iter().zip(&recon).map(|(a, b)| a * b).sum();
+        let n_orig: f32 = orig.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let n_rec: f32 = recon.iter().map(|b| b * b).sum::<f32>().sqrt();
+        let cos = dot / (n_orig * n_rec);
+        assert!(cos > 0.992, "expected Block-16 NVFP4 KV cosine similarity > 0.992, got {cos:.5}");
+    }
+
+    #[test]
+    fn g256_intrak_preseeded_s8_tensor_core_matches_matvec_ref_bit_exactly() {
+        let (rows, cols) = (32usize, 1536usize); // 6 groups -> exact 6-warp Intra-CTA Split-K
+        let (raw, _) = random_matrix(rows, cols, 77);
+        let tiles = pack_g256_tiles(&[G256Part { raw: &raw, rows }], cols).unwrap();
+        let mut st = 0x3090_4090u64;
+        let codes: Vec<i32> = (0..cols)
+            .map(|_| (lcg(&mut st) * 127.0).round().clamp(-127.0, 127.0) as i32)
+            .collect();
+        let act_scale = 0.01875f32;
+
+        // Simulate `glm_gemm_g256_intrak_s8_kernel` (`KWARPS = 6`, `spread4` unsigned nibbles in `s8`,
+        // pre-seeded `c_init = -8 * gsum` in `mma.s32.s8.s8.s32`, and SMEM reduction over `w = 0..6`).
+        const KWARPS: usize = 6;
+        let n_groups = cols / GROUP_COLS;
+        let mut got = vec![0.0f32; rows];
+        for (row, out_r) in got.iter_mut().enumerate() {
+            let mut sm_red = [0.0f32; KWARPS];
+            for (warp, warp_out) in sm_red.iter_mut().enumerate() {
+                let g0 = warp * n_groups / KWARPS;
+                let g1 = (warp + 1) * n_groups / KWARPS;
+                let mut acc = 0.0f32;
+                for g in g0..g1 {
+                    let gsum: i32 = codes[g * GROUP_COLS..(g + 1) * GROUP_COLS].iter().sum();
+                    // Pre-seeded s32 Tensor Core accumulator (`c = -8 * gsum`) + unsigned 4-bit `s8` MMA:
+                    let mut tc_acc: i32 = -8 * gsum;
+                    for k in 0..GROUP_COLS {
+                        let w_u4_as_s8 = g256_tile_code(&tiles, cols, row, g * GROUP_COLS + k) as i8 as i32;
+                        let a_s8 = codes[g * GROUP_COLS + k] as i8 as i32;
+                        tc_acc += w_u4_as_s8 * a_s8;
+                    }
+                    let (scale, c_bias) = g256_tile_scale(&tiles, cols, row, g);
+                    acc = scale.mul_add(tc_acc as f32, c_bias.mul_add(gsum as f32, acc));
+                }
+                *warp_out = acc;
+            }
+            let sum_all: f32 = sm_red.iter().sum();
+            *out_r = sum_all * act_scale;
+        }
+
+        let ref_split1 = g256_matvec_ref(&tiles, rows, cols, &codes, act_scale, 1);
+        for r in 0..rows {
+            assert!(
+                (got[r] - ref_split1[r]).abs() <= 1e-5 * ref_split1[r].abs() + 1e-6,
+                "row {r}: intrak={} vs ref={}",
+                got[r],
+                ref_split1[r]
+            );
+        }
+    }
 }

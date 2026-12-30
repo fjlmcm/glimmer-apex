@@ -198,4 +198,73 @@ mod tests {
         let c6 = Cli::try_parse_from(["loopy", "pack", "model.gguf", "--force", "--json"]).unwrap();
         assert!(matches!(c6.command, Commands::Pack(_)));
     }
+
+    #[test]
+    fn parses_g4_kv_type_host_cache_gib_and_vision_dynamic_flags() {
+        use crate::common::{KvTypeArg, VisionModeArg};
+
+        let c_serve = Cli::try_parse_from([
+            "loopy",
+            "serve",
+            "model.gguf",
+            "--kv-type",
+            "nvfp4",
+            "--kv-host-cache-gib",
+            "16.5",
+            "--vision-dynamic",
+            "--parallel",
+            "80",
+        ])
+        .unwrap();
+        let Commands::Serve(s_args) = c_serve.command else {
+            panic!("expected Serve");
+        };
+        assert_eq!(s_args.runtime_opts.kv_type, Some(KvTypeArg::Nvfp4));
+        assert_eq!(s_args.runtime_opts.kv_host_cache_gb, Some(16.5));
+        assert!(s_args.runtime_opts.vision_dynamic);
+        assert!(s_args.runtime_opts.vision_is_dynamic());
+        assert!(!s_args.runtime_opts.vision_is_off());
+
+        let c_run_dyn = Cli::try_parse_from([
+            "loopy",
+            "run",
+            "model.gguf",
+            "-p",
+            "describe",
+            "--kv-type",
+            "nf4",
+            "--kv-host-cache-gb",
+            "8",
+            "--vision",
+            "dynamic",
+        ])
+        .unwrap();
+        let Commands::Run(r_args) = c_run_dyn.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(r_args.runtime_opts.kv_type, Some(KvTypeArg::Nf4));
+        assert_eq!(r_args.runtime_opts.kv_host_cache_gb, Some(8.0));
+        assert_eq!(r_args.runtime_opts.vision, Some(VisionModeArg::Dynamic));
+        assert!(r_args.runtime_opts.vision_is_dynamic());
+        assert!(!r_args.runtime_opts.vision_is_off());
+
+        let c_bench_off = Cli::try_parse_from([
+            "loopy",
+            "bench",
+            "--model",
+            "model.gguf",
+            "--kv-type",
+            "fp8",
+            "--vision",
+            "off",
+        ])
+        .unwrap();
+        let Commands::Bench(b_args) = c_bench_off.command else {
+            panic!("expected Bench");
+        };
+        assert_eq!(b_args.runtime_opts.kv_type, Some(KvTypeArg::Fp8));
+        assert_eq!(b_args.runtime_opts.vision, Some(VisionModeArg::Off));
+        assert!(b_args.runtime_opts.vision_is_off());
+        assert!(!b_args.runtime_opts.vision_is_dynamic());
+    }
 }
