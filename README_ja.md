@@ -2,10 +2,10 @@
 
 **Meta Muse Glimmer 1.5 (30B) 向け ゼロ Python・カスタム再構築（リライト）CUDA + Rust 推論＆ネイティブ意思決定エンジン（`16 GB – 96 GB` NVIDIA GPU 対応）**
 
-[![Release](https://img.shields.io/badge/Release-v0.6.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.0-f59e0b.svg)](https://github.com/fjlmcm/glimmer-apex/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CUDA 11.8–13.0](https://img.shields.io/badge/CUDA%2011.8--13.0-sm__80%20%7C%2086%20%7C%2089%20%7C%2090%20%7C%20120a-76B900.svg)](crates/loopy-cuda/kernels)
-[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%20%C2%B7%2096G%2020.43M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
+[![Context](https://img.shields.io/badge/Context-16G%20487K%20%C2%B7%2024G%2F32G%201M%2B%20%C2%B7%2096G%2021.44M-purple.svg)](docs/ARCHITECTURE_AND_BENCHMARKS.md)
 [![Container](https://img.shields.io/badge/GHCR-ghcr.io%2Ffjlmcm%2Fglimmer--apex-10b981.svg)](#クイックスタート)
 
 [English](README.md) | [简体中文](README_zh.md) | **日本語**
@@ -14,13 +14,13 @@
 
 ---
 
-## 主な実機検証パフォーマンス一覧（`v0.6.0` · 全 5 世代 10 構成 GPU 実測）
+## 主な実機検証パフォーマンス一覧（`v0.7.0` · 全 5 世代 10 構成 GPU 実測 · 4 大コミュニティベンチマーク準拠）
 
 | 機能領域 | 実機 GPU ベンチマーク結果 | コア CUDA / Rust 技術革新 |
 | :--- | :--- | :--- |
-| **コンシューマ VRAM で `100%` ロスレス `1M` プール＆`496K` 実測** | **`16 GB`**：`128K` + ViT + MP4（`15.4 GiB`）または `487K` テキスト<br>**`24G / 32G`**：フル `1M` + ViT（`22.5` / `26.8 GiB`；テキスト単体 `26.3 GiB` FP8 / `23.2 GiB` NF4）；**`32K→496K` ニードル `100%`**（5090 `128K` **`175.9 tok/s`**、**`496K` `92.9 tok/s`**）<br>**`48G / 80G / 96G`**：`706万`（4090 48G）· `867万`（H800/A800 FP8）· **`2,043万` 物理 KV**（PRO 6000 96G NF4） | 39層 SWA コンパクト環状バッファ ＋ 13層 Global ページド `FP8`/`NF4_64`（**スパース破棄ゼロ**）＋ ハードウェア `cvt.rn.f16x2.e4m3x2` ＋ `BK=32` 32分割 Split-KV（`128K` 通常デコード **`3.63倍`**・プリフィル **`+70.5%`**）＋ Tier-2 ホスト KV（`17.1倍`） |
-| **決定的・超高速投機＆GPU ツリーサンプリング** | RTX 5090 `NVFP4`：CLI 6課題平均 **`292.5 tok/s`**（ピーク `392.1`）、改修 **`1,392.0`** *(Copy-Lookup)*；**`temp=0.7` `205.7 tok/s`（`+58.6%`）**、Meta 公式 `temp=1.0` **`196.5 tok/s`**；**`8K` MultiSpec `+64%..+95%`** | 96-CTA マルチノード GQA-16 投機ツリー FA2 ＋ **192-CTA 並列 Flash-Merge（`+11.8%`）** ＋ GPU 内ツリーサンプリング（39 MB/step D2H 転送ゼロ）＋ 無劣化 `131K` ドラフタ頭（同一経路 `t=0` `30/30` 完全一致・**32課題 Python＆数学スモーク `32/32 = 100%`**） |
-| **単一 GPU `2,820 E2E / 2,865 dec tok/s` 高並列バッチ** | **PRO 6000 96G `NVFP4`** *(短プロンプト `mt=256`)*：`C=96` **`2,440.7 E2E / 2,485.2 dec`**、**`C=128` `2,819.9 E2E / 2,865.0 dec tok/s`**<br>**RTX 5090**：`pp512` **`8,437.7 tok/s`** · `C=64` **`2,073.4`** (`Q4_K` `mt=256+`) / **`1,858.8 · 1,932.2 dec`** (`NVFP4` `mt=128`)；**H800**：`1,357.1 / 1,376.9`；**A800**：`1,096.9 / 1,112.3` | 再量子化劣化ゼロの `GGML_TYPE_NVFP4` → Blackwell `sm_120a` `mxf4nvf4` Tensor Core 直結 ＋ 単一パス `nvfp4_quant` ＋ `128` スロット CUDA Graph ＋ 16-tok CoW Radix キャッシュ（TTFT `38.7倍`） |
+| **コンシューマ VRAM `1M` プール、`2,144万` `NVFP4` KV ＆ `0 GiB` 動的 ViT** | **`16 GB`**：`128K` + ViT + MP4（`15.4 GiB`）または `487K` テキスト<br>**`24G / 32G`**：フル `1M` + ViT（`22.5` / `26.8 GiB`；`--vision-dynamic` **待機時 `0 GiB` ViT VRAM**、画像 TTFT `206.7 ms`）；**`32K→496K` ニードル `100%`**（5090 `128K` **`175.9 tok/s`**、**`496K` `92.9 tok/s`**）<br>**`48G / 80G / 96G`**：`706万`（48G）· `867万`（H800/A800 FP8）· **`2,144万` 物理 `NVFP4` KV**（PRO 6000 96G 実測 `21,437,696` tok!） | 39層 SWA コンパクト環状バッファ ＋ 13層 Global ページド `FP8`/`NF4_64`/**`NVFP4`（`3.66 KiB/tok`）**（**スパース破棄ゼロ**）＋ `--vision-dynamic` 2層ピン留めホスト ViT ストリーミング ＋ `BK=32` 32分割 Split-KV（`128K` **`3.63倍`**）＋ Tier-2 ホスト KV（`17.1倍`） |
+| **6-Warp Intra-CTA Split-K、`SamLookup` ＆ GPU ツリーサンプリング** | **PRO 6000 `NVFP4`（`v0.7.0`）**：HTTP 6課題平均 **`381.4 tok/s`**（`v0.6.0` CLI `238.7` 比 **`+59.8%`**；非検索平均 **`407.0`**、数学 **`462.8`**、JSON **`599.6`**）；**`temp=0.7` `347.7 tok/s`（`+82.2%`）**、`temp=1.0` **`276.3 tok/s`（`+40.6%`）**!<br>**48G `sm_89`（`G256 W4A8`）**：コード3課題平均 **`319.9 tok/s`（`+69.1%`**、Rust `262.5` · LRU `319.0` · Copy `378.3`）· `2K` プリフィル **`4,132.5 tok/s`**；5090 Copy-Lookup **`1,392.0`** | **6-Warp Intra-CTA Split-K（Blackwell `+18.7%` / Ada `G256 W4A8` `+69.1%`、グローバル部分和ゼロ）** ＋ `M=24` 実機較正ツリー幅 ＋ `O(1)` 接尾辞オートマトン `SamLookup` ＋ 1同期融合 Commit/Inject ＋ 無劣化 `131K` ドラフタ頭 / `202K` 全語彙検証 |
+| **単一 GPU `2,820 E2E / 2,865 dec tok/s` ＆ `DSpark` `C=80` 並列投機** | **PRO 6000 96G `NVFP4`**：短プロンプト `mt=256` **`C=128` `2,819.9 E2E / 2,865.0 dec tok/s`**（`C=96` `2,440.7 / 2,485.2`）；**`v0.7.0` `DSpark` 静的グラフ並列投機（`mt=192` BST コード）**：`C=64` **`1,387.3 E2E / 1,771.7 dec`（非投機比 `+14.8%`）** · **`C=80` `1,526.4 E2E / 1,985.8 dec tok/s`**!<br>**RTX 5090**：`pp512` **`8,437.7 tok/s`** · `C=64` **`2,073.4`** (`Q4_K`)；**H800**：`1,376.9`；**A800**：`1,112.3` | 2D TMA `mxf4nvf4` Tensor Core ＋ **`DSpark` 静的グラフ不揃い並列投機検証（`C=16..80`）** ＋ `{128..512}` パディング末尾プリフィル（`5,730 tok/s`）＋ L48 非同期 Stream-2 タップ注入 ＋ **4 大ベンチマーク規約 `100%` 準拠**（`truetok`/`club-3090`/`Strata`/`InferMesh`） |
 | **ネイティブ ATEM ツール呼出＆ゼロ FFmpeg 動画理解** | **`OpenEvals / Pi` `262K` 3ターン ATEM ツール呼出 `100%` 合格**（5090/H800/A800、2ターン目 Radix 命中 `47 ms`）；単一画像 **`110.5 ms`** · MP4 動画 **`459.2 ms`** · 9枚画像 **`948.3 ms`** | Meta 公式 `chat_template.jinja` 準拠 `<atem:function_calls>` フォーマッタ＆ストリーミング XML パーサ ＋ BF16 MMA FA2 50層 ViT ＋ 純 Rust 製 MP4/GIF `Conv3d` パイプライン |
 | **ネイティブ `0-Decode` 意思決定（`POST /v1/decide`）** | **短文分類**：**`554K 件/時`**（PRO 6000 `C=64`）· **`545K 件/時`**（5090 `C=32`）· **`287K 件/時`**（H800）<br>**`4.6K` 規約＋ViT**：**`206,971 件/時`**（最短 `53.4 ms`、4090 48G `C=96`）<br>**MP4 1秒フラッシュ動画**：**`10,288 本/時`**（`440.6 ms`、`8/8 = 100%`、5090） | `0-Decode` チャネル早送り ＋ 直交 `A..P` コードブック ＋ Sparse Gather LM Head ＋ GPU L2 内 `202K` 語彙 `LogSumExp`/エントロピー校正 ＋ `< 1 µs` System-2 ロールバック・カスケード |
 | **`100%` `JSON Schema` ＆ホット Multi-LoRA** | `C=32` バッチ **`1,262.4 tok/s`**（`32/32 = 100%` スキーマ準拠、速度低下わずか `3.58%`）· リクエスト単位 Multi-LoRA **`< 0.05 ms` 切替** | `VocabByteTrie`（`97%` UTF-8 枝刈り）＋ GPU L2 ビットマスク FSM · 同一バッチ異種混在 BF16 `--lora` · 直交制御ベクトル `--cvec` · ゼロ NCCL `--tp 2` |

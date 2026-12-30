@@ -2,6 +2,23 @@
 
 All notable changes to **`glimmer-apex`** are documented in this file.
 
+## [0.7.0] - 2026-12-30
+
+### Added & Verified on Physical Hardware (`RTX PRO 6000 Blackwell 96G sm_120a` & `48G Ada sm_89`)
+- **6-Warp Intra-CTA Split-K (`+18.7%` Blackwell `C=1`, `+69.1%` Ada `G256 W4A8` `C=1`), `M=24` Silicon-Calibrated Tree Verify, `O(1)` `SamLookup` & 1-Sync Fused Commit/Inject (`glimmer_fast.cu` + `glimmer.cu` + `glimmer_spec.rs`)**:
+  - Added zero-global-partial 6-Warp Intra-CTA Split-K kernels across both native Blackwell `NVFP4` (`glm_gemm_nvfp4_intrak_kernel<NT, 6>`) and pre-Blackwell `G256 W4A8` (`glm_fast_gemm_g256_intrak_kernel`), paired with an `O(1)` incremental online Suffix Automaton (`SamLookup` with shallow-ancestor shortcut compression for root bypass/grafting and spine-tip copy-splicing) and 1-sync fused `loopy_glm_tree_commit_inject_draft_slot`.
+  - Calibrated default native `NVFP4` speculative tree width on physical **RTX PRO 6000 Blackwell (96 GB)** silicon to `tree_nodes=23` (`M=24`) while preserving `Int16` DFlash-2 drafter activations (`7.66 tok/step` vs `6.82` on `Int8` and `1.09` on 4-bit drafter activations) and lossless `131K` drafter shortlist + full `202,048`-vocab target verification (`16/16` `glimmer_cuda_tests` PASS on both `sm_89` and `sm_120a`, cold same-path `temperature=0` `100%` bit-identical):
+    - **RTX PRO 6000 Blackwell (`NVFP4`, HTTP SSE `C=1`)**: 6-task mean jumped **`+59.8%`** over `v0.6.0` CLI (`238.7 → 381.4 tok/s`, non-lookup 3-task warm mean **`407.0 tok/s`**, `json_catalog` **`599.6 tok/s`**, `math_proof` **`462.8 tok/s`**, `python_lru` **`383.4 tok/s`**, `rust_ring` **`361.3 tok/s`**; same-GPU `INTRAK=1` vs `LOOPY_GLIMMER_INTRAK=0` ablation: **`342.8 → 407.0 tok/s`, `+18.7%`**). Stochastic GPU tree sampling jumped **`+82.2%`** at `temp=0.7` (`190.8 → 347.7 tok/s`) and **`+40.6%`** at `temp=1.0` (`196.5 → 276.3 tok/s`).
+    - **48 GB Ada `sm_89` (`INT4-Q4_K` `G256 W4A8` Intra-CTA Split-K)**: `C=1` coding jumped **`+69.1%`** (`189.2 → 319.9 tok/s` 3-task mean: `rust_code` **`262.5 tok/s`**, `python_lru` **`319.0 tok/s`**, `code_copy` **`378.3 tok/s`**), with `2K` (`3,517`-tok) prefill reaching **`4,132.5 tok/s`**.
+- **2D TMA `mxf4nvf4` Prefill, Async L48 Stream-2 Drafter Tap Overlap & Padded `{128, 256, 384, 512}` Graphed Tail Prefill (`glimmer_fast.cu` + `glimmer.cu`)**:
+  - Added hardware `cp.async.bulk.tensor` 2D TMA `mxf4nvf4` GEMM/SwiGLU prefill kernels, cooperative GQA-16 prefill FlashAttention-2, static CUDA-graphed `{128, 256, 384, 512}` padded tail prefill (`5,730.4 tok/s` at `377` tokens, `5,051.1 tok/s` sustained at `11,225` tokens on RTX PRO 6000), and asynchronous Stream-2 DFlash-2 tap injection overlapped behind layers `48..51`.
+- **High-Concurrency `DSpark` Static-Graphed Ragged Speculative Serving (`C=16..80`) (`glimmer.cu` + `engine_pool.rs`)**:
+  - Added static CUDA-graphed ragged multi-slot verification (`t_verify in {32, 64, 128, 256}`) and ragged drafter KV scatter (`record_inject_ragged`), beating raw plain `k_split=1` batch decode on **RTX PRO 6000 Blackwell** even at `C=64` (**`1,387.3 E2E / 1,771.7 dec tok/s`** vs `1,208.9 E2E / 1,601.7 dec tok/s` on 192-token BST coding, **`+14.8% E2E`**) and scaling to **`1,526.4 E2E / 1,985.8 dec tok/s` at `C=80`**.
+- **`21.44M` Physical `NVFP4` Global KV Pool (`--kv-type nvfp4`), Zero-Idle-VRAM Dynamic ViT (`--vision-dynamic`) & 100% 4-Suite Community Benchmark Protocol Compliance**:
+  - Added unit-scale Block-16 `E2M1 + UE4M3` Global KV quantization (`--kv-type nvfp4`, `3.66 KiB/tok`), unlocking **`21,437,696` (`21.44M`) physical Global KV tokens** on 96 GB RTX PRO 6000 (`~2.67M` equivalent on 32 GB RTX 5090).
+  - Added `--vision-dynamic` (`--vision dynamic`), staging the 50-layer ViT in pinned host DRAM (`0 GiB` dedicated idle ViT GPU VRAM) and streaming 2 ping-pong layers into borrowed prefill scratch on demand (`206.7 ms` live image TTFT on `sm_89`).
+  - Passed **`100%` (`5/5`) of community benchmark protocol gates** out of the box: `chenwainuo/truetok` (zero-padded SSE role announcement, `prompt_tokens_details.cached_tokens: 0 → 384..419`, automatic `<think>` soft reserve), `noonghunna/club-3090` (`ignore_eos` + `min_tokens`), `Strata standard-v1` (strict `json_schema`), and `alihassanml/InferMesh` (`/health` `kv_cache_tokens` + Prometheus `loopy_gpu_kv_cache_tokens`).
+
 ## [0.6.0] - 2026-12-25
 
 ### Added & Verified on Real Hardware Across All 5 NVIDIA Architectures (`sm_80 A800` · `sm_86 3090/A4000` · `sm_89 4090/L4` · `sm_90 H800` · `sm_120a 5090/PRO 6000`)
