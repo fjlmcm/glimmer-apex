@@ -86,7 +86,7 @@ pub use cuda::{
     BatchedKvCache, CudaDSparkDrafter, CudaGlimmerEngine, CudaGlimmerVision, CudaInkling2Engine,
     CudaQwen4DFlash2Drafter, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats, EngineConfig,
     ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, GlimmerCudaOptions,
-    GlimmerDecideSlotInput, GlimmerLoraSpec, GlimmerRunStats,
+    GlimmerDecideSlotInput, GlimmerLoraSpec, GlimmerRunStats, GlimmerStreamOptions,
     Inkling2RepackMode, Inkling2Weights, KvCache, LoadOptions, ModelWeights, PrefillOutput,
     Q4DFlashDebugOut, Q4DFlashOptions, Q4DFlashRunStats, Qwen4Weights, SamplingMode,
     UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX, DEFAULT_SWA_SLACK,

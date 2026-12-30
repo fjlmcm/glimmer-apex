@@ -129,6 +129,7 @@ pub struct AppState {
     pub max_batch: usize,
     pub default_max_tokens: usize,
     pub ctx_size: usize,
+    pub kv_cache_tokens: usize,
     pub max_queue: usize,
     pub timeout_secs: u64,
     pub default_reasoning_effort: ReasoningEffort,
@@ -437,12 +438,13 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let _ = (&mut vocab_trie, &mut loaded_loras, &mut model_aliases);
 
-    let (tokenizer, backend, max_batch, spec_name, has_vision): (
+    let (tokenizer, backend, max_batch, spec_name, has_vision, kv_cache_tokens): (
         Arc<Tokenizer>,
         ServeBackend,
         usize,
         String,
         bool,
+        usize,
     ) =
         match arch {
             ModelArch::Inkling2 => {
@@ -528,12 +530,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         args.runtime_opts.clone(),
                         Arc::clone(&metrics),
                     );
+                    let kv_toks = eff_batch.saturating_mul(args.ctx_size);
                     (
                         tokenizer,
                         ServeBackend::Inkling2Hybrid { tx },
                         eff_batch,
                         spec_label,
                         false,
+                        kv_toks,
                     )
                 }
                 #[cfg(target_os = "macos")]
@@ -599,12 +603,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         args.runtime_opts.clone(),
                         Arc::clone(&metrics),
                     );
+                    let kv_toks = eff_batch.saturating_mul(args.ctx_size);
                     (
                         tokenizer,
                         ServeBackend::Qwen4Hybrid { tx },
                         eff_batch,
                         spec_label,
                         false,
+                        kv_toks,
                     )
                 }
                 #[cfg(target_os = "macos")]
@@ -740,7 +746,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         if use_drafter { draft_len } else { 0 },
                         Arc::clone(&metrics),
                     );
-                    (tokenizer, ServeBackend::Glimmer { tx }, max_b, spec_label, has_vis)
+                    (
+                        tokenizer,
+                        ServeBackend::Glimmer { tx },
+                        max_b,
+                        spec_label,
+                        has_vis,
+                        phys_toks,
+                    )
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -771,12 +784,14 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         Arc::clone(&tokenizer),
                         Arc::clone(&metrics),
                     );
+                    let kv_toks = max_batch.saturating_mul(args.ctx_size);
                     (
                         tokenizer,
                         ServeBackend::Batch { tx },
                         max_batch,
                         "batch".to_string(),
                         false,
+                        kv_toks,
                     )
                 } else {
                     if args.parallel.unwrap_or(1) > 1 && args.assistant.is_some() {
@@ -795,6 +810,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     let (spec_mode, draft_len) = rt.resolve_spec(args.spec, args.draft_len)?;
                     let tok = Arc::new(Tokenizer::from_gguf(rt.engine.weights().gguf())?);
                     let spec_label = spec_mode.name().to_string();
+                    let kv_toks = args.ctx_size;
                     (
                         tok,
                         ServeBackend::Single {
@@ -805,6 +821,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                         1,
                         spec_label,
                         false,
+                        kv_toks,
                     )
                 }
             }
@@ -822,6 +839,11 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         default_effort
     };
 
+    metrics
+        .kv_cache_tokens
+        .store(kv_cache_tokens as u64, Ordering::Relaxed);
+    eprintln!("GPU KV cache size: {kv_cache_tokens} tokens");
+
     let state = AppState {
         model_id: model_id.clone(),
         model_aliases,
@@ -831,6 +853,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         max_batch,
         default_max_tokens: args.max_tokens.max(1),
         ctx_size: args.ctx_size,
+        kv_cache_tokens,
         max_queue: args.max_queue.max(1),
         timeout_secs: args.timeout_secs.max(1),
         default_reasoning_effort: default_effort,
@@ -912,6 +935,7 @@ mod tests {
             max_batch: 1,
             default_max_tokens: 8,
             ctx_size: 256,
+            kv_cache_tokens: 256,
             max_queue: 16,
             timeout_secs: 30,
             default_reasoning_effort: ReasoningEffort::Off,
@@ -964,6 +988,7 @@ mod tests {
             max_batch,
             default_max_tokens: 8,
             ctx_size: 256,
+            kv_cache_tokens: max_batch * 256,
             max_queue: 16,
             timeout_secs: 30,
             default_reasoning_effort: ReasoningEffort::Off,
@@ -1102,6 +1127,12 @@ mod tests {
                 prompt_tokens: vec![2],
                 glimmer_images: vec![],
                 max_tokens: 1,
+                min_tokens: 0,
+                ignore_eos: false,
+                min_prefix_reuse_tokens: 0,
+                thinking_budget: None,
+                think_close_tokens: vec![],
+                think_close_tag_id: None,
                 sampling: loopy_core::SamplingParams::greedy(),
                 stop_sequences: vec![],
                 preserve_special_tags: false,
@@ -1492,6 +1523,102 @@ mod tests {
                 "{bad_decide}: {bad_resp}"
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn benchmark_suites_cached_tokens_ignore_eos_min_tokens_thinking_and_health() {
+        let state = test_single_state(None);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. `/health` exposes `"status":"ok"`, `"loaded":true`, `"kv_cache_tokens":256`.
+        let health_raw = send_http(addr, "GET", "/health", None).await;
+        let (_, health_body) = health_raw.split_once("\r\n\r\n").unwrap();
+        let health_json: serde_json::Value = serde_json::from_str(health_body).unwrap();
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["loaded"], true);
+        assert_eq!(health_json["kv_cache_tokens"], 256);
+
+        // 2. Cold-nonce single-turn requests MUST report exact `cached_tokens == 0` in both JSON and SSE,
+        //    and the initial SSE role announcement chunk MUST NOT pad `content` or `reasoning_content`.
+        let cold1 = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"[nonce-alpha-101] compute 2+2"}],"max_tokens":3,"stream":false}"#;
+        let r_cold1 = send_http(addr, "POST", "/v1/chat/completions", Some(cold1)).await;
+        let (_, b_cold1) = r_cold1.split_once("\r\n\r\n").unwrap();
+        let j_cold1: serde_json::Value = serde_json::from_str(b_cold1).unwrap();
+        assert_eq!(j_cold1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+        let cold2_sse = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"[nonce-beta-202] compute 2+2"}],"max_tokens":3,"stream":true,"stream_options":{"include_usage":true}}"#;
+        let r_cold2 = send_http(addr, "POST", "/v1/chat/completions", Some(cold2_sse)).await;
+        let (_, b_cold2) = r_cold2.split_once("\r\n\r\n").unwrap();
+        let sse_frames: Vec<serde_json::Value> = b_cold2
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]")
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert!(!sse_frames.is_empty());
+        let first_delta = &sse_frames[0]["choices"][0]["delta"];
+        assert_eq!(first_delta["role"], "assistant");
+        assert!(first_delta.get("content").is_none());
+        assert!(first_delta.get("reasoning_content").is_none());
+        let last_usage = &sse_frames.last().unwrap()["usage"];
+        assert_eq!(last_usage["prompt_tokens_details"]["cached_tokens"], 0);
+
+        // 3. Multi-turn follow-up reusing prefix MUST report `cached_tokens > 0` in both JSON and SSE.
+        let turn1 = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"remember secret alpha beta gamma"}],"max_tokens":2,"stream":false}"#;
+        let _ = send_http(addr, "POST", "/v1/chat/completions", Some(turn1)).await;
+
+        let turn2_json = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"remember secret alpha beta gamma"},{"role":"assistant","content":"ok"},{"role":"user","content":"what was it"}],"max_tokens":2,"stream":false}"#;
+        let r_turn2 = send_http(addr, "POST", "/v1/chat/completions", Some(turn2_json)).await;
+        let (_, b_turn2) = r_turn2.split_once("\r\n\r\n").unwrap();
+        let j_turn2: serde_json::Value = serde_json::from_str(b_turn2).unwrap();
+        let cached_t2 = j_turn2["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(cached_t2 > 0, "expected cached_tokens > 0 on multi-turn follow-up, got {j_turn2}");
+
+        let turn3_sse = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"remember secret alpha beta gamma"},{"role":"assistant","content":"ok"},{"role":"user","content":"what was it"},{"role":"assistant","content":"alpha"},{"role":"user","content":"and next"}],"max_tokens":2,"stream":true,"stream_options":{"include_usage":true}}"#;
+        let r_turn3 = send_http(addr, "POST", "/v1/chat/completions", Some(turn3_sse)).await;
+        let (_, b_turn3) = r_turn3.split_once("\r\n\r\n").unwrap();
+        let t3_frames: Vec<serde_json::Value> = b_turn3
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]")
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let cached_t3 = t3_frames.last().unwrap()["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(cached_t3 > 0, "expected SSE cached_tokens > 0 on multi-turn follow-up");
+
+        // 4. `ignore_eos`, `min_tokens`, `chat_template_kwargs.enable_thinking`, and `thinking.budget_tokens`.
+        let bad_min = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"hi"}],"min_tokens":6,"max_tokens":4}"#;
+        let r_bad_min = send_http(addr, "POST", "/v1/chat/completions", Some(bad_min)).await;
+        assert!(r_bad_min.contains("400 Bad Request") && r_bad_min.contains(r#""param":"min_tokens""#));
+
+        let ignore_chat = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"count"}],"max_tokens":6,"min_tokens":6,"ignore_eos":true,"chat_template_kwargs":{"enable_thinking":true,"thinking_budget":2},"thinking":{"type":"enabled","budget_tokens":2},"stream":false}"#;
+        let r_ign = send_http(addr, "POST", "/v1/chat/completions", Some(ignore_chat)).await;
+        let (_, b_ign) = r_ign.split_once("\r\n\r\n").unwrap();
+        let j_ign: serde_json::Value = serde_json::from_str(b_ign).unwrap();
+        assert_eq!(j_ign["usage"]["completion_tokens"], 6);
+        assert_eq!(j_ign["choices"][0]["finish_reason"], "length");
+
+        let ignore_cmpl = r#"{"model":"gemma-4-mini","prompt":"hello","max_tokens":5,"min_tokens":5,"ignore_eos":true,"stream":false}"#;
+        let r_cmpl = send_http(addr, "POST", "/v1/completions", Some(ignore_cmpl)).await;
+        let (_, b_cmpl) = r_cmpl.split_once("\r\n\r\n").unwrap();
+        let j_cmpl: serde_json::Value = serde_json::from_str(b_cmpl).unwrap();
+        assert_eq!(j_cmpl["usage"]["completion_tokens"], 5);
+        assert_eq!(j_cmpl["choices"][0]["finish_reason"], "length");
+
+        // 5. `/metrics` exposes `loopy_kv_cache_tokens` and `loopy_cached_prompt_tokens_total`.
+        let prom = send_http(addr, "GET", "/metrics", None).await;
+        assert!(prom.contains("loopy_kv_cache_tokens") && prom.contains("loopy_cached_prompt_tokens_total"), "{prom}");
 
         server.abort();
     }

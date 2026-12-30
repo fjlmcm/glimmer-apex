@@ -119,8 +119,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_TRIG_RUNTIME");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=LOOPY_CUDA_SKIP_NVCC");
 
-    if env::var("CARGO_FEATURE_CUDA").is_err() {
+    if env::var("CARGO_FEATURE_CUDA").is_err()
+        || env::var("LOOPY_CUDA_SKIP_NVCC").is_ok_and(|v| v.trim() == "1")
+    {
         return;
     }
 

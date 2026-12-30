@@ -137,6 +137,27 @@ pub(super) fn chat(req: &ChatCompletionRequest, arch: ModelArch) -> Result<(), P
             "Send either max_tokens or max_completion_tokens.",
         ));
     }
+    let eff_limit = req.max_completion_tokens.or(req.max_tokens);
+    if let (Some(min_t), Some(max_t)) = (req.min_tokens, eff_limit) {
+        if min_t > max_t {
+            return Err(Problem::invalid(
+                "min_tokens",
+                "min_tokens cannot exceed max_tokens.",
+            ));
+        }
+    }
+    if let Some(config) = &req.thinking {
+        if config
+            .kind
+            .as_deref()
+            .is_some_and(|k| !matches!(k, "enabled" | "disabled"))
+        {
+            return Err(Problem::invalid(
+                "thinking",
+                "Use thinking.type enabled or disabled.",
+            ));
+        }
+    }
     if req
         .reasoning_effort
         .as_deref()

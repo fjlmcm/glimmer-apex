@@ -11,8 +11,8 @@ use std::time::Instant;
 use loopy_core::{greedy_argmax, Sampler, DEFAULT_SHORTLIST_SIZE};
 use loopy_core::SamplingParams;
 use loopy_engine::{
-    speculative::generate_until, BatchGemma4Engine, GlimmerRawImage, SamplingMode, SpecMode,
-    StopReason,
+    speculative::generate_until_with_options, BatchGemma4Engine, GlimmerRawImage, SamplingMode,
+    SpecMode, StopReason,
 };
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
@@ -49,6 +49,7 @@ pub enum StreamEvent {
     Done {
         finish_reason: StopReason,
         prompt_tokens: usize,
+        cached_tokens: usize,
         completion_tokens: usize,
         ttft_ms: f64,
         decode_tok_s: f64,
@@ -107,6 +108,12 @@ pub struct InferenceJob {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub glimmer_images: Vec<GlimmerRawImage>,
     pub max_tokens: usize,
+    pub min_tokens: usize,
+    pub ignore_eos: bool,
+    pub min_prefix_reuse_tokens: usize,
+    pub thinking_budget: Option<usize>,
+    pub think_close_tokens: Vec<u32>,
+    pub think_close_tag_id: Option<u32>,
     pub sampling: SamplingParams,
     pub stop_sequences: Vec<String>,
     pub preserve_special_tags: bool,
@@ -126,11 +133,13 @@ pub struct ServerMetrics {
     pub total_requests: AtomicU64,
     pub total_errors: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
+    pub total_cached_prompt_tokens: AtomicU64,
     pub total_completion_tokens: AtomicU64,
     pub total_ttft_us: AtomicU64,
     pub ttft_samples: AtomicU64,
     pub total_decode_mtps: AtomicU64,
     pub decode_samples: AtomicU64,
+    pub kv_cache_tokens: AtomicU64,
     pub host_kv_used_pages: AtomicU64,
     pub host_kv_max_pages: AtomicU64,
     pub host_kv_evicted_pages: AtomicU64,
@@ -147,17 +156,26 @@ impl ServerMetrics {
             total_requests: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
             total_prompt_tokens: AtomicU64::new(0),
+            total_cached_prompt_tokens: AtomicU64::new(0),
             total_completion_tokens: AtomicU64::new(0),
             total_ttft_us: AtomicU64::new(0),
             ttft_samples: AtomicU64::new(0),
             total_decode_mtps: AtomicU64::new(0),
             decode_samples: AtomicU64::new(0),
+            kv_cache_tokens: AtomicU64::new(0),
             host_kv_used_pages: AtomicU64::new(0),
             host_kv_max_pages: AtomicU64::new(0),
             host_kv_evicted_pages: AtomicU64::new(0),
             host_kv_promoted_pages: AtomicU64::new(0),
             ready: AtomicBool::new(true),
             started_at: Instant::now(),
+        }
+    }
+
+    pub fn record_cached_tokens(&self, cached_tokens: usize) {
+        if cached_tokens > 0 {
+            self.total_cached_prompt_tokens
+                .fetch_add(cached_tokens as u64, Ordering::Relaxed);
         }
     }
 
@@ -225,9 +243,15 @@ impl ServerMetrics {
              # HELP loopy_prompt_tokens_total Total prompt tokens processed.\n\
              # TYPE loopy_prompt_tokens_total counter\n\
              loopy_prompt_tokens_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_cached_prompt_tokens_total Total prompt tokens served from prefix KV cache.\n\
+             # TYPE loopy_cached_prompt_tokens_total counter\n\
+             loopy_cached_prompt_tokens_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
              # HELP loopy_completion_tokens_total Total completion tokens generated.\n\
              # TYPE loopy_completion_tokens_total counter\n\
              loopy_completion_tokens_total{{model=\"{m}\",backend=\"{b}\"}} {}\n\
+             # HELP loopy_kv_cache_tokens Configured physical GPU KV cache capacity in tokens.\n\
+             # TYPE loopy_kv_cache_tokens gauge\n\
+             loopy_kv_cache_tokens{{model=\"{m}\",backend=\"{b}\"}} {}\n\
              # HELP loopy_active_requests Requests currently executing on engine slots.\n\
              # TYPE loopy_active_requests gauge\n\
              loopy_active_requests{{model=\"{m}\",backend=\"{b}\"}} {}\n\
@@ -264,7 +288,9 @@ impl ServerMetrics {
             self.total_requests.load(Ordering::Relaxed),
             self.total_errors.load(Ordering::Relaxed),
             self.total_prompt_tokens.load(Ordering::Relaxed),
+            self.total_cached_prompt_tokens.load(Ordering::Relaxed),
             self.total_completion_tokens.load(Ordering::Relaxed),
+            self.kv_cache_tokens.load(Ordering::Relaxed),
             self.active_requests.load(Ordering::Relaxed),
             self.queued_requests.load(Ordering::Relaxed),
             self.avg_ttft_ms(),
@@ -442,13 +468,17 @@ fn run_gemma_single_job(
     }
 
     prepare_prefix_cache_safe(&mut rt.engine, &job.prompt_tokens);
-    let cfg = rt.generate_config(
+    let mut cfg = rt.generate_config(
         job.max_tokens.max(1),
         job.sampling,
         spec_mode,
         draft_len,
         true,
     );
+    if job.ignore_eos {
+        cfg.stop_token_ids.clear();
+        cfg.eos_token_id = None;
+    }
 
     let eog_ids = rt.tokenizer.eog_token_ids().to_vec();
     let mut decoder = make_decoder(&rt.tokenizer, job.preserve_special_tags);
@@ -456,29 +486,40 @@ fn run_gemma_single_job(
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
 
-    let res = generate_until(
+    let res = generate_until_with_options(
         &mut rt.engine,
         rt.assistant.as_mut(),
         &job.prompt_tokens,
         cfg,
+        job.min_tokens,
+        job.ignore_eos,
+        job.min_prefix_reuse_tokens,
+        job.thinking_budget,
+        &job.think_close_tokens,
+        job.think_close_tag_id,
         |toks| {
             if job.tx.is_closed() {
                 return false;
             }
             for &tok in toks {
-                if eog_ids.contains(&tok) {
+                let suppress_stop = job.ignore_eos || emitted_tokens < job.min_tokens;
+                if !suppress_stop && eog_ids.contains(&tok) {
                     continue;
                 }
                 emitted_tokens += 1;
                 let piece = decoder.push(tok);
                 if !piece.is_empty() {
-                    let (emit, hit) = stop_buf.push(&piece);
-                    if !emit.is_empty() {
-                        let _ = job.tx.send(StreamEvent::Delta(emit));
-                    }
-                    if let Some(matched) = hit {
-                        stopped_early = Some(matched);
-                        break;
+                    if suppress_stop {
+                        let _ = job.tx.send(StreamEvent::Delta(piece));
+                    } else {
+                        let (emit, hit) = stop_buf.push(&piece);
+                        if !emit.is_empty() {
+                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        }
+                        if let Some(matched) = hit {
+                            stopped_early = Some(matched);
+                            break;
+                        }
                     }
                 }
             }
@@ -491,12 +532,17 @@ fn run_gemma_single_job(
             if stopped_early.is_none() && !job.tx.is_closed() {
                 let tail = decoder.finish();
                 if !tail.is_empty() {
-                    let (emit, hit) = stop_buf.push(&tail);
-                    if !emit.is_empty() {
-                        let _ = job.tx.send(StreamEvent::Delta(emit));
-                    }
-                    if let Some(matched) = hit {
-                        stopped_early = Some(matched);
+                    let suppress_stop = job.ignore_eos || emitted_tokens < job.min_tokens;
+                    if suppress_stop {
+                        let _ = job.tx.send(StreamEvent::Delta(tail));
+                    } else {
+                        let (emit, hit) = stop_buf.push(&tail);
+                        if !emit.is_empty() {
+                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        }
+                        if let Some(matched) = hit {
+                            stopped_early = Some(matched);
+                        }
                     }
                 }
                 if stopped_early.is_none() {
@@ -511,6 +557,7 @@ fn run_gemma_single_job(
             } else {
                 out.stop_reason
             };
+            metrics.record_cached_tokens(out.reused_prefix_tokens);
             metrics.record_completion(
                 job.prompt_tokens.len(),
                 emitted_tokens,
@@ -520,6 +567,7 @@ fn run_gemma_single_job(
             let _ = job.tx.send(StreamEvent::Done {
                 finish_reason,
                 prompt_tokens: job.prompt_tokens.len(),
+                cached_tokens: out.reused_prefix_tokens,
                 completion_tokens: emitted_tokens,
                 ttft_ms: out.ttft_ms,
                 decode_tok_s: out.decode_tok_s,
@@ -540,7 +588,15 @@ fn run_gemma_single_job(
 struct ActiveGemmaSlot<'a> {
     tx: UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
+    cached_tokens: usize,
     max_tokens: usize,
+    min_tokens: usize,
+    ignore_eos: bool,
+    thinking_budget: Option<usize>,
+    think_close_tokens: Vec<u32>,
+    think_close_tag_id: Option<u32>,
+    in_thinking: bool,
+    budget_injected: bool,
     next_tok: u32,
     emitted: usize,
     decoder: TokenStreamDecoder<'a>,
@@ -600,8 +656,11 @@ pub fn spawn_gemma_batch_worker(
                 let lcp = common_prefix_len(&slot_histories[slot_idx], &job.prompt_tokens)
                     .min(job.prompt_tokens.len().saturating_sub(1));
                 let cur_len = engine.slot_len(slot_idx);
-                let can_reuse =
-                    lcp > 0 && lcp <= cur_len && cur_len.saturating_sub(lcp) <= (swa_window / 2).max(16);
+                let min_reuse = job.min_prefix_reuse_tokens.max(1);
+                let can_reuse = lcp >= min_reuse
+                    && lcp <= cur_len
+                    && cur_len.saturating_sub(lcp) <= (swa_window / 2).max(16);
+                let cached_tokens = if can_reuse { lcp } else { 0 };
 
                 let prefill_res = if can_reuse {
                     engine.prefill_slot_at(
@@ -633,17 +692,20 @@ pub fn spawn_gemma_batch_worker(
                         let first_tok = out.next_token_id;
                         let mut decoder = make_decoder(&tokenizer, job.preserve_special_tags);
                         let mut stop_buf = StopBuffer::new(job.stop_sequences);
+                        let suppress_first = job.ignore_eos || 0 < job.min_tokens;
 
-                        if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
-                            let reason = if eog_ids.contains(&first_tok) {
+                        if job.max_tokens == 0 || (!suppress_first && eog_ids.contains(&first_tok)) {
+                            let reason = if !suppress_first && eog_ids.contains(&first_tok) {
                                 StopReason::Eos
                             } else {
                                 StopReason::Length
                             };
+                            metrics.record_cached_tokens(cached_tokens);
                             metrics.record_completion(job.prompt_tokens.len(), 0, ttft_ms, 0.0);
                             let _ = job.tx.send(StreamEvent::Done {
                                 finish_reason: reason,
                                 prompt_tokens: job.prompt_tokens.len(),
+                                cached_tokens,
                                 completion_tokens: 0,
                                 ttft_ms,
                                 decode_tok_s: 0.0,
@@ -656,22 +718,30 @@ pub fn spawn_gemma_batch_worker(
                         let piece = decoder.push(first_tok);
                         let mut stopped: Option<String> = None;
                         if !piece.is_empty() {
-                            let (emit, hit) = stop_buf.push(&piece);
-                            if !emit.is_empty() {
-                                let _ = job.tx.send(StreamEvent::Delta(emit));
+                            if suppress_first {
+                                let _ = job.tx.send(StreamEvent::Delta(piece));
+                            } else {
+                                let (emit, hit) = stop_buf.push(&piece);
+                                if !emit.is_empty() {
+                                    let _ = job.tx.send(StreamEvent::Delta(emit));
+                                }
+                                stopped = hit;
                             }
-                            stopped = hit;
                         }
 
                         if job.max_tokens <= 1 || stopped.is_some() {
                             if stopped.is_none() {
                                 let tail = decoder.finish();
                                 if !tail.is_empty() {
-                                    let (emit, hit) = stop_buf.push(&tail);
-                                    if !emit.is_empty() {
-                                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                                    if suppress_first {
+                                        let _ = job.tx.send(StreamEvent::Delta(tail));
+                                    } else {
+                                        let (emit, hit) = stop_buf.push(&tail);
+                                        if !emit.is_empty() {
+                                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                                        }
+                                        stopped = hit;
                                     }
-                                    stopped = hit;
                                 }
                                 if stopped.is_none() {
                                     let rem = stop_buf.finish();
@@ -685,10 +755,12 @@ pub fn spawn_gemma_batch_worker(
                             } else {
                                 StopReason::Length
                             };
+                            metrics.record_cached_tokens(cached_tokens);
                             metrics.record_completion(job.prompt_tokens.len(), 1, ttft_ms, 0.0);
                             let _ = job.tx.send(StreamEvent::Done {
                                 finish_reason: reason,
                                 prompt_tokens: job.prompt_tokens.len(),
+                                cached_tokens,
                                 completion_tokens: 1,
                                 ttft_ms,
                                 decode_tok_s: 0.0,
@@ -697,10 +769,23 @@ pub fn spawn_gemma_batch_worker(
                             continue;
                         }
 
+                        let mut in_thinking =
+                            job.thinking_budget.is_some() && !job.think_close_tokens.is_empty();
+                        if Some(first_tok) == job.think_close_tag_id {
+                            in_thinking = false;
+                        }
                         slots[slot_idx] = Some(ActiveGemmaSlot {
                             tx: job.tx,
                             prompt_tokens: job.prompt_tokens.len(),
+                            cached_tokens,
                             max_tokens: job.max_tokens,
+                            min_tokens: job.min_tokens,
+                            ignore_eos: job.ignore_eos,
+                            thinking_budget: job.thinking_budget,
+                            think_close_tokens: job.think_close_tokens,
+                            think_close_tag_id: job.think_close_tag_id,
+                            in_thinking,
+                            budget_injected: false,
                             next_tok: first_tok,
                             emitted: 1,
                             decoder,
@@ -738,7 +823,8 @@ pub fn spawn_gemma_batch_worker(
                         let Some(mut s) = slots[slot_idx].take() else {
                             continue;
                         };
-                        if eog_ids.contains(&tok) {
+                        let suppress_stop = s.ignore_eos || s.emitted < s.min_tokens;
+                        if !suppress_stop && eog_ids.contains(&tok) {
                             let mut tail = s.decoder.finish();
                             let (emit, mut hit) = s.stop_buf.push(&std::mem::take(&mut tail));
                             if !emit.is_empty() {
@@ -761,6 +847,7 @@ pub fn spawn_gemma_batch_worker(
                             } else {
                                 StopReason::Eos
                             };
+                            metrics.record_cached_tokens(s.cached_tokens);
                             metrics.record_completion(
                                 s.prompt_tokens,
                                 s.emitted,
@@ -770,6 +857,7 @@ pub fn spawn_gemma_batch_worker(
                             let _ = s.tx.send(StreamEvent::Done {
                                 finish_reason: reason,
                                 prompt_tokens: s.prompt_tokens,
+                                cached_tokens: s.cached_tokens,
                                 completion_tokens: s.emitted,
                                 ttft_ms: s.ttft_ms,
                                 decode_tok_s,
@@ -778,6 +866,9 @@ pub fn spawn_gemma_batch_worker(
                             continue;
                         }
 
+                        if Some(tok) == s.think_close_tag_id {
+                            s.in_thinking = false;
+                        }
                         s.emitted += 1;
                         s.next_tok = tok;
                         slot_histories[slot_idx].push(tok);
@@ -785,22 +876,86 @@ pub fn spawn_gemma_batch_worker(
                         let piece = s.decoder.push(tok);
                         let mut stopped: Option<String> = None;
                         if !piece.is_empty() {
-                            let (emit, hit) = s.stop_buf.push(&piece);
-                            if !emit.is_empty() {
-                                let _ = s.tx.send(StreamEvent::Delta(emit));
+                            if suppress_stop {
+                                let _ = s.tx.send(StreamEvent::Delta(piece));
+                            } else {
+                                let (emit, hit) = s.stop_buf.push(&piece);
+                                if !emit.is_empty() {
+                                    let _ = s.tx.send(StreamEvent::Delta(emit));
+                                }
+                                stopped = hit;
                             }
-                            stopped = hit;
+                        }
+
+                        if stopped.is_none()
+                            && !s.tx.is_closed()
+                            && s.in_thinking
+                            && !s.budget_injected
+                        {
+                            if let Some(b) = s.thinking_budget {
+                                if s.emitted >= b
+                                    && s.emitted + s.think_close_tokens.len() < s.max_tokens
+                                {
+                                    s.budget_injected = true;
+                                    s.in_thinking = false;
+                                    let cur_len = engine.slot_len(slot_idx);
+                                    let mut inj =
+                                        Vec::with_capacity(1 + s.think_close_tokens.len());
+                                    inj.push(s.next_tok);
+                                    inj.extend_from_slice(&s.think_close_tokens);
+                                    if let Ok(inj_out) = engine.prefill_slot_at(
+                                        slot_idx,
+                                        &inj,
+                                        cur_len,
+                                        64,
+                                        SamplingMode::Greedy,
+                                    ) {
+                                        for &ct in &s.think_close_tokens {
+                                            s.emitted += 1;
+                                            slot_histories[slot_idx].push(ct);
+                                            let cp = s.decoder.push(ct);
+                                            if !cp.is_empty() {
+                                                let _ = s.tx.send(StreamEvent::Delta(cp));
+                                            }
+                                        }
+                                        let post_tok = inj_out.next_token_id;
+                                        let post_suppress =
+                                            s.ignore_eos || s.emitted < s.min_tokens;
+                                        if !post_suppress && eog_ids.contains(&post_tok) {
+                                            stopped = Some(String::new());
+                                        } else {
+                                            s.emitted += 1;
+                                            s.next_tok = post_tok;
+                                            slot_histories[slot_idx].push(post_tok);
+                                            let pp = s.decoder.push(post_tok);
+                                            if !pp.is_empty() {
+                                                let _ = s.tx.send(StreamEvent::Delta(pp));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if s.emitted >= s.max_tokens || stopped.is_some() || s.tx.is_closed() {
+                            let hit_eos_after_inj =
+                                stopped.as_ref().is_some_and(|st| st.is_empty());
+                            if hit_eos_after_inj {
+                                stopped = None;
+                            }
                             if stopped.is_none() && !s.tx.is_closed() {
                                 let tail = s.decoder.finish();
                                 if !tail.is_empty() {
-                                    let (emit, hit) = s.stop_buf.push(&tail);
-                                    if !emit.is_empty() {
-                                        let _ = s.tx.send(StreamEvent::Delta(emit));
+                                    let sup = s.ignore_eos || s.emitted < s.min_tokens;
+                                    if sup {
+                                        let _ = s.tx.send(StreamEvent::Delta(tail));
+                                    } else {
+                                        let (emit, hit) = s.stop_buf.push(&tail);
+                                        if !emit.is_empty() {
+                                            let _ = s.tx.send(StreamEvent::Delta(emit));
+                                        }
+                                        stopped = hit;
                                     }
-                                    stopped = hit;
                                 }
                                 if stopped.is_none() {
                                     let rem = s.stop_buf.finish();
@@ -817,9 +972,12 @@ pub fn spawn_gemma_batch_worker(
                             };
                             let reason = if stopped.is_some() {
                                 StopReason::Stop
+                            } else if hit_eos_after_inj {
+                                StopReason::Eos
                             } else {
                                 StopReason::Length
                             };
+                            metrics.record_cached_tokens(s.cached_tokens);
                             metrics.record_completion(
                                 s.prompt_tokens,
                                 s.emitted,
@@ -829,6 +987,7 @@ pub fn spawn_gemma_batch_worker(
                             let _ = s.tx.send(StreamEvent::Done {
                                 finish_reason: reason,
                                 prompt_tokens: s.prompt_tokens,
+                                cached_tokens: s.cached_tokens,
                                 completion_tokens: s.emitted,
                                 ttft_ms: s.ttft_ms,
                                 decode_tok_s,
@@ -866,6 +1025,8 @@ struct ActiveQwen4Slot<'a> {
     tx: UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
     max_tokens: usize,
+    min_tokens: usize,
+    ignore_eos: bool,
     sampling: SamplingParams,
     sampler: Sampler,
     generated_tokens: Vec<u32>,
@@ -969,6 +1130,7 @@ fn run_qwen4_single_job(
         (SpecMode::Off, 0)
     };
 
+    let custom_stop_handling = job.ignore_eos || job.min_tokens > 0;
     let cfg = GenerateConfig {
         max_tokens: job.max_tokens.max(1),
         sampling: job.sampling,
@@ -977,34 +1139,51 @@ fn run_qwen4_single_job(
         draft_conf: runtime_opts.draft_conf,
         draft_shortlist: runtime_opts.draft_shortlist_or(DEFAULT_SHORTLIST_SIZE),
         chunk_size: engine.config().default_chunk_size,
-        stop_token_ids: eog_ids.to_vec(),
-        eos_token_id: Some(tokenizer.eos_token_id()),
+        stop_token_ids: if custom_stop_handling {
+            Vec::new()
+        } else {
+            eog_ids.to_vec()
+        },
+        eos_token_id: if custom_stop_handling {
+            None
+        } else {
+            Some(tokenizer.eos_token_id())
+        },
         prefix_cache: false,
     };
 
     let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
     let mut stop_buf = StopBuffer::new(job.stop_sequences.clone());
     let mut stopped_early: Option<String> = None;
+    let mut hit_custom_eos = false;
     let mut emitted_tokens = 0usize;
 
     let res = engine.generate_with_callback(&job.prompt_tokens, &cfg, |toks| {
-        if job.tx.is_closed() || stopped_early.is_some() {
+        if job.tx.is_closed() || stopped_early.is_some() || hit_custom_eos {
             return false;
         }
         for &tok in toks {
-            if eog_ids.contains(&tok) {
-                continue;
+            let suppress_stop = job.ignore_eos || emitted_tokens < job.min_tokens;
+            if !suppress_stop && eog_ids.contains(&tok) {
+                hit_custom_eos = true;
+                return false;
             }
             emitted_tokens += 1;
             let piece = decoder.push(tok);
             if !piece.is_empty() {
-                let (emit, hit) = stop_buf.push(&piece);
-                if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
-                    return false;
-                }
-                if let Some(matched) = hit {
-                    stopped_early = Some(matched);
-                    return false;
+                if suppress_stop {
+                    if job.tx.send(StreamEvent::Delta(piece)).is_err() {
+                        return false;
+                    }
+                } else {
+                    let (emit, hit) = stop_buf.push(&piece);
+                    if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                        return false;
+                    }
+                    if let Some(matched) = hit {
+                        stopped_early = Some(matched);
+                        return false;
+                    }
                 }
             }
         }
@@ -1016,11 +1195,16 @@ fn run_qwen4_single_job(
             if stopped_early.is_none() && !job.tx.is_closed() {
                 let tail = decoder.finish();
                 if !tail.is_empty() {
-                    let (emit, hit) = stop_buf.push(&tail);
-                    if !emit.is_empty() {
-                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                    let suppress_stop = job.ignore_eos || emitted_tokens < job.min_tokens;
+                    if suppress_stop {
+                        let _ = job.tx.send(StreamEvent::Delta(tail));
+                    } else {
+                        let (emit, hit) = stop_buf.push(&tail);
+                        if !emit.is_empty() {
+                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        }
+                        stopped_early = hit;
                     }
-                    stopped_early = hit;
                 }
                 if stopped_early.is_none() {
                     let rem = stop_buf.finish();
@@ -1031,6 +1215,8 @@ fn run_qwen4_single_job(
             }
             let finish_reason = if stopped_early.is_some() {
                 StopReason::Stop
+            } else if hit_custom_eos {
+                StopReason::Eos
             } else {
                 out.stop_reason
             };
@@ -1043,6 +1229,7 @@ fn run_qwen4_single_job(
             let _ = job.tx.send(StreamEvent::Done {
                 finish_reason,
                 prompt_tokens: job.prompt_tokens.len(),
+                cached_tokens: out.reused_prefix_tokens,
                 completion_tokens: emitted_tokens,
                 ttft_ms: out.ttft_ms,
                 decode_tok_s: out.decode_tok_s,
@@ -1112,8 +1299,9 @@ fn run_qwen4_batch_drain(
                         out.next_token_id
                     };
 
-                    if job.max_tokens == 0 || eog_ids.contains(&first_tok) {
-                        let reason = if eog_ids.contains(&first_tok) {
+                    let suppress_first = job.ignore_eos || 0 < job.min_tokens;
+                    if job.max_tokens == 0 || (!suppress_first && eog_ids.contains(&first_tok)) {
+                        let reason = if !suppress_first && eog_ids.contains(&first_tok) {
                             StopReason::Eos
                         } else {
                             StopReason::Length
@@ -1122,6 +1310,7 @@ fn run_qwen4_batch_drain(
                         let _ = job.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: job.prompt_tokens.len(),
+                            cached_tokens: 0,
                             completion_tokens: 0,
                             ttft_ms,
                             decode_tok_s: 0.0,
@@ -1136,22 +1325,30 @@ fn run_qwen4_batch_drain(
                     let piece = decoder.push(first_tok);
                     let mut stopped: Option<String> = None;
                     if !piece.is_empty() {
-                        let (emit, hit) = stop_buf.push(&piece);
-                        if !emit.is_empty() {
-                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        if suppress_first {
+                            let _ = job.tx.send(StreamEvent::Delta(piece));
+                        } else {
+                            let (emit, hit) = stop_buf.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = job.tx.send(StreamEvent::Delta(emit));
+                            }
+                            stopped = hit;
                         }
-                        stopped = hit;
                     }
 
                     if job.max_tokens <= 1 || stopped.is_some() {
                         if stopped.is_none() {
                             let tail = decoder.finish();
                             if !tail.is_empty() {
-                                let (emit, hit) = stop_buf.push(&tail);
-                                if !emit.is_empty() {
-                                    let _ = job.tx.send(StreamEvent::Delta(emit));
+                                if suppress_first {
+                                    let _ = job.tx.send(StreamEvent::Delta(tail));
+                                } else {
+                                    let (emit, hit) = stop_buf.push(&tail);
+                                    if !emit.is_empty() {
+                                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                                    }
+                                    stopped = hit;
                                 }
-                                stopped = hit;
                             }
                             if stopped.is_none() {
                                 let rem = stop_buf.finish();
@@ -1169,6 +1366,7 @@ fn run_qwen4_batch_drain(
                         let _ = job.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: job.prompt_tokens.len(),
+                            cached_tokens: 0,
                             completion_tokens: 1,
                             ttft_ms,
                             decode_tok_s: 0.0,
@@ -1182,6 +1380,8 @@ fn run_qwen4_batch_drain(
                         tx: job.tx,
                         prompt_tokens: job.prompt_tokens.len(),
                         max_tokens: job.max_tokens,
+                        min_tokens: job.min_tokens,
+                        ignore_eos: job.ignore_eos,
                         sampling: job.sampling,
                         sampler,
                         generated_tokens: vec![first_tok],
@@ -1257,7 +1457,8 @@ fn run_qwen4_batch_drain(
                         continue;
                     };
 
-                    if eog_ids.contains(&tok) {
+                    let suppress_stop = s.ignore_eos || s.emitted < s.min_tokens;
+                    if !suppress_stop && eog_ids.contains(&tok) {
                         let tail = s.decoder.finish();
                         let mut stopped: Option<String> = None;
                         if !tail.is_empty() {
@@ -1293,6 +1494,7 @@ fn run_qwen4_batch_drain(
                         let _ = s.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: s.prompt_tokens,
+                            cached_tokens: 0,
                             completion_tokens: s.emitted,
                             ttft_ms: s.ttft_ms,
                             decode_tok_s,
@@ -1308,22 +1510,31 @@ fn run_qwen4_batch_drain(
                     let piece = s.decoder.push(tok);
                     let mut stopped: Option<String> = None;
                     if !piece.is_empty() {
-                        let (emit, hit) = s.stop_buf.push(&piece);
-                        if !emit.is_empty() {
-                            let _ = s.tx.send(StreamEvent::Delta(emit));
+                        if suppress_stop {
+                            let _ = s.tx.send(StreamEvent::Delta(piece));
+                        } else {
+                            let (emit, hit) = s.stop_buf.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = s.tx.send(StreamEvent::Delta(emit));
+                            }
+                            stopped = hit;
                         }
-                        stopped = hit;
                     }
 
                     if s.emitted >= s.max_tokens || stopped.is_some() || s.tx.is_closed() {
                         if stopped.is_none() && !s.tx.is_closed() {
                             let tail = s.decoder.finish();
                             if !tail.is_empty() {
-                                let (emit, hit) = s.stop_buf.push(&tail);
-                                if !emit.is_empty() {
-                                    let _ = s.tx.send(StreamEvent::Delta(emit));
+                                let sup = s.ignore_eos || s.emitted < s.min_tokens;
+                                if sup {
+                                    let _ = s.tx.send(StreamEvent::Delta(tail));
+                                } else {
+                                    let (emit, hit) = s.stop_buf.push(&tail);
+                                    if !emit.is_empty() {
+                                        let _ = s.tx.send(StreamEvent::Delta(emit));
+                                    }
+                                    stopped = hit;
                                 }
-                                stopped = hit;
                             }
                             if stopped.is_none() {
                                 let rem = s.stop_buf.finish();
@@ -1352,6 +1563,7 @@ fn run_qwen4_batch_drain(
                         let _ = s.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: s.prompt_tokens,
+                            cached_tokens: 0,
                             completion_tokens: s.emitted,
                             ttft_ms: s.ttft_ms,
                             decode_tok_s,
@@ -1512,6 +1724,7 @@ fn run_inkling2_single_job(
         (SpecMode::Off, 0)
     };
 
+    let custom_stop_handling = job.ignore_eos || job.min_tokens > 0;
     let cfg = GenerateConfig {
         max_tokens: eff_max_tokens,
         sampling: job.sampling,
@@ -1521,34 +1734,51 @@ fn run_inkling2_single_job(
         draft_shortlist: runtime_opts
             .draft_shortlist_or(crate::common::DEFAULT_INKLING2_DSPARK_SHORTLIST),
         chunk_size: engine.config().default_chunk_size,
-        stop_token_ids: eog_ids.to_vec(),
-        eos_token_id: Some(tokenizer.eos_token_id()),
+        stop_token_ids: if custom_stop_handling {
+            Vec::new()
+        } else {
+            eog_ids.to_vec()
+        },
+        eos_token_id: if custom_stop_handling {
+            None
+        } else {
+            Some(tokenizer.eos_token_id())
+        },
         prefix_cache: false,
     };
 
     let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
     let mut stop_buf = StopBuffer::new(job.stop_sequences.clone());
     let mut stopped_early: Option<String> = None;
+    let mut hit_custom_eos = false;
     let mut emitted_tokens = 0usize;
 
     let res = inkling2_generate(engine, dspark, last_dspark, &job.prompt_tokens, &cfg, |toks| {
-        if job.tx.is_closed() || stopped_early.is_some() {
+        if job.tx.is_closed() || stopped_early.is_some() || hit_custom_eos {
             return false;
         }
         for &tok in toks {
-            if eog_ids.contains(&tok) {
-                continue;
+            let suppress_stop = job.ignore_eos || emitted_tokens < job.min_tokens;
+            if !suppress_stop && eog_ids.contains(&tok) {
+                hit_custom_eos = true;
+                return false;
             }
             emitted_tokens += 1;
             let piece = decoder.push(tok);
             if !piece.is_empty() {
-                let (emit, hit) = stop_buf.push(&piece);
-                if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
-                    return false;
-                }
-                if let Some(matched) = hit {
-                    stopped_early = Some(matched);
-                    return false;
+                if suppress_stop {
+                    if job.tx.send(StreamEvent::Delta(piece)).is_err() {
+                        return false;
+                    }
+                } else {
+                    let (emit, hit) = stop_buf.push(&piece);
+                    if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                        return false;
+                    }
+                    if let Some(matched) = hit {
+                        stopped_early = Some(matched);
+                        return false;
+                    }
                 }
             }
         }
@@ -1560,11 +1790,16 @@ fn run_inkling2_single_job(
             if stopped_early.is_none() && !job.tx.is_closed() {
                 let tail = decoder.finish();
                 if !tail.is_empty() {
-                    let (emit, hit) = stop_buf.push(&tail);
-                    if !emit.is_empty() {
-                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                    let suppress_stop = job.ignore_eos || emitted_tokens < job.min_tokens;
+                    if suppress_stop {
+                        let _ = job.tx.send(StreamEvent::Delta(tail));
+                    } else {
+                        let (emit, hit) = stop_buf.push(&tail);
+                        if !emit.is_empty() {
+                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        }
+                        stopped_early = hit;
                     }
-                    stopped_early = hit;
                 }
                 if stopped_early.is_none() {
                     let rem = stop_buf.finish();
@@ -1575,6 +1810,8 @@ fn run_inkling2_single_job(
             }
             let finish_reason = if stopped_early.is_some() {
                 StopReason::Stop
+            } else if hit_custom_eos {
+                StopReason::Eos
             } else {
                 out.stop_reason
             };
@@ -1582,6 +1819,7 @@ fn run_inkling2_single_job(
             let _ = job.tx.send(StreamEvent::Done {
                 finish_reason,
                 prompt_tokens: prompt_len,
+                cached_tokens: out.reused_prefix_tokens,
                 completion_tokens: emitted_tokens,
                 ttft_ms: out.ttft_ms,
                 decode_tok_s: out.decode_tok_s,
@@ -1651,11 +1889,13 @@ fn run_inkling2_batch_drain(
                 Ok(out) => {
                     let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                     let first_tok = out.next_token_id;
-                    if eog_ids.contains(&first_tok) {
+                    let suppress_first = job.ignore_eos || 0 < job.min_tokens;
+                    if !suppress_first && eog_ids.contains(&first_tok) {
                         metrics.record_completion(prompt_len, 0, ttft_ms, 0.0);
                         let _ = job.tx.send(StreamEvent::Done {
                             finish_reason: StopReason::Eos,
                             prompt_tokens: prompt_len,
+                            cached_tokens: 0,
                             completion_tokens: 0,
                             ttft_ms,
                             decode_tok_s: 0.0,
@@ -1670,11 +1910,15 @@ fn run_inkling2_batch_drain(
                     let piece = decoder.push(first_tok);
                     let mut stopped: Option<String> = None;
                     if !piece.is_empty() {
-                        let (emit, hit) = stop_buf.push(&piece);
-                        if !emit.is_empty() {
-                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        if suppress_first {
+                            let _ = job.tx.send(StreamEvent::Delta(piece));
+                        } else {
+                            let (emit, hit) = stop_buf.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = job.tx.send(StreamEvent::Delta(emit));
+                            }
+                            stopped = hit;
                         }
-                        stopped = hit;
                     }
 
                     if eff_max_tokens <= 1 || stopped.is_some() {
@@ -1689,6 +1933,7 @@ fn run_inkling2_batch_drain(
                         let _ = job.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: prompt_len,
+                            cached_tokens: 0,
                             completion_tokens: 1,
                             ttft_ms,
                             decode_tok_s: 0.0,
@@ -1702,6 +1947,8 @@ fn run_inkling2_batch_drain(
                         tx: job.tx,
                         prompt_tokens: prompt_len,
                         max_tokens: eff_max_tokens,
+                        min_tokens: job.min_tokens,
+                        ignore_eos: job.ignore_eos,
                         sampling: job.sampling,
                         sampler: Sampler::new(job.sampling),
                         generated_tokens: vec![first_tok],
@@ -1745,7 +1992,8 @@ fn run_inkling2_batch_drain(
                         continue;
                     };
 
-                    if eog_ids.contains(&tok) {
+                    let suppress_stop = s.ignore_eos || s.emitted < s.min_tokens;
+                    if !suppress_stop && eog_ids.contains(&tok) {
                         let stopped =
                             finish_stream_text(&s.tx, &mut s.decoder, &mut s.stop_buf, None);
                         let decode_secs = s.decode_start.elapsed().as_secs_f64();
@@ -1768,6 +2016,7 @@ fn run_inkling2_batch_drain(
                         let _ = s.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: s.prompt_tokens,
+                            cached_tokens: 0,
                             completion_tokens: s.emitted,
                             ttft_ms: s.ttft_ms,
                             decode_tok_s,
@@ -1783,11 +2032,15 @@ fn run_inkling2_batch_drain(
                     let piece = s.decoder.push(tok);
                     let mut stopped: Option<String> = None;
                     if !piece.is_empty() {
-                        let (emit, hit) = s.stop_buf.push(&piece);
-                        if !emit.is_empty() {
-                            let _ = s.tx.send(StreamEvent::Delta(emit));
+                        if suppress_stop {
+                            let _ = s.tx.send(StreamEvent::Delta(piece));
+                        } else {
+                            let (emit, hit) = s.stop_buf.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = s.tx.send(StreamEvent::Delta(emit));
+                            }
+                            stopped = hit;
                         }
-                        stopped = hit;
                     }
 
                     if s.emitted >= s.max_tokens || stopped.is_some() || s.tx.is_closed() {
@@ -1813,6 +2066,7 @@ fn run_inkling2_batch_drain(
                         let _ = s.tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: s.prompt_tokens,
+                            cached_tokens: 0,
                             completion_tokens: s.emitted,
                             ttft_ms: s.ttft_ms,
                             decode_tok_s,
@@ -1862,7 +2116,13 @@ enum GlimmerSlotState<'a> {
         prompt_tokens: Vec<u32>,
         images: Vec<GlimmerImageSpan>,
         cursor: usize,
+        cached_tokens: usize,
         max_tokens: usize,
+        min_tokens: usize,
+        ignore_eos: bool,
+        thinking_budget: Option<usize>,
+        think_close_tokens: Vec<u32>,
+        think_close_tag_id: Option<u32>,
         sampling: SamplingParams,
         sampler: Sampler,
         grammar: Option<JsonGrammarSession>,
@@ -1874,7 +2134,15 @@ enum GlimmerSlotState<'a> {
     Decoding {
         tx: UnboundedSender<StreamEvent>,
         prompt_tokens_len: usize,
+        cached_tokens: usize,
         max_tokens: usize,
+        min_tokens: usize,
+        ignore_eos: bool,
+        thinking_budget: Option<usize>,
+        think_close_tokens: Vec<u32>,
+        think_close_tag_id: Option<u32>,
+        in_thinking: bool,
+        budget_injected: bool,
         sampling: SamplingParams,
         sampler: Sampler,
         grammar: Option<JsonGrammarSession>,
@@ -2187,14 +2455,28 @@ fn run_glimmer_single_or_handoff<'a>(
     let mut decode_start: Option<Instant> = None;
     let mut handoff_tok: Option<u32> = None;
 
-    let res = engine.generate_stream_with_images(
+    let eff_min_tokens = if job.ignore_eos {
+        eff_max_tokens
+    } else {
+        job.min_tokens.min(eff_max_tokens)
+    };
+    let mut saw_think_close = false;
+    let res = engine.generate_stream_with_options(
         &job.prompt_tokens,
         &images,
         eff_max_tokens,
         stop_ids,
         job.sampling,
         draft_len,
-        true,
+        loopy_engine::GlimmerStreamOptions {
+            reuse_prefix: true,
+            min_prefix_reuse_tokens: job.min_prefix_reuse_tokens,
+            min_tokens: eff_min_tokens,
+            ignore_eos: job.ignore_eos,
+            thinking_budget: job.thinking_budget,
+            eom_token_id: job.think_close_tag_id,
+        },
+        &job.think_close_tokens,
         |tok| {
             if job.tx.is_closed() || stopped_early.is_some() {
                 return false;
@@ -2203,17 +2485,27 @@ fn run_glimmer_single_or_handoff<'a>(
                 ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                 decode_start = Some(Instant::now());
             }
+            if Some(tok) == job.think_close_tag_id {
+                saw_think_close = true;
+            }
+            let suppress_stop = job.ignore_eos || emitted_tokens < eff_min_tokens;
             emitted_tokens += 1;
             history.push(tok);
             let piece = decoder.push(tok);
             if !piece.is_empty() {
-                let (emit, hit) = stop_buf.push(&piece);
-                if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
-                    return false;
-                }
-                if let Some(matched) = hit {
-                    stopped_early = Some(matched);
-                    return false;
+                if suppress_stop {
+                    if job.tx.send(StreamEvent::Delta(piece)).is_err() {
+                        return false;
+                    }
+                } else {
+                    let (emit, hit) = stop_buf.push(&piece);
+                    if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                        return false;
+                    }
+                    if let Some(matched) = hit {
+                        stopped_early = Some(matched);
+                        return false;
+                    }
                 }
             }
             if job.tx.is_closed() {
@@ -2239,10 +2531,21 @@ fn run_glimmer_single_or_handoff<'a>(
             }
             if let Some(last_tok) = handoff_tok {
                 engine.detach_single_stream_slot0();
+                let still_thinking = job.thinking_budget.is_some()
+                    && !job.think_close_tokens.is_empty()
+                    && !saw_think_close;
                 return Some(GlimmerSlotState::Decoding {
                     tx: job.tx,
                     prompt_tokens_len: prompt_len,
+                    cached_tokens: stats.cached_tokens,
                     max_tokens: eff_max_tokens,
+                    min_tokens: eff_min_tokens,
+                    ignore_eos: job.ignore_eos,
+                    thinking_budget: job.thinking_budget,
+                    think_close_tokens: job.think_close_tokens,
+                    think_close_tag_id: job.think_close_tag_id,
+                    in_thinking: still_thinking,
+                    budget_injected: job.thinking_budget.is_some_and(|b| emitted_tokens > b),
                     sampling: job.sampling,
                     sampler: Sampler::new(job.sampling),
                     grammar: None,
@@ -2268,10 +2571,12 @@ fn run_glimmer_single_or_handoff<'a>(
                 stats.prefill_secs * 1000.0
             };
             let decode_tok_s = stats.decode_tok_per_sec();
+            metrics.record_cached_tokens(stats.cached_tokens);
             metrics.record_completion(prompt_len, emitted_tokens, final_ttft, decode_tok_s);
             let _ = job.tx.send(StreamEvent::Done {
                 finish_reason,
                 prompt_tokens: prompt_len,
+                cached_tokens: stats.cached_tokens,
                 completion_tokens: emitted_tokens,
                 ttft_ms: final_ttft,
                 decode_tok_s,
@@ -2495,9 +2800,25 @@ fn run_glimmer_batch_drain<'a>(
                         .max_tokens
                         .max(1)
                         .min(max_ctx.saturating_sub(prompt_len + 1));
-                    let matched_prefix = engine
+                    let eff_min_tokens = if job.ignore_eos {
+                        eff_max_tokens
+                    } else {
+                        job.min_tokens.min(eff_max_tokens)
+                    };
+                    let raw_matched = engine
                         .match_slot_radix_prefix(slot_idx as u32, &job.prompt_tokens, &images)
                         .unwrap_or(0);
+                    let matched_prefix = if raw_matched >= job.min_prefix_reuse_tokens {
+                        raw_matched
+                    } else {
+                        if raw_matched > 0 {
+                            let _ = engine.reset_slot(slot_idx as u32);
+                            if job.lora.0 != 0 && job.lora.1 != 0.0 {
+                                let _ = engine.set_slot_lora(slot_idx as u32, job.lora.0, job.lora.1);
+                            }
+                        }
+                        0
+                    };
                     if let Ok((u, m, ev, pr)) = engine.host_kv_stats() {
                         metrics.update_host_kv(u, m, ev, pr);
                     }
@@ -2506,7 +2827,13 @@ fn run_glimmer_batch_drain<'a>(
                         prompt_tokens: job.prompt_tokens,
                         images,
                         cursor: matched_prefix,
+                        cached_tokens: matched_prefix,
                         max_tokens: eff_max_tokens,
+                        min_tokens: eff_min_tokens,
+                        ignore_eos: job.ignore_eos,
+                        thinking_budget: job.thinking_budget,
+                        think_close_tokens: job.think_close_tokens,
+                        think_close_tag_id: job.think_close_tag_id,
                         sampling: job.sampling,
                         sampler: Sampler::new(job.sampling),
                         grammar: job.grammar,
@@ -2924,7 +3251,13 @@ fn run_glimmer_batch_drain<'a>(
                 prompt_tokens,
                 images,
                 cursor,
+                cached_tokens,
                 max_tokens,
+                min_tokens,
+                ignore_eos,
+                thinking_budget,
+                think_close_tokens,
+                think_close_tag_id,
                 sampling,
                 mut sampler,
                 mut grammar,
@@ -2990,7 +3323,13 @@ fn run_glimmer_batch_drain<'a>(
                         prompt_tokens,
                         images,
                         cursor: new_cursor,
+                        cached_tokens,
                         max_tokens,
+                        min_tokens,
+                        ignore_eos,
+                        thinking_budget,
+                        think_close_tokens,
+                        think_close_tag_id,
                         sampling,
                         sampler,
                         grammar,
@@ -3026,11 +3365,14 @@ fn run_glimmer_batch_drain<'a>(
                     };
 
                     let prompt_len = prompt_tokens.len();
-                    if stop_ids.contains(&first_tok) {
+                    let suppress_first = ignore_eos || 0 < min_tokens;
+                    if !suppress_first && stop_ids.contains(&first_tok) {
+                        metrics.record_cached_tokens(cached_tokens);
                         metrics.record_completion(prompt_len, 0, ttft_ms, 0.0);
                         let _ = tx.send(StreamEvent::Done {
                             finish_reason: StopReason::Eos,
                             prompt_tokens: prompt_len,
+                            cached_tokens,
                             completion_tokens: 0,
                             ttft_ms,
                             decode_tok_s: 0.0,
@@ -3048,11 +3390,15 @@ fn run_glimmer_batch_drain<'a>(
                     let piece = decoder.push(first_tok);
                     let mut stopped: Option<String> = None;
                     if !piece.is_empty() {
-                        let (emit, hit) = stop_buf.push(&piece);
-                        if !emit.is_empty() {
-                            let _ = tx.send(StreamEvent::Delta(emit));
+                        if suppress_first {
+                            let _ = tx.send(StreamEvent::Delta(piece));
+                        } else {
+                            let (emit, hit) = stop_buf.push(&piece);
+                            if !emit.is_empty() {
+                                let _ = tx.send(StreamEvent::Delta(emit));
+                            }
+                            stopped = hit;
                         }
-                        stopped = hit;
                     }
 
                     if max_tokens <= 1 || stopped.is_some() || tx.is_closed() {
@@ -3062,10 +3408,12 @@ fn run_glimmer_batch_drain<'a>(
                         } else {
                             StopReason::Length
                         };
+                        metrics.record_cached_tokens(cached_tokens);
                         metrics.record_completion(prompt_len, 1, ttft_ms, 0.0);
                         let _ = tx.send(StreamEvent::Done {
                             finish_reason: reason,
                             prompt_tokens: prompt_len,
+                            cached_tokens,
                             completion_tokens: 1,
                             ttft_ms,
                             decode_tok_s: 0.0,
@@ -3075,12 +3423,25 @@ fn run_glimmer_batch_drain<'a>(
                         continue;
                     }
 
+                    let mut in_thinking =
+                        thinking_budget.is_some() && !think_close_tokens.is_empty();
+                    if Some(first_tok) == think_close_tag_id {
+                        in_thinking = false;
+                    }
                     let mut history = prompt_tokens;
                     history.push(first_tok);
                     slots[slot_idx] = Some(GlimmerSlotState::Decoding {
                         tx,
                         prompt_tokens_len: prompt_len,
+                        cached_tokens,
                         max_tokens,
+                        min_tokens,
+                        ignore_eos,
+                        thinking_budget,
+                        think_close_tokens,
+                        think_close_tag_id,
+                        in_thinking,
+                        budget_injected: false,
                         sampling,
                         sampler,
                         grammar,
@@ -3341,7 +3702,15 @@ fn run_glimmer_batch_drain<'a>(
                         Some(GlimmerSlotState::Decoding {
                             tx,
                             prompt_tokens_len,
+                            cached_tokens,
                             max_tokens,
+                            min_tokens,
+                            ignore_eos,
+                            thinking_budget,
+                            think_close_tokens,
+                            think_close_tag_id,
+                            mut in_thinking,
+                            mut budget_injected,
                             sampling,
                             mut sampler,
                             mut grammar,
@@ -3385,7 +3754,8 @@ fn run_glimmer_batch_drain<'a>(
                             let mut last_tok = 0u32;
                             let mut finished_reason: Option<(StopReason, Option<String>)> = None;
                             for &tok in emitted_seq {
-                                if stop_ids.contains(&tok) {
+                                let suppress_stop = ignore_eos || emitted < min_tokens;
+                                if !suppress_stop && stop_ids.contains(&tok) {
                                     let stopped =
                                         flush_glimmer_stream(&tx, &mut decoder, &mut stop_buf, None);
                                     let reason = if stopped.is_some() {
@@ -3395,6 +3765,9 @@ fn run_glimmer_batch_drain<'a>(
                                     };
                                     finished_reason = Some((reason, stopped));
                                     break;
+                                }
+                                if Some(tok) == think_close_tag_id {
+                                    in_thinking = false;
                                 }
                                 if let Some(ref mut g) = grammar {
                                     g.advance_token(tok);
@@ -3406,11 +3779,15 @@ fn run_glimmer_batch_drain<'a>(
                                 let piece = decoder.push(tok);
                                 let mut stopped: Option<String> = None;
                                 if !piece.is_empty() {
-                                    let (emit, hit) = stop_buf.push(&piece);
-                                    if !emit.is_empty() {
-                                        let _ = tx.send(StreamEvent::Delta(emit));
+                                    if suppress_stop {
+                                        let _ = tx.send(StreamEvent::Delta(piece));
+                                    } else {
+                                        let (emit, hit) = stop_buf.push(&piece);
+                                        if !emit.is_empty() {
+                                            let _ = tx.send(StreamEvent::Delta(emit));
+                                        }
+                                        stopped = hit;
                                     }
-                                    stopped = hit;
                                 }
 
                                 if emitted >= max_tokens || stopped.is_some() || tx.is_closed() {
@@ -3430,6 +3807,105 @@ fn run_glimmer_batch_drain<'a>(
                                 }
                             }
 
+                            if finished_reason.is_none()
+                                && !tx.is_closed()
+                                && in_thinking
+                                && !budget_injected
+                            {
+                                if let Some(b) = thinking_budget {
+                                    if emitted >= b
+                                        && emitted + think_close_tokens.len() < max_tokens
+                                    {
+                                        budget_injected = true;
+                                        in_thinking = false;
+                                        let mut inj =
+                                            Vec::with_capacity(1 + think_close_tokens.len());
+                                        inj.push(last_tok);
+                                        inj.extend_from_slice(&think_close_tokens);
+                                        let sp_inj = if !sampling.is_greedy()
+                                            && !sampling.has_penalties()
+                                        {
+                                            Some(loopy_cuda::glimmer::GlmSampleParam {
+                                                temp: sampling.temperature,
+                                                top_p: sampling.top_p,
+                                                min_p: sampling.min_p,
+                                                top_k: sampling.top_k as u32,
+                                                rng_u: sampler.next_uniform_f32(),
+                                                has_mask: 0,
+                                                mask_slot: 0,
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        match engine.inject_slot_tokens_sampled(
+                                            slot_u32,
+                                            &inj,
+                                            sp_inj.as_ref(),
+                                        ) {
+                                            Ok(post_tok) => {
+                                                for &ct in &think_close_tokens {
+                                                    if let Some(ref mut g) = grammar {
+                                                        g.advance_token(ct);
+                                                    }
+                                                    emitted += 1;
+                                                    history.push(ct);
+                                                    let cp = decoder.push(ct);
+                                                    if !cp.is_empty() {
+                                                        let _ = tx.send(StreamEvent::Delta(cp));
+                                                    }
+                                                }
+                                                let post_suppress =
+                                                    ignore_eos || emitted < min_tokens;
+                                                if !post_suppress && stop_ids.contains(&post_tok) {
+                                                    let stopped = flush_glimmer_stream(
+                                                        &tx,
+                                                        &mut decoder,
+                                                        &mut stop_buf,
+                                                        None,
+                                                    );
+                                                    let reason = if stopped.is_some() {
+                                                        StopReason::Stop
+                                                    } else {
+                                                        StopReason::Eos
+                                                    };
+                                                    finished_reason = Some((reason, stopped));
+                                                } else {
+                                                    if let Some(ref mut g) = grammar {
+                                                        g.advance_token(post_tok);
+                                                    }
+                                                    emitted += 1;
+                                                    history.push(post_tok);
+                                                    last_tok = post_tok;
+                                                    let pp = decoder.push(post_tok);
+                                                    if !pp.is_empty() {
+                                                        let _ = tx.send(StreamEvent::Delta(pp));
+                                                    }
+                                                    if emitted >= max_tokens || tx.is_closed() {
+                                                        let stopped = flush_glimmer_stream(
+                                                            &tx,
+                                                            &mut decoder,
+                                                            &mut stop_buf,
+                                                            None,
+                                                        );
+                                                        finished_reason =
+                                                            Some((StopReason::Length, stopped));
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                metrics
+                                                    .total_errors
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                let _ =
+                                                    tx.send(StreamEvent::Error(err.to_string()));
+                                                let _ = engine.reset_slot(slot_u32);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if let Some((reason, stopped)) = finished_reason {
                                 let decode_secs = decode_start.elapsed().as_secs_f64();
                                 let decode_tok_s = if decode_secs > 0.0 && emitted > 1 {
@@ -3437,6 +3913,7 @@ fn run_glimmer_batch_drain<'a>(
                                 } else {
                                     0.0
                                 };
+                                metrics.record_cached_tokens(cached_tokens);
                                 metrics.record_completion(
                                     prompt_tokens_len,
                                     emitted,
@@ -3446,6 +3923,7 @@ fn run_glimmer_batch_drain<'a>(
                                 let _ = tx.send(StreamEvent::Done {
                                     finish_reason: reason,
                                     prompt_tokens: prompt_tokens_len,
+                                    cached_tokens,
                                     completion_tokens: emitted,
                                     ttft_ms,
                                     decode_tok_s,
@@ -3456,7 +3934,15 @@ fn run_glimmer_batch_drain<'a>(
                                 slots[slot_idx] = Some(GlimmerSlotState::Decoding {
                                     tx,
                                     prompt_tokens_len,
+                                    cached_tokens,
                                     max_tokens,
+                                    min_tokens,
+                                    ignore_eos,
+                                    thinking_budget,
+                                    think_close_tokens,
+                                    think_close_tag_id,
+                                    in_thinking,
+                                    budget_injected,
                                     sampling,
                                     sampler,
                                     grammar,

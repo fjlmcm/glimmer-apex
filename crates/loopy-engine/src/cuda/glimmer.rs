@@ -336,10 +336,23 @@ pub struct GlimmerDecideSlotInput<'a> {
     pub spec: GlmDecideSpec,
 }
 
+/// Options controlling prefix-cache reuse thresholds, `min_tokens`/`ignore_eos`, and
+/// soft thinking-budget close-tag injection on [`CudaGlimmerEngine::generate_stream_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerStreamOptions {
+    pub reuse_prefix: bool,
+    pub min_prefix_reuse_tokens: usize,
+    pub min_tokens: usize,
+    pub ignore_eos: bool,
+    pub thinking_budget: Option<usize>,
+    pub eom_token_id: Option<u32>,
+}
+
 ///Timing and speculation counters of one generation.
 #[derive(Clone, Debug, Default)]
 pub struct GlimmerRunStats {
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
     pub generated: usize,
     pub prefill_secs: f64,
     /// Wall time from the end of prefill to the last token.
@@ -2370,6 +2383,39 @@ impl CudaGlimmerEngine {
         sampling: SamplingParams,
         n_draft: usize,
         reuse_prefix: bool,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, GlimmerRunStats, StopReason)> {
+        self.generate_stream_with_options(
+            prompt,
+            images,
+            max_new,
+            stop_ids,
+            sampling,
+            n_draft,
+            GlimmerStreamOptions {
+                reuse_prefix,
+                ..Default::default()
+            },
+            &[],
+            on_token,
+        )
+    }
+
+    /// Full streaming server generation supporting multimodal image spans, cold-nonce-guarded
+    /// prefix KV cache reuse (`stats.cached_tokens`), `min_tokens` / `ignore_eos`, soft
+    /// thinking-budget KV close-tag injection, greedy DFlash-2 draft-tree + copy-lookup
+    /// decoding, and exact non-greedy stochastic verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_with_options(
+        &mut self,
+        prompt: &[u32],
+        images: &[GlimmerImageSpan],
+        max_new: usize,
+        stop_ids: &[u32],
+        sampling: SamplingParams,
+        n_draft: usize,
+        stream_opts: GlimmerStreamOptions,
+        think_close_tokens: &[u32],
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, GlimmerRunStats, StopReason)> {
         if prompt.is_empty() {
@@ -2383,6 +2429,7 @@ impl CudaGlimmerEngine {
             )));
         }
 
+        let reuse_prefix = stream_opts.reuse_prefix;
         let first_img_off = images
             .iter()
             .map(|s| s.token_offset)
@@ -2414,14 +2461,17 @@ impl CudaGlimmerEngine {
                 prompt,
                 reuse_cap as u32,
             )? as usize;
-            if matched > 0 {
+            if matched >= stream_opts.min_prefix_reuse_tokens && matched > 0 {
                 self.tokens.extend_from_slice(&prompt[..matched]);
                 common = matched;
+            } else if matched > 0 {
+                self.reset()?;
             }
-        } else if common > 0 {
+        } else if common >= stream_opts.min_prefix_reuse_tokens && common > 0 {
             self.truncate(common)?;
         } else {
             self.reset()?;
+            common = 0;
         }
         let suffix = &prompt[common..];
 
@@ -2430,7 +2480,11 @@ impl CudaGlimmerEngine {
         let use_dflash = self.drafter.is_some() && n_draft > 0;
         let n_draft = if use_dflash { n_draft.min(self.max_draft()) } else { 0 };
 
-        let mut stats = GlimmerRunStats { prompt_tokens: prompt.len(), ..Default::default() };
+        let mut stats = GlimmerRunStats {
+            prompt_tokens: prompt.len(),
+            cached_tokens: common,
+            ..Default::default()
+        };
         if n_draft > 0 {
             stats.spec.hist = vec![0; n_draft + 1];
         }
@@ -2485,8 +2539,16 @@ impl CudaGlimmerEngine {
         if max_new == 0 {
             return Ok((out, stats, StopReason::Length));
         }
-        if stop_ids.contains(&anchor) {
+        let suppress_first = stream_opts.ignore_eos || 0 < stream_opts.min_tokens;
+        if !suppress_first && stop_ids.contains(&anchor) {
             return Ok((out, stats, StopReason::Eos));
+        }
+
+        let mut in_thinking =
+            stream_opts.thinking_budget.is_some() && !think_close_tokens.is_empty();
+        let mut budget_injected = false;
+        if Some(anchor) == stream_opts.eom_token_id {
+            in_thinking = false;
         }
 
         let t1 = Instant::now();
@@ -2505,6 +2567,54 @@ impl CudaGlimmerEngine {
         if n_draft == 0 {
             let mut stop_reason = StopReason::Length;
             while out.len() < max_new {
+                if in_thinking && !budget_injected {
+                    if let Some(b) = stream_opts.thinking_budget {
+                        if out.len() >= b
+                            && out.len() + think_close_tokens.len() < max_new
+                            && self.tokens.len() + 1 + think_close_tokens.len() <= self.opts.ctx_len
+                        {
+                            budget_injected = true;
+                            in_thinking = false;
+                            let mut inj = Vec::with_capacity(1 + think_close_tokens.len());
+                            inj.push(anchor);
+                            inj.extend_from_slice(think_close_tokens);
+                            self.pass(&inj, GlmHead::Last)?;
+                            if let Some(d) = &mut self.drafter {
+                                d.dfl.inject(inj.len() as u32)?;
+                            }
+                            let mut cancelled = false;
+                            for &ct in think_close_tokens {
+                                out.push(ct);
+                                if !on_token(ct) {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            if cancelled {
+                                stop_reason = StopReason::Stop;
+                                break;
+                            }
+                            anchor = if is_greedy {
+                                self.out_tok[0]
+                            } else {
+                                let logits = self.ctx.logits((inj.len() - 1) as u32)?;
+                                sampler.sample_with_history(&logits, &self.tokens)
+                            };
+                            let suppress_stop =
+                                stream_opts.ignore_eos || out.len() < stream_opts.min_tokens;
+                            if !suppress_stop && stop_ids.contains(&anchor) {
+                                stop_reason = StopReason::Eos;
+                                break;
+                            }
+                            out.push(anchor);
+                            if !on_token(anchor) {
+                                stop_reason = StopReason::Stop;
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let greedy_next = self.step(anchor)?;
                 stats.spec.plain_steps += 1;
                 anchor = if is_greedy {
@@ -2513,7 +2623,11 @@ impl CudaGlimmerEngine {
                     let logits = self.ctx.logits(0)?;
                     sampler.sample_with_history(&logits, &self.tokens)
                 };
-                if stop_ids.contains(&anchor) {
+                if Some(anchor) == stream_opts.eom_token_id {
+                    in_thinking = false;
+                }
+                let suppress_stop = stream_opts.ignore_eos || out.len() < stream_opts.min_tokens;
+                if !suppress_stop && stop_ids.contains(&anchor) {
                     stop_reason = StopReason::Eos;
                     break;
                 }
@@ -2544,6 +2658,56 @@ impl CudaGlimmerEngine {
         let mut prev_root_lkp_hit = false;
 
         while !finished && out.len() < max_new {
+            if in_thinking && !budget_injected {
+                if let Some(b) = stream_opts.thinking_budget {
+                    if out.len() >= b
+                        && out.len() + think_close_tokens.len() < max_new
+                        && self.tokens.len() + 1 + think_close_tokens.len() <= self.opts.ctx_len
+                    {
+                        budget_injected = true;
+                        in_thinking = false;
+                        let mut inj = Vec::with_capacity(1 + think_close_tokens.len());
+                        inj.push(anchor);
+                        inj.extend_from_slice(think_close_tokens);
+                        let tt = Instant::now();
+                        self.pass(&inj, GlmHead::Last)?;
+                        stats.target_secs += tt.elapsed().as_secs_f64();
+                        if let Some(d) = &mut self.drafter {
+                            d.dfl.inject(inj.len() as u32)?;
+                        }
+                        let mut cancelled = false;
+                        for &ct in think_close_tokens {
+                            out.push(ct);
+                            if !on_token(ct) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        if cancelled {
+                            stop_reason = StopReason::Stop;
+                            break;
+                        }
+                        anchor = if is_greedy {
+                            self.out_tok[0]
+                        } else {
+                            let logits = self.ctx.logits((inj.len() - 1) as u32)?;
+                            sampler.sample_with_history(&logits, &self.tokens)
+                        };
+                        let suppress_stop =
+                            stream_opts.ignore_eos || out.len() < stream_opts.min_tokens;
+                        if !suppress_stop && stop_ids.contains(&anchor) {
+                            stop_reason = StopReason::Eos;
+                            break;
+                        }
+                        out.push(anchor);
+                        if !on_token(anchor) {
+                            stop_reason = StopReason::Stop;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
@@ -2688,7 +2852,12 @@ impl CudaGlimmerEngine {
                         }
                         sampler.sample_with_history(&logits, &hist_scratch)
                     };
-                    if stop_ids.contains(&g) {
+                    if Some(g) == stream_opts.eom_token_id {
+                        in_thinking = false;
+                    }
+                    let suppress_stop =
+                        stream_opts.ignore_eos || out.len() < stream_opts.min_tokens;
+                    if !suppress_stop && stop_ids.contains(&g) {
                         stop_reason = StopReason::Eos;
                         finished = true;
                         break;
@@ -2703,6 +2872,13 @@ impl CudaGlimmerEngine {
                         stop_reason = StopReason::Length;
                         finished = true;
                         break;
+                    }
+                    if in_thinking && !budget_injected {
+                        if let Some(b) = stream_opts.thinking_budget {
+                            if out.len() >= b {
+                                break;
+                            }
+                        }
                     }
                     match (1..window.len()).find(|&i| tree_parent[i] as usize == cur && window[i] == g) {
                         Some(i) => {
@@ -2738,7 +2914,12 @@ impl CudaGlimmerEngine {
                         // so `self.tokens[..pos0 + j + 1]` is the exact prefix entering slot `j`.
                         sampler.sample_with_history(&logits, &self.tokens[..pos0 + j + 1])
                     };
-                    if stop_ids.contains(&g) {
+                    if Some(g) == stream_opts.eom_token_id {
+                        in_thinking = false;
+                    }
+                    let suppress_stop =
+                        stream_opts.ignore_eos || out.len() < stream_opts.min_tokens;
+                    if !suppress_stop && stop_ids.contains(&g) {
                         stop_reason = StopReason::Eos;
                         finished = true;
                         break;
@@ -2757,6 +2938,13 @@ impl CudaGlimmerEngine {
                         stop_reason = StopReason::Length;
                         finished = true;
                         break;
+                    }
+                    if in_thinking && !budget_injected {
+                        if let Some(b) = stream_opts.thinking_budget {
+                            if out.len() >= b {
+                                break;
+                            }
+                        }
                     }
                     if !hit {
                         break;
@@ -3213,6 +3401,40 @@ impl CudaGlimmerEngine {
             );
         }
         Ok((end, if is_last { Some(self.out_tok[0]) } else { None }))
+    }
+
+    /// Force-injects a sequence of tokens (`[uncommitted_last_tok, forced_close_tokens...]`) into
+    /// `slot` (updating both the paged target KV cache and the DFlash-2 context ring if present)
+    /// and returns the resulting next token predicted after the last injected token.
+    pub fn inject_slot_tokens_sampled(
+        &mut self,
+        slot: u32,
+        chunk: &[u32],
+        sample_last: Option<&GlmSampleParam>,
+    ) -> Result<u32> {
+        if chunk.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "inject_slot_tokens_sampled requires non-empty chunk".into(),
+            ));
+        }
+        if slot == 0 && !self.tokens.is_empty() {
+            self.detach_single_stream_slot0();
+        }
+        self.ctx.forward_slot_sampled(
+            slot,
+            chunk,
+            None,
+            GlmHead::Last,
+            sample_last,
+            &mut self.out_tok,
+            &mut self.out_val,
+        )?;
+        if let Some(dfl) = &mut self.drafter {
+            if slot < dfl.dfl.max_slots().unwrap_or(0) {
+                let _ = dfl.dfl.inject_slot(slot, 0, chunk.len() as u32);
+            }
+        }
+        Ok(self.out_tok[0])
     }
 
     /// Reads logits (with scale and softcap applied) of pass token `tok` from the last pass.

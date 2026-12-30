@@ -28,7 +28,7 @@ pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput,
 pub use glimmer::{
     draft_tree as glimmer_draft_tree, lookup_continuation as glimmer_lookup_continuation,
     parse_glimmer_lora_spec, CudaGlimmerEngine, GlimmerCudaOptions, GlimmerDecideSlotInput,
-    GlimmerLoraSpec, GlimmerRunStats,
+    GlimmerLoraSpec, GlimmerRunStats, GlimmerStreamOptions,
 };
 pub use glimmer_vision::CudaGlimmerVision;
 pub use inkling2::{CudaInkling2Engine, INKLING2_MAX_WINDOW};

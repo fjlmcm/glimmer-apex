@@ -111,6 +111,8 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": if ready { "ok" } else { "draining" },
         "ready": ready,
+        "loaded": ready,
+        "kv_cache_tokens": state.kv_cache_tokens,
         "model": state.model_id,
         "aliases": state.model_aliases,
         "loras": loras,
@@ -157,10 +159,12 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         "total_requests": m.total_requests.load(Ordering::Relaxed),
         "total_errors": m.total_errors.load(Ordering::Relaxed),
         "total_prompt_tokens": m.total_prompt_tokens.load(Ordering::Relaxed),
+        "total_cached_prompt_tokens": m.total_cached_prompt_tokens.load(Ordering::Relaxed),
         "total_completion_tokens": m.total_completion_tokens.load(Ordering::Relaxed),
         "avg_decode_tok_s": m.avg_decode_tok_s(),
         "avg_ttft_ms": m.avg_ttft_ms(),
         "ctx_size": state.ctx_size,
+        "kv_cache_tokens": state.kv_cache_tokens,
         "default_max_tokens": state.default_max_tokens,
         "max_queue": state.max_queue,
         "timeout_secs": state.timeout_secs,
@@ -324,6 +328,12 @@ struct Generation {
     prompt: String,
     images: Vec<GlimmerMediaItem>,
     limit: Option<usize>,
+    min_tokens: Option<usize>,
+    ignore_eos: bool,
+    preamble_bytes: usize,
+    is_multi_turn: bool,
+    thinking_active: bool,
+    explicit_thinking_budget: Option<usize>,
     sampling: SamplingParams,
     stops: Vec<String>,
     chat: bool,
@@ -570,14 +580,86 @@ fn compile_request_grammar(
     )))
 }
 
+fn detect_caller_preamble_bytes(
+    arch: ModelArch,
+    prompt: &str,
+    first_role: Option<ChatRole>,
+) -> usize {
+    match arch {
+        ModelArch::Glimmer => match first_role {
+            Some(ChatRole::System | ChatRole::Developer) => prompt
+                .find("Current date: ")
+                .and_then(|p| prompt[p..].find("\n\n").map(|q| p + q + 2))
+                .or_else(|| {
+                    prompt
+                        .find("<|start|>system<|message|>")
+                        .map(|p| p + "<|start|>system<|message|>".len())
+                })
+                .unwrap_or(0),
+            _ => prompt
+                .find("<|start|>user<|message|>")
+                .map(|p| p + "<|start|>user<|message|>".len())
+                .unwrap_or(0),
+        },
+        ModelArch::Qwen4 => match first_role {
+            Some(ChatRole::System | ChatRole::Developer) => prompt
+                .find("<|im_start|>system\n")
+                .map(|p| p + "<|im_start|>system\n".len())
+                .unwrap_or(0),
+            _ => prompt
+                .find("<|im_start|>user\n")
+                .map(|p| p + "<|im_start|>user\n".len())
+                .unwrap_or(0),
+        },
+        ModelArch::Gemma4 => match first_role {
+            Some(ChatRole::System | ChatRole::Developer) => prompt
+                .find("<|turn>system\n")
+                .map(|p| p + "<|turn>system\n".len())
+                .unwrap_or(0),
+            _ => prompt
+                .find("<|turn>user\n")
+                .map(|p| p + "<|turn>user\n".len())
+                .unwrap_or(0),
+        },
+        ModelArch::Inkling2 => prompt
+            .find("<|content_text|>")
+            .map(|p| p + "<|content_text|>".len())
+            .unwrap_or(0),
+    }
+}
+
 fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
-    let Generation { prompt, images, limit, sampling, stops, chat, lora, grammar } = request;
+    let Generation {
+        prompt,
+        images,
+        limit,
+        min_tokens,
+        ignore_eos,
+        preamble_bytes,
+        is_multi_turn,
+        thinking_active,
+        explicit_thinking_budget,
+        sampling,
+        stops,
+        chat,
+        lora,
+        grammar,
+    } = request;
     if state.greedy_only() && !sampling.is_greedy() {
         return Err(Problem::new(StatusCode::BAD_REQUEST, "unsupported_sampling",
             "Gemma batch mode uses greedy decoding. Set temperature to 0 and omit penalties, or restart with --parallel 1."));
     }
     if limit == Some(0) {
         return Err(Problem::field("max_tokens", "invalid_value", "max_tokens must be positive."));
+    }
+    if let (Some(min_t), Some(max_t)) = (min_tokens, limit) {
+        if min_t > max_t {
+            return Err(Problem::field(
+                "min_tokens",
+                "invalid_value",
+                "min_tokens cannot exceed max_tokens.",
+            ));
+        }
     }
     let (prompt_tokens, glimmer_images, _) =
         tokenize_prompt_with_glimmer_images(state, &prompt, images, None)?;
@@ -590,11 +672,100 @@ fn submit(state: &AppState, request: Generation) -> Result<Submitted, Problem> {
             format!("Prompt has {prompt_len} tokens. Leave space for a reply within --ctx-size={}.", state.ctx_size)));
     }
     let max_tokens = limit.unwrap_or(state.default_max_tokens).min(state.ctx_size - prompt_len);
+    let eff_min_tokens = if ignore_eos {
+        max_tokens
+    } else {
+        min_tokens.unwrap_or(0).min(max_tokens)
+    };
+    let preamble_toks = if preamble_bytes > 0
+        && preamble_bytes <= prompt.len()
+        && prompt.is_char_boundary(preamble_bytes)
+    {
+        state
+            .tokenizer
+            .encode(&prompt[..preamble_bytes], state.tokenizer.add_bos_token())
+            .map(|v| v.len())
+            .unwrap_or(0)
+    } else if state.tokenizer.add_bos_token() {
+        1
+    } else {
+        0
+    };
+    let min_prefix_reuse_tokens = if chat {
+        if is_multi_turn {
+            preamble_toks.saturating_add(2)
+        } else {
+            preamble_toks.saturating_add(32)
+        }
+    } else {
+        preamble_toks.saturating_add(8)
+    };
+
+    let no_think_reserve = std::env::var("LOOPY_NO_THINK_RESERVE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    let reserve = if !no_think_reserve && max_tokens >= 256 {
+        (max_tokens / 4).min(256)
+    } else {
+        0
+    };
+    let auto_cap = max_tokens.saturating_sub(reserve);
+    let thinking_budget = if !thinking_active {
+        None
+    } else if let Some(exp_b) = explicit_thinking_budget {
+        if exp_b == 0 {
+            None
+        } else if exp_b > max_tokens.saturating_sub(16) {
+            let cap = max_tokens.saturating_sub(reserve.max(16));
+            (cap > 0).then_some(cap)
+        } else {
+            Some(exp_b)
+        }
+    } else if reserve > 0 && auto_cap > 0 && auto_cap < max_tokens {
+        Some(auto_cap)
+    } else {
+        None
+    };
+
+    let (think_close_tokens, think_close_tag_id) = if thinking_budget.is_some() {
+        match state.arch {
+            ModelArch::Glimmer => (
+                state
+                    .tokenizer
+                    .encode("\n<|eom|><|start|>assistant to=user<|message|>", false)
+                    .unwrap_or_default(),
+                state.tokenizer.token_to_id("<|eom|>"),
+            ),
+            ModelArch::Gemma4 => (
+                state
+                    .tokenizer
+                    .encode("\n<channel|>\n", false)
+                    .unwrap_or_default(),
+                state.tokenizer.token_to_id("<channel|>"),
+            ),
+            _ => (
+                state
+                    .tokenizer
+                    .encode("\n</think>\n", false)
+                    .unwrap_or_default(),
+                state.tokenizer.token_to_id("</think>"),
+            ),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
     let (tx, rx) = unbounded_channel();
     dispatch_job(&state.backend, &state.metrics, InferenceJob {
         prompt_tokens,
         glimmer_images,
         max_tokens,
+        min_tokens: eff_min_tokens,
+        ignore_eos,
+        min_prefix_reuse_tokens,
+        thinking_budget,
+        think_close_tokens,
+        think_close_tag_id,
         sampling,
         stop_sequences: stops,
         preserve_special_tags: chat,
@@ -660,6 +831,8 @@ pub struct ChatTemplateKwargs {
     pub enable_thinking: Option<bool>,
     pub preserve_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<usize>,
+    pub budget_tokens: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -723,6 +896,8 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<Value>,
     pub max_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
+    pub min_tokens: Option<usize>,
+    pub ignore_eos: Option<bool>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
@@ -736,6 +911,8 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
     pub reasoning_effort: Option<String>,
     pub enable_thinking: Option<bool>,
+    pub thinking: Option<AnthropicThinkingConfig>,
+    pub thinking_budget: Option<usize>,
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     pub response_format: Option<ResponseFormat>,
     pub lora: Option<String>,
@@ -753,6 +930,8 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
     pub logprobs: Option<usize>,
     pub max_tokens: Option<usize>,
+    pub min_tokens: Option<usize>,
+    pub ignore_eos: Option<bool>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
@@ -1157,6 +1336,7 @@ fn resolve_reasoning_effort(
     state: &AppState,
     reasoning_effort: Option<&str>,
     enable_thinking: Option<bool>,
+    thinking: Option<&AnthropicThinkingConfig>,
     kwargs: Option<&ChatTemplateKwargs>,
 ) -> ReasoningEffort {
     if let Some(raw) = reasoning_effort.or_else(|| kwargs.and_then(|k| k.reasoning_effort.as_deref())) {
@@ -1164,11 +1344,38 @@ fn resolve_reasoning_effort(
             return eff;
         }
     }
+    if let Some(kind) = thinking.and_then(|t| t.kind.as_deref()) {
+        return if kind == "disabled" {
+            ReasoningEffort::Off
+        } else if state.default_reasoning_effort.is_enabled() {
+            state.default_reasoning_effort
+        } else {
+            ReasoningEffort::High
+        };
+    }
+    if thinking.and_then(|t| t.budget_tokens).is_some_and(|b| b == 0) {
+        return ReasoningEffort::Off;
+    }
     if let Some(flag) = enable_thinking.or_else(|| kwargs.and_then(|k| k.enable_thinking)) {
         return if flag {
-            ReasoningEffort::Low
+            if state.default_reasoning_effort.is_enabled() {
+                state.default_reasoning_effort
+            } else if state.arch == ModelArch::Glimmer {
+                ReasoningEffort::High
+            } else {
+                ReasoningEffort::Low
+            }
         } else {
             ReasoningEffort::Off
+        };
+    }
+    if thinking.and_then(|t| t.budget_tokens).is_some_and(|b| b > 0)
+        && !state.default_reasoning_effort.is_enabled()
+    {
+        return if state.arch == ModelArch::Glimmer {
+            ReasoningEffort::High
+        } else {
+            ReasoningEffort::Low
         };
     }
     state.default_reasoning_effort
@@ -1272,8 +1479,19 @@ pub async fn chat_completions(
         &state,
         req.reasoning_effort.as_deref(),
         req.enable_thinking,
+        req.thinking.as_ref(),
         req.chat_template_kwargs.as_ref(),
     );
+    let explicit_thinking_budget = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.budget_tokens)
+        .or(req.thinking_budget)
+        .or_else(|| {
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.thinking_budget.or(k.budget_tokens))
+        });
     let preserve_thinking = req
         .chat_template_kwargs
         .as_ref()
@@ -1327,16 +1545,34 @@ pub async fn chat_completions(
         .reasoning_effort
         .as_deref()
         .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.reasoning_effort.as_deref()));
-    let explicit_thinking = raw_effort_name.is_some()
-        || req.enable_thinking.is_some()
+    let explicit_disable_thinking = req.enable_thinking == Some(false)
         || req
             .chat_template_kwargs
             .as_ref()
             .and_then(|k| k.enable_thinking)
+            == Some(false)
+        || req
+            .thinking
+            .as_ref()
+            .and_then(|t| t.kind.as_deref())
+            == Some("disabled")
+        || explicit_thinking_budget == Some(0)
+        || raw_effort_name
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none"));
+    let explicit_thinking = raw_effort_name.is_some()
+        || req.enable_thinking.is_some()
+        || req.thinking.is_some()
+        || req.thinking_budget.is_some()
+        || req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.enable_thinking.map(|_| ()).or(k.thinking_budget.map(|_| ())))
             .is_some();
+    let glimmer_direct_content =
+        state.arch == ModelArch::Glimmer && explicit_disable_thinking && opts.tools.is_empty();
     let grammar_reasoning_active = match state.arch {
-        // Glimmer chat prompts end with `<|start|>assistant` and always open a `to=...<|message|>` recipient header.
-        ModelArch::Glimmer => true,
+        // Glimmer chat prompts end with `<|start|>assistant` and open `to=...<|message|>` unless pre-closed.
+        ModelArch::Glimmer => !glimmer_direct_content,
         _ => effort.is_enabled(),
     };
     let grammar = match compile_request_grammar(
@@ -1347,8 +1583,19 @@ pub async fn chat_completions(
         Ok(g) => g,
         Err(problem) => return api.error(problem),
     };
-    let prompt_text = if state.arch == ModelArch::Glimmer {
-        let strength = if opts.json_instruction.is_some() && !explicit_thinking {
+    let is_multi_turn = rich_messages
+        .iter()
+        .any(|m| matches!(m.role, ChatRole::Assistant | ChatRole::Model | ChatRole::Tool))
+        || rich_messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .count()
+            >= 2;
+    let first_role = rich_messages.first().map(|m| m.role);
+    let mut prompt_text = if state.arch == ModelArch::Glimmer {
+        let strength = if (opts.json_instruction.is_some() && !explicit_thinking)
+            || explicit_disable_thinking
+        {
             8
         } else {
             raw_effort_name
@@ -1372,10 +1619,25 @@ pub async fn chat_completions(
     } else {
         format_for_arch(state.arch, &rich_messages, &opts)
     };
+    if glimmer_direct_content {
+        prompt_text.push_str(" to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
+    }
+    let preamble_bytes = detect_caller_preamble_bytes(state.arch, &prompt_text, first_role);
+    let thinking_active = match state.arch {
+        ModelArch::Glimmer => !glimmer_direct_content && !explicit_disable_thinking,
+        ModelArch::Qwen4 | ModelArch::Gemma4 => effort.is_enabled(),
+        ModelArch::Inkling2 => false,
+    };
     let submitted = submit(&state, Generation {
         prompt: prompt_text,
         images: raw_images,
         limit: req.max_completion_tokens.or(req.max_tokens),
+        min_tokens: req.min_tokens,
+        ignore_eos: req.ignore_eos.unwrap_or(false),
+        preamble_bytes,
+        is_multi_turn,
+        thinking_active,
+        explicit_thinking_budget,
         sampling,
         stops,
         chat: true,
@@ -1397,7 +1659,11 @@ pub async fn chat_completions(
 
     let timeout = Duration::from_secs(state.timeout_secs);
     let parser = if state.arch == ModelArch::Glimmer {
-        AssistantOutputParser::new_glimmer(tool_schemas)
+        if glimmer_direct_content {
+            AssistantOutputParser::new_glimmer_direct_content(tool_schemas)
+        } else {
+            AssistantOutputParser::new_glimmer(tool_schemas)
+        }
     } else {
         AssistantOutputParser::new(initially_thinking, tool_schemas)
     };
@@ -1430,6 +1696,7 @@ async fn collect_openai_chat_json(
     let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallOut> = Vec::new();
     let prompt_tokens;
+    let cached_tokens;
     let completion_tokens;
     let finish_reason;
     let ttft_ms;
@@ -1464,6 +1731,7 @@ async fn collect_openai_chat_json(
             StreamEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
+                cached_tokens: cached_t,
                 completion_tokens: ct,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -1478,6 +1746,7 @@ async fn collect_openai_chat_json(
                 }
                 finish_reason = fr;
                 prompt_tokens = pt;
+                cached_tokens = cached_t;
                 completion_tokens = ct;
                 ttft_ms = t;
                 decode_tok_s = d;
@@ -1528,6 +1797,9 @@ async fn collect_openai_chat_json(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
         }
     });
 
@@ -1603,6 +1875,7 @@ fn stream_openai_chat_sse(
 
         let finish_reason;
         let prompt_tokens;
+        let cached_tokens;
         let completion_tokens;
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -1630,6 +1903,7 @@ fn stream_openai_chat_sse(
                 StreamEvent::Done {
                     finish_reason: fr,
                     prompt_tokens: pt,
+                    cached_tokens: cached_t,
                     completion_tokens: ct,
                     ttft_ms: _,
                     decode_tok_s: _,
@@ -1638,6 +1912,7 @@ fn stream_openai_chat_sse(
                     emit_events(parser.finish(), &mut tool_idx);
                     finish_reason = fr;
                     prompt_tokens = pt;
+                    cached_tokens = cached_t;
                     completion_tokens = ct;
                     break;
                 }
@@ -1680,6 +1955,9 @@ fn stream_openai_chat_sse(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    },
                 }
             }));
         }
@@ -1714,6 +1992,7 @@ fn stream_completions_sse(
         };
         let deadline = tokio::time::Instant::now() + timeout;
         let prompt_tokens;
+        let cached_tokens;
         let completion_tokens;
         let finish_reason;
 
@@ -1740,11 +2019,13 @@ fn stream_completions_sse(
                 StreamEvent::Done {
                     finish_reason: fr,
                     prompt_tokens: pt,
+                    cached_tokens: cached_t,
                     completion_tokens: ct,
                     ..
                 } => {
                     finish_reason = fr;
                     prompt_tokens = pt;
+                    cached_tokens = cached_t;
                     completion_tokens = ct;
                     break;
                 }
@@ -1775,6 +2056,9 @@ fn stream_completions_sse(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    },
                 }
             }));
         }
@@ -1860,6 +2144,12 @@ pub async fn completions(
         prompt: raw_prompt,
         images: Vec::new(),
         limit: req.max_tokens,
+        min_tokens: req.min_tokens,
+        ignore_eos: req.ignore_eos.unwrap_or(false),
+        preamble_bytes: 0,
+        is_multi_turn: false,
+        thinking_active: false,
+        explicit_thinking_budget: None,
         sampling,
         stops,
         chat: false,
@@ -1887,6 +2177,7 @@ pub async fn completions(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut text = String::new();
     let prompt_tokens;
+    let cached_tokens;
     let completion_tokens;
     let finish_reason;
     let ttft_ms;
@@ -1910,6 +2201,7 @@ pub async fn completions(
             StreamEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
+                cached_tokens: cached_t,
                 completion_tokens: ct,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -1917,6 +2209,7 @@ pub async fn completions(
             } => {
                 finish_reason = fr;
                 prompt_tokens = pt;
+                cached_tokens = cached_t;
                 completion_tokens = ct;
                 ttft_ms = t;
                 decode_tok_s = d;
@@ -1947,6 +2240,9 @@ pub async fn completions(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
         }
     });
     with_telemetry_headers((StatusCode::OK, Json(payload)).into_response(), ttft_ms, decode_tok_s)
@@ -2162,11 +2458,33 @@ pub async fn anthropic_messages(
         tool_choice_instruction,
         json_instruction: None,
     };
+    let is_multi_turn = rich_messages
+        .iter()
+        .any(|m| matches!(m.role, ChatRole::Assistant | ChatRole::Model | ChatRole::Tool))
+        || rich_messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .count()
+            >= 2;
+    let first_role = rich_messages.first().map(|m| m.role);
     let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
+    let preamble_bytes = detect_caller_preamble_bytes(state.arch, &prompt_text, first_role);
+    let explicit_budget = req.thinking.as_ref().and_then(|t| t.budget_tokens);
+    let thinking_active = match state.arch {
+        ModelArch::Glimmer => effort != ReasoningEffort::Off,
+        ModelArch::Qwen4 | ModelArch::Gemma4 => effort.is_enabled(),
+        ModelArch::Inkling2 => false,
+    };
     let submitted = submit(&state, Generation {
         prompt: prompt_text,
         images: Vec::new(),
         limit: req.max_tokens,
+        min_tokens: None,
+        ignore_eos: false,
+        preamble_bytes,
+        is_multi_turn,
+        thinking_active,
+        explicit_thinking_budget: explicit_budget,
         sampling,
         stops,
         chat: true,
@@ -2244,6 +2562,7 @@ async fn collect_anthropic_json(
             StreamEvent::Done {
                 finish_reason: fr,
                 prompt_tokens: pt,
+                cached_tokens: _,
                 completion_tokens: ct,
                 ttft_ms: t,
                 decode_tok_s: d,
@@ -2871,6 +3190,12 @@ pub async fn decide_endpoint(
         prompt_tokens,
         glimmer_images,
         max_tokens: cascade_max_tokens.max(1),
+        min_tokens: 0,
+        ignore_eos: false,
+        min_prefix_reuse_tokens: 0,
+        thinking_budget: None,
+        think_close_tokens: Vec::new(),
+        think_close_tag_id: None,
         sampling: SamplingParams::default(),
         stop_sequences: Vec::new(),
         preserve_special_tags: true,
@@ -3036,6 +3361,7 @@ mod tests {
         StreamEvent::Done {
             finish_reason: StopReason::Stop,
             prompt_tokens: 3,
+            cached_tokens: 0,
             completion_tokens: 2,
             ttft_ms: 1.0,
             decode_tok_s: 1.0,

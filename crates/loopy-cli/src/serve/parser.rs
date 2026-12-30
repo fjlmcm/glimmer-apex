@@ -164,6 +164,7 @@ pub struct AssistantOutputParser {
     glimmer_recipient: String,
     after_block_ws: bool,
     emitted_content_since_block: bool,
+    emitted_reasoning_since_block: bool,
     expect_optional_newline: bool,
 }
 
@@ -180,6 +181,7 @@ impl AssistantOutputParser {
             glimmer_recipient: String::new(),
             after_block_ws: !initially_thinking,
             emitted_content_since_block: false,
+            emitted_reasoning_since_block: false,
             expect_optional_newline: false,
         }
     }
@@ -193,6 +195,22 @@ impl AssistantOutputParser {
             glimmer_recipient: String::new(),
             after_block_ws: false,
             emitted_content_since_block: false,
+            emitted_reasoning_since_block: false,
+            expect_optional_newline: false,
+        }
+    }
+
+    /// Creates a streaming parser for Muse Glimmer when the prompt pre-closed `to=self` and
+    /// opened `to=user<|message|>` directly (`enable_thinking == false`).
+    pub fn new_glimmer_direct_content(tool_schemas: HashMap<String, Value>) -> Self {
+        Self {
+            mode: ParserMode::GlimmerContent,
+            buf: String::new(),
+            tool_schemas,
+            glimmer_recipient: String::new(),
+            after_block_ws: true,
+            emitted_content_since_block: false,
+            emitted_reasoning_since_block: false,
             expect_optional_newline: false,
         }
     }
@@ -214,7 +232,7 @@ impl AssistantOutputParser {
         let rem = std::mem::take(&mut self.buf);
         if !rem.is_empty() {
             match self.mode {
-                ParserMode::Thinking => push_reasoning(&mut events, &rem),
+                ParserMode::Thinking => self.emit_reasoning_text(&mut events, &rem),
                 ParserMode::Content => self.emit_content_text(&mut events, &rem),
                 ParserMode::ToolCall => {
                     if let Some(tc) = self.try_parse_tool_call(&rem) {
@@ -224,8 +242,8 @@ impl AssistantOutputParser {
                         self.emit_content_text(&mut events, &format!("<tool_call>{rem}"));
                     }
                 }
-                ParserMode::GlimmerThinking => push_reasoning(&mut events, &rem),
-                ParserMode::GlimmerContent => push_content(&mut events, &rem),
+                ParserMode::GlimmerThinking => self.emit_reasoning_text(&mut events, &rem),
+                ParserMode::GlimmerContent => self.emit_content_text(&mut events, &rem),
                 ParserMode::GlimmerToolCall => {
                     let parsed = self.try_parse_glimmer_tool_calls(&rem);
                     if !parsed.is_empty() {
@@ -271,7 +289,7 @@ impl AssistantOutputParser {
                     if let Some((pos, tag_len)) = find_earliest_tag(&self.buf, THINK_CLOSE_TAGS) {
                         if pos > 0 {
                             let head = self.buf[..pos].to_string();
-                            push_reasoning(events, &head);
+                            self.emit_reasoning_text(events, &head);
                         }
                         self.buf.drain(..pos + tag_len);
                         self.mode = ParserMode::Content;
@@ -284,7 +302,7 @@ impl AssistantOutputParser {
                     if safe_end > 0 {
                         let emit = self.buf[..safe_end].to_string();
                         self.buf.drain(..safe_end);
-                        push_reasoning(events, &emit);
+                        self.emit_reasoning_text(events, &emit);
                     }
                     break;
                 }
@@ -292,7 +310,7 @@ impl AssistantOutputParser {
                 ParserMode::Content => {
                     const CONTENT_TAGS: &[(&str, ParserMode, bool)] = &[
                         ("<tool_call>", ParserMode::ToolCall, false),
-                        ("<think>", ParserMode::Thinking, false),
+                        ("<think>", ParserMode::Thinking, true),
                         ("<|channel>thought", ParserMode::Thinking, true),
                     ];
                     let tag_names: Vec<&str> = CONTENT_TAGS.iter().map(|t| t.0).collect();
@@ -308,6 +326,9 @@ impl AssistantOutputParser {
                             .copied()
                             .unwrap();
                         self.buf.drain(..pos + tag_len);
+                        if next_mode == ParserMode::Thinking {
+                            self.emitted_reasoning_since_block = false;
+                        }
                         self.mode = next_mode;
                         self.expect_optional_newline = strip_nl;
                         continue;
@@ -354,8 +375,11 @@ impl AssistantOutputParser {
                             .unwrap_or("user")
                             .to_string();
                         let next_mode = if recipient == "self" {
+                            self.emitted_reasoning_since_block = false;
                             ParserMode::GlimmerThinking
                         } else if recipient == "user" || recipient == "commentary" {
+                            self.after_block_ws = true;
+                            self.emitted_content_since_block = false;
                             ParserMode::GlimmerContent
                         } else {
                             self.glimmer_recipient = recipient;
@@ -404,9 +428,9 @@ impl AssistantOutputParser {
                         if pos > 0 {
                             let head = self.buf[..pos].to_string();
                             if is_think {
-                                push_reasoning(events, &head);
+                                self.emit_reasoning_text(events, &head);
                             } else {
-                                push_content(events, &head);
+                                self.emit_content_text(events, &head);
                             }
                         }
                         let matched = &self.buf[pos..pos + tag_len];
@@ -425,9 +449,9 @@ impl AssistantOutputParser {
                         let emit = self.buf[..safe_end].to_string();
                         self.buf.drain(..safe_end);
                         if is_think {
-                            push_reasoning(events, &emit);
+                            self.emit_reasoning_text(events, &emit);
                         } else {
-                            push_content(events, &emit);
+                            self.emit_content_text(events, &emit);
                         }
                     }
                     break;
@@ -458,6 +482,20 @@ impl AssistantOutputParser {
                 }
             }
         }
+    }
+
+    fn emit_reasoning_text(&mut self, events: &mut Vec<ParsedEvent>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.emitted_reasoning_since_block {
+            if let Some(non_ws_idx) = text.find(|c: char| !c.is_whitespace()) {
+                self.emitted_reasoning_since_block = true;
+                push_reasoning(events, &text[non_ws_idx..]);
+            }
+            return;
+        }
+        push_reasoning(events, text);
     }
 
     fn emit_content_text(&mut self, events: &mut Vec<ParsedEvent>, text: &str) {
@@ -1005,5 +1043,40 @@ mod tests {
         }
         assert_eq!(reasoning, "Step 1: analyze.\nStep 2: solve.");
         assert_eq!(content, "Final answer: 42.");
+    }
+
+    #[test]
+    fn ttft_and_ttfa_hygiene_strips_leading_whitespace_on_reasoning_and_content() {
+        // 1. Qwen4 `<think>` -> `</think>`: leading whitespace chunks must not fire early TTFT or TTFA.
+        let mut q = AssistantOutputParser::new(true, HashMap::new());
+        assert!(q.push("\n").is_empty());
+        assert!(q.push("   \n\t").is_empty());
+        let r1 = q.push("  First thought");
+        assert_eq!(r1, vec![ParsedEvent::ReasoningDelta("First thought".into())]);
+        assert!(q.push("</think>").is_empty());
+        assert!(q.push("\n\n  ").is_empty());
+        let c1 = q.push(" Answer 42");
+        assert_eq!(c1, vec![ParsedEvent::ContentDelta("Answer 42".into())]);
+        assert!(q.finish().is_empty());
+
+        // 2. Muse Glimmer `to=self` -> `to=user`: leading whitespace chunks inside recipient blocks
+        //    must not fire early TTFT or TTFA.
+        let mut g = AssistantOutputParser::new_glimmer(HashMap::new());
+        assert!(g.push(" to=self<|message|>").is_empty());
+        assert!(g.push("\n\n  ").is_empty());
+        let gr = g.push(" Plan A");
+        assert_eq!(gr, vec![ParsedEvent::ReasoningDelta("Plan A".into())]);
+        assert!(g.push("<|eom|><|start|>assistant to=user<|message|>").is_empty());
+        assert!(g.push("\n  \t").is_empty());
+        let gc = g.push("  Result B<|eot|>");
+        assert_eq!(gc, vec![ParsedEvent::ContentDelta("Result B".into())]);
+        assert!(g.finish().is_empty());
+
+        // 3. Muse Glimmer direct content mode (`enable_thinking == false`).
+        let mut gd = AssistantOutputParser::new_glimmer_direct_content(HashMap::new());
+        assert!(gd.push("\n  ").is_empty());
+        let gdc = gd.push("Direct 7<|eot|>");
+        assert_eq!(gdc, vec![ParsedEvent::ContentDelta("Direct 7".into())]);
+        assert!(gd.finish().is_empty());
     }
 }
