@@ -160,7 +160,10 @@ fn main() {
     ];
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
     let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
-    let glimmer_no_fmad = env::var("LOOPY_GLIMMER_NO_FMAD").is_ok_and(|v| v.trim() == "1");
+    // `glimmer_fast.cu` (all production fast prefill/decode/batch/NVFP4/G256 kernels) always
+    // compiles WITH FMA (`no_fmad = false`). `glimmer.cu` holds the reference & non-fast-prefill
+    // kernels that require `--fmad=false` for IEEE-754 bit-exactness across pass window sizes.
+    let glimmer_no_fmad = env::var("LOOPY_GLIMMER_NO_FMAD").map_or(true, |v| v.trim() != "0");
     let nvcc_threads_env = env::var("LOOPY_NVCC_THREADS")
         .ok()
         .map(|v| v.trim().to_string())
