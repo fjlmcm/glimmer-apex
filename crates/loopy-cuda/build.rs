@@ -120,6 +120,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_SKIP_NVCC");
+    println!("cargo:rerun-if-env-changed=LOOPY_GLIMMER_NO_FMAD");
 
     if env::var("CARGO_FEATURE_CUDA").is_err()
         || env::var("LOOPY_CUDA_SKIP_NVCC").is_ok_and(|v| v.trim() == "1")
@@ -159,13 +160,14 @@ fn main() {
     ];
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
     let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
+    let glimmer_no_fmad = env::var("LOOPY_GLIMMER_NO_FMAD").is_ok_and(|v| v.trim() == "1");
     let nvcc_threads_env = env::var("LOOPY_NVCC_THREADS")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
 
     let flags_sig = format!(
-        "gencodes={};ink2_fmad={ink2_fmad};ink2_trig_rt={ink2_trig_rt}",
+        "gencodes={};ink2_fmad={ink2_fmad};ink2_trig_rt={ink2_trig_rt};glimmer_no_fmad={glimmer_no_fmad}",
         gencodes.join(",")
     );
     let flags_stamp = out_dir.join(".nvcc_flags.stamp");
@@ -253,7 +255,8 @@ fn main() {
                             cmd.arg(g);
                         }
                         let no_fmad = match *file {
-                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" | "glimmer.cu" => true,
+                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" => true,
+                            "glimmer.cu" => glimmer_no_fmad,
                             "inkling2.cu" => !ink2_fmad,
                             _ => false,
                         };

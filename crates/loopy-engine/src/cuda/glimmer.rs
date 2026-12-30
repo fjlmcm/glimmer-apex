@@ -1440,6 +1440,23 @@ impl CudaGlimmerEngine {
         if !all_swa && !no_swa {
             return Err(EngineError::Unsupported("drafter with mixed sliding-window and global layers".into()));
         }
+        // On Blackwell `sm_120` with native `NVFP4` drafter weights, automatically unlock 8-bit/NVFP4
+        // drafter activations (`act16 = 0 -> f->use_nvfp4 = true`) unless `LOOPY_GLIMMER_DRAFT_ACT`
+        // explicitly requested `int16`, keeping `Int16` fallback for non-Blackwell (`sm_80..sm_90`).
+        let has_nvfp4_drafter = gguf
+            .tensor("fc.weight")
+            .is_some_and(|t| t.ggml_type == GgmlType::NVFP4);
+        let sm120_dev = loopy_cuda::CudaDevice::new(0)
+            .ok()
+            .is_some_and(|dev| dev.info().major == 12);
+        if self.opts.nvfp4 > 0
+            && sm120_dev
+            && has_nvfp4_drafter
+            && self.opts.drafter_act == GlimmerActQuant::Int16
+            && std::env::var("LOOPY_GLIMMER_DRAFT_ACT").is_err()
+        {
+            self.opts.drafter_act = GlimmerActQuant::Int8;
+        }
         let desc = GlmDflDesc {
             n_layers: cfg.n_layers as u32,
             d: d as u32,
@@ -1823,11 +1840,16 @@ impl CudaGlimmerEngine {
             0
         };
         for (i, chunk) in tokens.chunks(self.opts.max_tok).enumerate() {
-            let head = if i + 1 == n_chunks { GlmHead::Last } else { GlmHead::None };
+            let is_last = i + 1 == n_chunks;
+            let head = if is_last { GlmHead::Last } else { GlmHead::None };
+            let next_pos = self.tokens.len() + chunk.len();
+            let skip_dfl = dfl_needed_from > 0 && next_pos <= dfl_needed_from && !is_last;
+            if skip_dfl {
+                self.ctx.set_skip_taps(true)?;
+            }
             self.pass(chunk, head)?;
-            let cur_pos = self.tokens.len();
             if let Some(d) = &mut self.drafter {
-                if dfl_needed_from > 0 && cur_pos <= dfl_needed_from && i + 1 < n_chunks {
+                if skip_dfl {
                     d.dfl.advance_slot(0, chunk.len() as u32)?;
                 } else {
                     d.dfl.inject(chunk.len() as u32)?;
@@ -2311,13 +2333,40 @@ impl CudaGlimmerEngine {
         self.check_room(suffix.len())?;
         let d = self.config.hidden_size;
         let n_chunks = suffix.len().div_ceil(self.opts.max_tok);
+        let final_pos = self.tokens.len() + suffix.len();
+        let dfl_win = self
+            .drafter
+            .as_ref()
+            .map_or(0usize, |dr| dr.dfl.desc().window as usize);
+        let dfl_needed_from = if dfl_win > 0 && self.opts.paged_swa {
+            let first_img = images
+                .iter()
+                .map(|s| s.token_offset)
+                .min()
+                .unwrap_or(usize::MAX);
+            let valid_text = final_pos.min(first_img);
+            let snap_end = if self.opts.radix_cache && valid_text >= GLM_PAGE_TOKENS {
+                (valid_text / GLM_PAGE_TOKENS) * GLM_PAGE_TOKENS
+            } else {
+                final_pos
+            };
+            snap_end.saturating_sub(dfl_win).min(final_pos.saturating_sub(dfl_win))
+        } else {
+            0
+        };
         let mut cursor = base_offset;
         for (i, chunk) in suffix.chunks(self.opts.max_tok).enumerate() {
-            let head = if i + 1 == n_chunks {
+            let is_last = i + 1 == n_chunks;
+            let head = if is_last {
                 GlmHead::Last
             } else {
                 GlmHead::None
             };
+            let next_pos = self.tokens.len() + chunk.len();
+            let skip_dfl = dfl_needed_from > 0 && next_pos <= dfl_needed_from && !is_last;
+            if skip_dfl {
+                self.ctx.set_skip_taps(true)?;
+            }
             let has_ovr = Self::build_chunk_override(
                 d,
                 cursor,
@@ -2335,7 +2384,11 @@ impl CudaGlimmerEngine {
                 .forward_slot(0, chunk, ovr, head, &mut self.out_tok, &mut self.out_val)?;
             self.tokens.extend_from_slice(chunk);
             if let Some(dfl) = &mut self.drafter {
-                dfl.dfl.inject(chunk.len() as u32)?;
+                if skip_dfl {
+                    dfl.dfl.advance_slot(0, chunk.len() as u32)?;
+                } else {
+                    dfl.dfl.inject(chunk.len() as u32)?;
+                }
             }
             cursor += chunk.len();
         }
@@ -3358,16 +3411,7 @@ impl CudaGlimmerEngine {
         } else {
             None
         };
-        self.ctx.forward_slot_sampled(
-            slot,
-            chunk,
-            ovr,
-            head,
-            if is_last { sample_last } else { None },
-            &mut self.out_tok,
-            &mut self.out_val,
-        )?;
-        if let Some(dfl) = &mut self.drafter {
+        let skip_dfl_slot = if let Some(dfl) = &self.drafter {
             if slot < dfl.dfl.max_slots().unwrap_or(0) {
                 let dfl_win = dfl.dfl.desc().window as usize;
                 let needed_from = if dfl_win > 0 && self.opts.paged_swa {
@@ -3380,7 +3424,28 @@ impl CudaGlimmerEngine {
                 } else {
                     0
                 };
-                if needed_from > 0 && end <= needed_from && !is_last {
+                needed_from > 0 && end <= needed_from && !is_last
+            } else {
+                !is_last
+            }
+        } else {
+            false
+        };
+        if skip_dfl_slot {
+            self.ctx.set_skip_taps(true)?;
+        }
+        self.ctx.forward_slot_sampled(
+            slot,
+            chunk,
+            ovr,
+            head,
+            if is_last { sample_last } else { None },
+            &mut self.out_tok,
+            &mut self.out_val,
+        )?;
+        if let Some(dfl) = &mut self.drafter {
+            if slot < dfl.dfl.max_slots().unwrap_or(0) {
+                if skip_dfl_slot {
                     let _ = dfl.dfl.advance_slot(slot, chunk.len() as u32);
                 } else {
                     let _ = dfl.dfl.inject_slot(slot, 0, chunk.len() as u32);

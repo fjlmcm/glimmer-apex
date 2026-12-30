@@ -3,6 +3,7 @@
 
 #include "common.cuh"
 #include "glimmer_api.h"
+#include "glimmer_driver.cuh"
 
 #include <stdint.h>
 
@@ -56,6 +57,20 @@ struct GlmStep {
 __device__ __forceinline__ float glm_sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
+
+// Inline-asm pointer barrier preventing ptxas from hoisting dependent activation address loads above griddepcontrol.wait.
+template <typename T>
+__device__ __forceinline__ const T* glm_pdl_barrier(const T* ptr) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("" : "+l"(ptr));
+#endif
+    return ptr;
+}
+
+// Bandwidth-bound GEMM/GEMV PDL discipline: wait after static weight prefetch (never trigger at entry!),
+// and trigger dependents only at epilogue once weight streaming is complete.
+#define GLM_PDL_GEMM_WAIT() do { loopy_pdl_wait(); } while (0)
+#define GLM_PDL_GEMM_EPILOGUE() do { loopy_pdl_trigger(); } while (0)
 
 __device__ __forceinline__ float glm_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) {
@@ -278,6 +293,7 @@ struct GlmNvfp4QuantArgs {
 
 struct GlmNvfp4GemmArgs {
     const uint8_t* tiles;  // G256 weight tiles or native GLM_NVFP4_TILE_BYTES (2368 B) tiles
+    const GlmCuTensorMap* host_tma_map; // optional host 128-byte TMA descriptor passed via __grid_constant__
     const uint2* q1;
     const uint2* q2;
     const uint32_t* sf1;
@@ -337,6 +353,7 @@ struct GlmFastTreeAttnArgs {
 
 // Register-direct fused per-token vector ops + Blackwell sm_120a NVFP4 quantizer (glimmer_fast.cu).
 struct GlmFastVecNvfp4Args {
+    const GlmStep* st;     // optional step pointer to clamp tap_out_bf16 writes to t < st->n_tok
     const float* res;
     const float* raw;
     const float* post_gamma;
@@ -345,7 +362,7 @@ struct GlmFastVecNvfp4Args {
     const float* conv_dyn;
     const float* conv_base;
     float* x_out;
-    float* tap_out;
+    uint16_t* tap_out_bf16;
     float* h_out;
     uint2* q1;
     uint2* q2;
@@ -375,13 +392,16 @@ struct GlmFastVecNvfp4Args {
 // Fused paired Gate+Up Blackwell sm_120a mxf4nvf4 GEMM + inline register SwiGLU (glimmer_fast.cu).
 struct GlmNvfp4SwigluArgs {
     const uint8_t* gu_tiles; // [2 * n_ff_rt][n_groups] tiles (first half Gate, second half Up)
+    const GlmCuTensorMap* host_tma_map; // optional host TMA descriptor passed via __grid_constant__
     const uint2* q1;
     const uint2* q2;
     const uint32_t* sf1;
     const uint32_t* sf2;
     const float* gscale;
     const float* usum;
-    float* out;              // [n_tok][ff_dim]
+    float* out;              // [n_tok][ff_dim] FP32 fallback (when out_bf16 == nullptr)
+    uint16_t* out_bf16;      // [n_tok][ff_dim] L2-resident BF16 output (eliminates y_gu GDDR7 spill)
+    uint32_t* amax_u32;      // [n_tok] IEEE-754 float abs bits accumulated via atomicMax
     uint32_t n_ff_rt;        // ff_dim / 16
     uint32_t n_groups;       // d / 256
     uint32_t group_stride;
@@ -392,6 +412,22 @@ struct GlmNvfp4SwigluArgs {
     uint32_t native_nvfp4;
 };
 
+// BF16 -> NVFP4 activation quantizer arguments (for pre-reduced SwiGLU BF16 or BF16 DFlash-2 taps).
+struct GlmNvfp4QuantBf16Args {
+    const uint16_t* h_bf16; // [n_tok][k]
+    uint32_t* amax_u32;     // optional pre-computed row max bits (read & reset to 0 when non-null)
+    uint2* q1;
+    uint2* q2;
+    uint32_t* sf1;
+    uint32_t* sf2;
+    float* gscale;
+    float* usum;
+    uint32_t k;
+    uint32_t n_groups;
+    uint32_t group_stride;
+    uint32_t two_term;
+};
+
 bool glm_fast_sm120a_available();
 cudaError_t glm_fast_init_kernels();
 cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const GlmFastPrefillAttnArgs& a);
@@ -399,6 +435,7 @@ cudaError_t glm_launch_fast_tree_attn(cudaStream_t stream, bool pdl, const GlmFa
 cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
 cudaError_t glm_launch_nvfp4_quant(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
 cudaError_t glm_launch_fast_quant_only_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);
+cudaError_t glm_launch_quant_bf16_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantBf16Args& a);
 cudaError_t glm_launch_fast_vec_nvfp4(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmFastVecNvfp4Args& a);
 cudaError_t glm_launch_nvfp4_gemm(cudaStream_t stream, bool pdl, const GlmNvfp4GemmArgs& a);
 cudaError_t glm_launch_nvfp4_swiglu(cudaStream_t stream, bool pdl, const GlmNvfp4SwigluArgs& a);

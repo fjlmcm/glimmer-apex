@@ -168,6 +168,43 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t v) {
     return __uint_as_float(static_cast<uint32_t>(v) << 16);
 }
 
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0x7FC0u;
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__host__ __device__ __forceinline__ float host_bf16_to_f32(uint16_t v) {
+    const uint32_t bits = static_cast<uint32_t>(v) << 16;
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+__device__ __forceinline__ void st8_bf16(uint16_t* p, const float v[8]) {
+    uint4 out;
+    out.x = static_cast<uint32_t>(f32_to_bf16_rn(v[0])) | (static_cast<uint32_t>(f32_to_bf16_rn(v[1])) << 16);
+    out.y = static_cast<uint32_t>(f32_to_bf16_rn(v[2])) | (static_cast<uint32_t>(f32_to_bf16_rn(v[3])) << 16);
+    out.z = static_cast<uint32_t>(f32_to_bf16_rn(v[4])) | (static_cast<uint32_t>(f32_to_bf16_rn(v[5])) << 16);
+    out.w = static_cast<uint32_t>(f32_to_bf16_rn(v[6])) | (static_cast<uint32_t>(f32_to_bf16_rn(v[7])) << 16);
+    *reinterpret_cast<uint4*>(p) = out;
+}
+
+__device__ __forceinline__ void ld8_bf16_act(const uint16_t* p, float o[8]) {
+    const uint4 u = loopy_ld_act(reinterpret_cast<const uint4*>(p));
+    o[0] = bf16_to_f32(static_cast<uint16_t>(u.x & 0xFFFFu));
+    o[1] = bf16_to_f32(static_cast<uint16_t>(u.x >> 16));
+    o[2] = bf16_to_f32(static_cast<uint16_t>(u.y & 0xFFFFu));
+    o[3] = bf16_to_f32(static_cast<uint16_t>(u.y >> 16));
+    o[4] = bf16_to_f32(static_cast<uint16_t>(u.z & 0xFFFFu));
+    o[5] = bf16_to_f32(static_cast<uint16_t>(u.z >> 16));
+    o[6] = bf16_to_f32(static_cast<uint16_t>(u.w & 0xFFFFu));
+    o[7] = bf16_to_f32(static_cast<uint16_t>(u.w >> 16));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Embedding
 // ---------------------------------------------------------------------------------------------
@@ -290,6 +327,7 @@ __global__ void __launch_bounds__(256) glm_embed_override_kernel(EmbedOverrideAr
 //   h_out <- h
 //   codes, scale, gsum <- activation quantization of h (int8, or int16 as two planes)
 struct VecArgs {
+    const GlmStep* st;        // optional step state to clamp tap writes on padded tail prefill
     const float* res;         // [n_tok][k] or null
     const float* raw;         // [raw_seg][..][raw_stride] or null
     const float* post_gamma;  // [k] or null
@@ -299,6 +337,7 @@ struct VecArgs {
     const float* conv_base;   // [2][conv_kernel][k]
     float* x_out;             // [n_tok][k] or null
     float* tap_out;           // [n_tok][tap_stride], already offset to the tap slot, or null
+    uint16_t* tap_out_bf16;   // [n_tok][tap_stride] BF16 tap output, or null
     float* h_out;             // [n_tok][k] or null
     int8_t* codes;            // [n_tok][code_stride] or null (no quantization)
     int8_t* codes_hi;         // high plane, int16 mode
@@ -384,6 +423,7 @@ __global__ void __launch_bounds__(kVThreads) glm_vec_kernel(VecArgs a) {
 
     // The value v.
     const bool has_cvec = a.cvec != nullptr && a.cvec_scale != 0.0f;
+    const bool tap_valid = (a.st == nullptr || t < loopy_ld_act(&a.st->n_tok));
     float cvec_dot = 0.0f;
     float ss = 0.0f;
     for (uint32_t g = warp; g < n_groups; g += kVWarps) {
@@ -441,8 +481,11 @@ __global__ void __launch_bounds__(kVThreads) glm_vec_kernel(VecArgs a) {
             if (a.x_out != nullptr) {
                 st8(a.x_out + static_cast<uint64_t>(t) * a.k + e0, v);
             }
-            if (a.tap_out != nullptr) {
+            if (tap_valid && a.tap_out != nullptr) {
                 st8(a.tap_out + static_cast<uint64_t>(t) * a.tap_stride + e0, v);
+            }
+            if (tap_valid && a.tap_out_bf16 != nullptr) {
+                st8_bf16(a.tap_out_bf16 + static_cast<uint64_t>(t) * a.tap_stride + e0, v);
             }
         }
     }
@@ -462,8 +505,11 @@ __global__ void __launch_bounds__(kVThreads) glm_vec_kernel(VecArgs a) {
             if (a.x_out != nullptr) {
                 st8(a.x_out + static_cast<uint64_t>(t) * a.k + e0, v);
             }
-            if (a.tap_out != nullptr) {
+            if (tap_valid && a.tap_out != nullptr) {
                 st8(a.tap_out + static_cast<uint64_t>(t) * a.tap_stride + e0, v);
+            }
+            if (tap_valid && a.tap_out_bf16 != nullptr) {
+                st8_bf16(a.tap_out_bf16 + static_cast<uint64_t>(t) * a.tap_stride + e0, v);
             }
         }
     }
@@ -548,6 +594,101 @@ __global__ void __launch_bounds__(kVThreads) glm_vec_kernel(VecArgs a) {
         gs = gs64 + __shfl_xor_sync(0xFFFFFFFFu, gs64, 8);
         gs += __shfl_xor_sync(0xFFFFFFFFu, gs, 16);
         if (lane == 0) {
+            a.gsum[static_cast<uint64_t>(t) * a.gsum_stride + g] = gs;
+        }
+    }
+}
+
+// Zero-`f->wide` streaming INT8/INT16 tap quantizer for non-NVFP4 DFlash-2 context injection:
+// reads `taps_bf16` (or `taps_f32`) directly across `fc_in = n_taps * d` (`33,280` dims) with
+// 32 floats of static SMEM, eliminating the 68.2 MB `f->wide` global staging buffer!
+struct TapQuantIntArgs {
+    const uint16_t* taps_bf16;
+    const float* taps_f32;
+    int8_t* codes;
+    int8_t* codes_hi;
+    float* scale;
+    int32_t* gsum;
+    int32_t* gsum64;
+    uint32_t k;
+    uint32_t act16;
+    uint32_t code_stride;
+    uint32_t gsum_stride;
+};
+
+__global__ void __launch_bounds__(kVThreads) glm_quant_taps_int_kernel(TapQuantIntArgs a) {
+    __shared__ float red[kVWarps];
+    LOOPY_PDL_ENTRY();
+    const uint32_t t = blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t n_groups = a.k / 256u;
+
+    float amax = 0.0f;
+    for (uint32_t g = warp; g < n_groups; g += kVWarps) {
+        const uint32_t e0 = g * 256u + lane * 8u;
+        float v[8];
+        if (a.taps_bf16 != nullptr) {
+            ld8_bf16_act(a.taps_bf16 + static_cast<uint64_t>(t) * a.k + e0, v);
+        } else {
+            ld8_act(a.taps_f32 + static_cast<uint64_t>(t) * a.k + e0, v);
+        }
+        for (uint32_t j = 0; j < 8u; ++j) {
+            amax = fmaxf(amax, fabsf(v[j]));
+        }
+    }
+    amax = block_max(amax, red, kVWarps);
+    const float lim = a.act16 != 0u ? 32639.0f : 127.0f;
+    float scale = fmaxf(amax / lim, 5.9604645e-8f);
+    if (a.act16 == 0u) {
+        scale = __half2float(__float2half_rn(scale));
+        if (isinf(scale)) {
+            scale = 65504.0f;
+        }
+    }
+    if (threadIdx.x == 0u) {
+        a.scale[t] = scale;
+    }
+    const int32_t ilim = static_cast<int32_t>(lim);
+    const float inv_scale = 1.0f / scale;
+    for (uint32_t g = warp; g < n_groups; g += kVWarps) {
+        const uint32_t e0 = g * 256u + lane * 8u;
+        float v[8];
+        if (a.taps_bf16 != nullptr) {
+            ld8_bf16_act(a.taps_bf16 + static_cast<uint64_t>(t) * a.k + e0, v);
+        } else {
+            ld8_act(a.taps_f32 + static_cast<uint64_t>(t) * a.k + e0, v);
+        }
+        unsigned long long lo = 0ull;
+        unsigned long long hi = 0ull;
+        int32_t gs = 0;
+        for (uint32_t j = 0; j < 8u; ++j) {
+            int32_t c = __float2int_rn(v[j] * inv_scale);
+            c = max(-ilim, min(ilim, c));
+            gs += c;
+            const int32_t l = static_cast<int32_t>(static_cast<int8_t>(c & 0xFF));
+            lo |= static_cast<unsigned long long>(static_cast<uint8_t>(l)) << (8u * j);
+            hi |= static_cast<unsigned long long>(static_cast<uint8_t>((c - l) >> 8)) << (8u * j);
+        }
+        const uint32_t q = lane & 3u;
+        const uint64_t at = static_cast<uint64_t>(t) * a.code_stride + g * 256u
+            + (q & 1u) * 128u + (lane >> 2) * 8u + (q >> 1) * 4u;
+        *reinterpret_cast<uint32_t*>(a.codes + at) = static_cast<uint32_t>(lo);
+        *reinterpret_cast<uint32_t*>(a.codes + at + 64u) = static_cast<uint32_t>(lo >> 32);
+        if (a.act16 != 0u) {
+            *reinterpret_cast<uint32_t*>(a.codes_hi + at) = static_cast<uint32_t>(hi);
+            *reinterpret_cast<uint32_t*>(a.codes_hi + at + 64u) = static_cast<uint32_t>(hi >> 32);
+        }
+        int32_t gs64 = gs;
+        gs64 += __shfl_xor_sync(0xFFFFFFFFu, gs64, 1);
+        gs64 += __shfl_xor_sync(0xFFFFFFFFu, gs64, 2);
+        gs64 += __shfl_xor_sync(0xFFFFFFFFu, gs64, 4);
+        if (a.gsum64 != nullptr && (lane & 7u) == 0u) {
+            a.gsum64[(static_cast<uint64_t>(t) * a.gsum_stride + g) * 4u + (lane >> 3)] = gs64;
+        }
+        gs = gs64 + __shfl_xor_sync(0xFFFFFFFFu, gs64, 8);
+        gs += __shfl_xor_sync(0xFFFFFFFFu, gs, 16);
+        if (lane == 0u) {
             a.gsum[static_cast<uint64_t>(t) * a.gsum_stride + g] = gs;
         }
     }
@@ -678,8 +819,9 @@ __global__ void __launch_bounds__(256) glm_gemm_kernel(GemmArgs a) {
             gt1 = __ldg(reinterpret_cast<const float4*>(tp + kTile + 2048u + grp * 16u));
         }
     }
-    LOOPY_PDL_ENTRY();
+    GLM_PDL_GEMM_WAIT();
     if (!live) {
+        GLM_PDL_GEMM_EPILOGUE();
         return;
     }
 
@@ -785,6 +927,7 @@ __global__ void __launch_bounds__(256) glm_gemm_kernel(GemmArgs a) {
         tp += kTile;
     }
 
+    GLM_PDL_GEMM_EPILOGUE();
     float* out = a.out + seg * a.out_seg_stride;
     for (int tg = 0; tg < NTG; ++tg) {
         for (int i = 0; i < 4; ++i) {
@@ -843,8 +986,9 @@ __global__ void __launch_bounds__(256) glm_gemm_g64_kernel(GemmArgs a) {
     if (live) {
         load_tile(tp, w, wh1, gm01, gm23);
     }
-    LOOPY_PDL_ENTRY();
+    GLM_PDL_GEMM_WAIT();
     if (!live) {
+        GLM_PDL_GEMM_EPILOGUE();
         return;
     }
 
@@ -957,6 +1101,7 @@ __global__ void __launch_bounds__(256) glm_gemm_g64_kernel(GemmArgs a) {
         tp += kTileB;
     }
 
+    GLM_PDL_GEMM_EPILOGUE();
     float* out = a.out + seg * a.out_seg_stride;
     constexpr float kInv64 = 1.0f / 64.0f;
     for (int tg = 0; tg < NTG; ++tg) {
@@ -1004,8 +1149,9 @@ __global__ void __launch_bounds__(256) glm_gemm_nvfp4_s8_kernel(GemmArgs a) {
         sfa_r8 = __ldg(reinterpret_cast<const uint4*>(tp + 2048u) + grp * 2u + 1u);
         w_gs = __ldg(reinterpret_cast<const float2*>(tp + 2304u) + grp);
     }
-    LOOPY_PDL_ENTRY();
+    GLM_PDL_GEMM_WAIT();
     if (!live) {
+        GLM_PDL_GEMM_EPILOGUE();
         return;
     }
 
@@ -1099,6 +1245,7 @@ __global__ void __launch_bounds__(256) glm_gemm_nvfp4_s8_kernel(GemmArgs a) {
         tp += kTileNv;
     }
 
+    GLM_PDL_GEMM_EPILOGUE();
     float* out = a.out + seg * a.out_seg_stride;
     for (int tg = 0; tg < NTG; ++tg) {
         for (int i = 0; i < 4; ++i) {
@@ -1167,8 +1314,9 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_tiled_kernel(GemmArgs a) {
         }
         gn = __ldg(reinterpret_cast<const float4*>(tp + 2048u + grp * 16u));
     }
-    LOOPY_PDL_ENTRY();
+    GLM_PDL_GEMM_WAIT();
     if (g0 >= g1) {
+        GLM_PDL_GEMM_EPILOGUE();
         return;
     }
 
@@ -1178,7 +1326,9 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_tiled_kernel(GemmArgs a) {
     const uint32_t ch = threadIdx.x & 15u;
     const uint32_t tl0 = threadIdx.x >> 4;
     const uint32_t dst0 = (tl0 >> 3) * 2048u + (tl0 & 7u) * 64u + ((ch & 3u) * 32u + (ch >> 2)) * 16u;
-    const int8_t* src0 = a.codes + static_cast<uint64_t>(tok0 + tl0) * a.code_stride + ch * 16u;
+    const int8_t* codes_base = glm_pdl_barrier(a.codes);
+    const int32_t* gsum_base = glm_pdl_barrier(a.gsum);
+    const int8_t* src0 = codes_base + static_cast<uint64_t>(tok0 + tl0) * a.code_stride + ch * 16u;
     const uint64_t src_step = static_cast<uint64_t>(a.code_stride) * 32u;
     const bool sum_live = threadIdx.x < 8u * NOCT && tok0 + threadIdx.x < a.n_tok;
     // Tokens past the end multiply by zero.
@@ -1201,7 +1351,7 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_tiled_kernel(GemmArgs a) {
         if (sum_live) {
             cp_async4(
                 gsm + b * kSlab + kSums + threadIdx.x * 4u,
-                a.gsum + static_cast<uint64_t>(tok0 + threadIdx.x) * a.gsum_stride + g);
+                gsum_base + static_cast<uint64_t>(tok0 + threadIdx.x) * a.gsum_stride + g);
         }
     };
     fetch(g0, 0u);
@@ -1283,6 +1433,7 @@ __global__ void __launch_bounds__(512, 1) glm_gemm_tiled_kernel(GemmArgs a) {
             __syncthreads();
         }
     }
+    GLM_PDL_GEMM_EPILOGUE();
     if (!live) {
         return;
     }
@@ -1409,6 +1560,9 @@ __global__ void __launch_bounds__(32) glm_kv_kernel(KvArgs a) {
     const uint32_t hd = a.head_dim;
     const uint32_t epl = hd / 32u;
     const bool bmode = a.tree == nullptr && loopy_ld_act(&a.st->batch_mode) != 0u;
+    if (a.tree == nullptr && !bmode && t >= loopy_ld_act(&a.st->n_tok)) {
+        return;
+    }
     const uint32_t slot = bmode ? loopy_ld_act(&a.st->tok_slot[t]) : loopy_ld_act(&a.st->slot0);
     const uint32_t pos = bmode
         ? loopy_ld_act(&a.st->tok_pos[t])
@@ -2099,7 +2253,8 @@ __global__ void __launch_bounds__(256) glm_tree_commit_kernel(TreeCommitArgs a) 
 
 struct TreeRowsArgs {
     const GlmTree* tree;
-    float* rows;        // [token][stride]
+    float* rows;           // [token][stride] FP32 taps (or null)
+    uint16_t* rows_bf16;   // [token][stride] BF16 taps (or null)
     uint32_t stride;
 };
 
@@ -2111,10 +2266,18 @@ __global__ void __launch_bounds__(1024) glm_tree_rows_kernel(TreeRowsArgs a) {
     for (uint32_t j = 0; j < n_keep; ++j) {
         const uint32_t node = loopy_ld_act(&a.tree->keep[j]);
         if (node != j) {
-            const float* src = a.rows + static_cast<uint64_t>(node) * a.stride;
-            float* dst = a.rows + static_cast<uint64_t>(j) * a.stride;
-            for (uint32_t i = threadIdx.x; i < a.stride; i += 1024u) {
-                dst[i] = loopy_ld_act(src + i);
+            if (a.rows_bf16 != nullptr) {
+                const uint16_t* src = a.rows_bf16 + static_cast<uint64_t>(node) * a.stride;
+                uint16_t* dst = a.rows_bf16 + static_cast<uint64_t>(j) * a.stride;
+                for (uint32_t i = threadIdx.x; i < a.stride; i += 1024u) {
+                    dst[i] = loopy_ld_act(src + i);
+                }
+            } else {
+                const float* src = a.rows + static_cast<uint64_t>(node) * a.stride;
+                float* dst = a.rows + static_cast<uint64_t>(j) * a.stride;
+                for (uint32_t i = threadIdx.x; i < a.stride; i += 1024u) {
+                    dst[i] = loopy_ld_act(src + i);
+                }
             }
         }
         __syncthreads();
@@ -2491,6 +2654,25 @@ __global__ void __launch_bounds__(256) glm_gather_rows_f32_kernel(GatherRowsArgs
     }
 }
 
+struct GatherLastHiddenArgs {
+    const GlmStep* st;
+    const float* src;
+    float* dst;
+    uint32_t d;
+};
+
+__global__ void __launch_bounds__(256) glm_gather_last_hidden_kernel(GatherLastHiddenArgs a) {
+    LOOPY_PDL_ENTRY();
+    const uint32_t nt = loopy_ld_act(&a.st->n_tok);
+    if (nt == 0u) {
+        return;
+    }
+    const float* s = a.src + static_cast<uint64_t>(nt - 1u) * a.d;
+    for (uint32_t i = threadIdx.x; i < a.d; i += 256u) {
+        a.dst[i] = loopy_ld_act(s + i);
+    }
+}
+
 // ---- Per-Token Heterogeneous Multi-LoRA BF16 Side-Branch Kernels (CUDA-Graph Compatible) ----
 
 struct GlmLoraDevProj {
@@ -2787,7 +2969,7 @@ constexpr uint32_t kGemvBatch = 6;
 // latency, so a warp asks for the operands of several steps at once. k is a multiple of 16.
 __global__ void __launch_bounds__(kGemvWarps * 32) glm_gemv_bf16_kernel(GemvArgs a) {
     __shared__ float part[kGemvWarps][16][GLM_MAX_BLOCK];
-    LOOPY_PDL_ENTRY();
+    GLM_PDL_GEMM_WAIT();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t grp = lane >> 2;
@@ -2843,6 +3025,7 @@ __global__ void __launch_bounds__(kGemvWarps * 32) glm_gemv_bf16_kernel(GemvArgs
             }
         }
     }
+    GLM_PDL_GEMM_EPILOGUE();
     for (uint32_t oc = 0; oc < 2u; ++oc) {
         for (uint32_t i = 0; i < 4u; ++i) {
             part[warp][grp + (i >> 1) * 8u][oc * 8u + 2u * tig + (i & 1u)] = c[oc][i];
@@ -3112,6 +3295,8 @@ struct Mat {
     uint32_t split = 1;
     uint32_t wmode = GLM_WMODE_G256;
     uint32_t tile_bytes = GLM_TILE_BYTES;
+    bool has_tma = false;
+    GlmCuTensorMap tma_map = {};
 };
 
 // Device allocations of one context, freed together.
@@ -3507,7 +3692,7 @@ uint32_t tree_short_splits() {
 uint32_t nvfp4_swiglu_max() {
     static const uint32_t n = [] {
         const char* v = std::getenv("LOOPY_GLIMMER_NVFP4_SWIGLU_MAX");
-        if (v == nullptr || v[0] == '\0') return 64u;
+        if (v == nullptr || v[0] == '\0') return 24u;
         const int x = atoi(v);
         return static_cast<uint32_t>(x < 0 ? 0 : (x > 64 ? 64 : x));
     }();
@@ -3621,6 +3806,10 @@ cudaError_t set_mat(Arena& arena, Mat& m, const uint8_t* tiles, uint64_t n_bytes
     if (m.split > GLM_MAX_SPLIT) {
         m.split = GLM_MAX_SPLIT;
     }
+    if (wmode == GLM_WMODE_NVFP4 && glm_fast_sm120a_available()) {
+        m.has_tma = glm_encode_nvfp4_tma_map(
+            &m.tma_map, m.tiles, static_cast<uint64_t>(m.n_rt) * m.n_groups);
+    }
     return cudaSuccess;
 }
 
@@ -3709,6 +3898,7 @@ struct RadixSwaSnap {
 };
 
 struct Ctx;
+struct Dfl;
 
 constexpr uint32_t kMaxTp2Steps = 256u;
 
@@ -3762,6 +3952,12 @@ struct Ctx {
     bool use_nvfp4 = false;
     uint32_t nvfp4_mode = 2u; // 1 = fast (1-term W x 2-term A), 2 = exact (2-term W x 2-term A), 3 = ultra (1-term W x 1-term A)
     bool finalized = false;
+    Dfl* attached_dfl = nullptr;
+    uint32_t max_tap_layer = 0;
+    bool bf16_taps = false;
+    bool skip_next_taps = false;
+    bool pass_skip_taps = false;
+    bool pass_async_dfl = false;
     uint32_t max_slots = 1;
     uint32_t swa_ring_tiles = 0;
     uint32_t max_pages = 0;
@@ -3822,6 +4018,8 @@ struct Ctx {
     uint32_t* fp4_sf2 = nullptr;
     float* fp4_gscale = nullptr;
     float* fp4_usum = nullptr;
+    uint16_t* swiglu_bf16 = nullptr;
+    uint32_t* fp4_amax = nullptr;
 
     float* x = nullptr;
     float* embd_override = nullptr;
@@ -3837,6 +4035,7 @@ struct Ctx {
     float* y_dn = nullptr;
     float* y_head = nullptr;
     float* taps = nullptr;
+    uint16_t* taps_bf16 = nullptr;
     float* decide_hidden = nullptr;
     uint32_t* decide_qidx = nullptr;
     GlmDecideSpec* decide_specs = nullptr;
@@ -4283,6 +4482,7 @@ Ctx* as_ctx(uint64_t h) {
 
 VecArgs vec_base(const Ctx* c, const ActBufs& b, uint32_t k, bool act16) {
     VecArgs a = {};
+    a.st = c->step;
     a.k = k;
     a.codes = b.codes;
     a.codes_hi = b.codes_hi;
@@ -4299,23 +4499,26 @@ VecArgs vec_base(const Ctx* c, const ActBufs& b, uint32_t k, bool act16) {
 }
 
 uint32_t eff_mat_split(const Ctx* c, const Mat& m, uint32_t n_tok, bool fp4_pass) {
-    // On native QAT NVFP4 (`GLM_WMODE_NVFP4`) at M >= 256 (pp512/pp2048/pp4096 chunks),
-    // single-pass GEMM (k_split = 1) eliminates ~38.6 GB of Split-K partial FP32 DRAM traffic
-    // per 512-token pass. Keep `m.split` for M < 256 (pp128) and for G256 (`INT4-Q4_K`), where
-    // 256-row CTAs (`(n_rt + 15) / 16 = 26` Y-CTAs) need Split-K parallelism to fill all SMs.
-    if (fp4_pass && m.wmode == GLM_WMODE_NVFP4 && n_tok >= 256u && c->d.d >= 2048u) {
+    // On native QAT NVFP4 (`GLM_WMODE_NVFP4`) at M >= 48 (2D Warp-Tiled / TMA `BN=128` generates
+    // >= 208..544 CTAs across all 170 SMs in 1 pass), single-pass GEMM (k_split = 1) eliminates
+    // 1.35-38.6 GB of Split-K partial FP32 DRAM traffic.
+    if (fp4_pass && m.wmode == GLM_WMODE_NVFP4 && n_tok >= 48u && c->d.d >= 2048u) {
         return 1u;
     }
     return m.split;
 }
 
 cudaError_t launch_nvfp4_gemm_prequant(
-    Ctx* c, const Mat& m, uint32_t n_t, float* out, uint64_t seg_stride, uint32_t split_ovr = 0u
+    Ctx* c, const Mat& m, uint32_t n_t, float* out, uint64_t seg_stride, uint32_t split_ovr = 0u,
+    int two_a_ovr = -1
 ) {
     const uint32_t fp4_two_w = (c->nvfp4_mode == 2u) ? 1u : 0u;
-    const uint32_t fp4_two_a = (c->nvfp4_mode == 3u) ? 0u : 1u;
+    const uint32_t fp4_two_a = two_a_ovr >= 0
+        ? static_cast<uint32_t>(two_a_ovr)
+        : ((c->nvfp4_mode == 3u) ? 0u : 1u);
     GlmNvfp4GemmArgs ga = {};
     ga.tiles = m.tiles;
+    ga.host_tma_map = m.has_tma ? &m.tma_map : nullptr;
     ga.q1 = c->fp4_q1;
     ga.q2 = c->fp4_q2;
     ga.sf1 = c->fp4_sf1;
@@ -4340,11 +4543,13 @@ cudaError_t launch_nvfp4_gemm_prequant(
 
 cudaError_t run_nvfp4_mm(
     Ctx* c, const float* h_src, uint32_t k, const Mat& m, uint32_t n_t, float* out,
-    uint64_t seg_stride, uint32_t split_ovr = 0u
+    uint64_t seg_stride, uint32_t split_ovr = 0u, int two_a_ovr = -1
 ) {
     const char* gemm_label = c->ln.tag != nullptr ? c->ln.tag : "nvfp4_mm";
     c->ln.tag = nullptr;
-    const uint32_t fp4_two_a = (c->nvfp4_mode == 3u) ? 0u : 1u;
+    const uint32_t fp4_two_a = two_a_ovr >= 0
+        ? static_cast<uint32_t>(two_a_ovr)
+        : ((c->nvfp4_mode == 3u) ? 0u : 1u);
     GlmNvfp4QuantArgs qa = {};
     qa.h_in = h_src;
     qa.q1 = c->fp4_q1;
@@ -4361,12 +4566,17 @@ cudaError_t run_nvfp4_mm(
         return glm_launch_fast_quant_only_nvfp4(c->ln.stream, c->ln.pdl, n_t, qa);
     }));
     c->ln.tag = gemm_label;
-    return launch_nvfp4_gemm_prequant(c, m, n_t, out, seg_stride, split_ovr);
+    return launch_nvfp4_gemm_prequant(c, m, n_t, out, seg_stride, split_ovr, static_cast<int>(fp4_two_a));
 }
 
-cudaError_t run_fast_vec_nvfp4_ctx(Ctx* c, const VecArgs& v, uint32_t n_t, bool need_usum) {
-    const uint32_t fp4_two_a = (c->nvfp4_mode == 3u) ? 0u : 1u;
+cudaError_t run_fast_vec_nvfp4_ctx(
+    Ctx* c, const VecArgs& v, uint32_t n_t, bool need_usum, int two_a_ovr = -1
+) {
+    const uint32_t fp4_two_a = two_a_ovr >= 0
+        ? static_cast<uint32_t>(two_a_ovr)
+        : ((c->nvfp4_mode == 3u) ? 0u : 1u);
     GlmFastVecNvfp4Args fa = {};
+    fa.st = v.st;
     fa.res = v.res;
     fa.raw = v.raw;
     fa.post_gamma = v.post_gamma;
@@ -4375,7 +4585,7 @@ cudaError_t run_fast_vec_nvfp4_ctx(Ctx* c, const VecArgs& v, uint32_t n_t, bool 
     fa.conv_dyn = v.conv_dyn;
     fa.conv_base = v.conv_base;
     fa.x_out = v.x_out;
-    fa.tap_out = v.tap_out;
+    fa.tap_out_bf16 = v.tap_out_bf16;
     fa.h_out = v.h_out;
     fa.q1 = c->fp4_q1;
     fa.q2 = c->fp4_q2;
@@ -4512,17 +4722,23 @@ cudaError_t enqueue_layer_pre_o(Ctx* c, uint32_t il, uint32_t n, bool tree, bool
         v.x_out = c->x;
     }
     const int slot = c->tap_slot(il);
-    if (slot >= 0) {
-        v.tap_out = c->taps + static_cast<uint64_t>(slot) * d.d;
+    if (!c->pass_skip_taps && slot >= 0) {
+        if (c->bf16_taps) {
+            v.tap_out_bf16 = c->taps_bf16 + static_cast<uint64_t>(slot) * d.d;
+        } else {
+            v.tap_out = c->taps + static_cast<uint64_t>(slot) * d.d;
+        }
         v.tap_stride = d.n_taps * d.d;
     }
     v.gamma = l.attn_norm;
+    static const bool prefill_w4a8_on = env_u32("LOOPY_GLIMMER_PREFILL_W4A4", 0u) == 0u;
+    const int attn_two_a = (c->nvfp4_mode != 3u || (!tree && !is_batch && n >= 32u && prefill_w4a8_on)) ? 1 : 0;
     ln.tag = "vec_in";
-    if (fp4_pass && d.d <= 24576u) {
+    if (fp4_pass && d.d <= 24576u && v.tap_out == nullptr) {
         v.h_out = need_lora_h ? c->h_fp4_in : nullptr;
-        GLM_TRY(run_fast_vec_nvfp4_ctx(c, v, n, l.qkvg.wmode != GLM_WMODE_NVFP4));
+        GLM_TRY(run_fast_vec_nvfp4_ctx(c, v, n, l.qkvg.wmode != GLM_WMODE_NVFP4, attn_two_a));
         ln.tag = "gemm_qkvg";
-        GLM_TRY(launch_nvfp4_gemm_prequant(c, l.qkvg, n, c->y_qkvg, mt * l.qkvg.rows, qkvg_split));
+        GLM_TRY(launch_nvfp4_gemm_prequant(c, l.qkvg, n, c->y_qkvg, mt * l.qkvg.rows, qkvg_split, attn_two_a));
     } else {
         if (fp4_pass) {
             v.codes = nullptr;
@@ -4533,7 +4749,7 @@ cudaError_t enqueue_layer_pre_o(Ctx* c, uint32_t il, uint32_t n, bool tree, bool
         GLM_TRY(ln.vec(v, n));
         ln.tag = "gemm_qkvg";
         if (fp4_pass) {
-            GLM_TRY(run_nvfp4_mm(c, c->h_fp4_in, d.d, l.qkvg, n, c->y_qkvg, mt * l.qkvg.rows, qkvg_split));
+            GLM_TRY(run_nvfp4_mm(c, c->h_fp4_in, d.d, l.qkvg, n, c->y_qkvg, mt * l.qkvg.rows, qkvg_split, attn_two_a));
         } else {
             GLM_TRY(ln.gemm(l.qkvg, c->act, 0, n, c->y_qkvg, mt * l.qkvg.rows, qkvg_split));
         }
@@ -4742,7 +4958,7 @@ cudaError_t enqueue_layer_pre_o(Ctx* c, uint32_t il, uint32_t n, bool tree, bool
 
     if (fp4_pass) {
         ln.tag = "gemm_o";
-        GLM_TRY(run_nvfp4_mm(c, c->attn_out, q_dim, l.o, n, c->y_o, mt * l.o.rows, o_split));
+        GLM_TRY(run_nvfp4_mm(c, c->attn_out, q_dim, l.o, n, c->y_o, mt * l.o.rows, o_split, attn_two_a));
     } else {
         VecArgs vq = vec_base(c, c->act, q_dim, a16);
         vq.res = c->attn_out;
@@ -4778,37 +4994,56 @@ cudaError_t enqueue_layer_ffn_pre_down(Ctx* c, uint32_t il, uint32_t n, bool fp4
     vf.x_out = c->f;
     vf.gamma = l.ffn_norm;
 
-    // Fused Paired Gate+Up+SwiGLU fast path for small-M (`M <= nvfp4_swiglu_max`, default 48) on Blackwell sm_120a.
-    // Above `nvfp4_swiglu_max` (e.g. `M = 64`), route through shared-memory cooperative `glm_gemm_native_nvfp4_kernel`
-    // to eliminate 136-register spilling and redundant global activation reads.
-    if (fp4_pass && n <= nvfp4_swiglu_max() && !c->pass_has_lora && d.d <= 24576u) {
+    // Fused Paired Gate+Up+SwiGLU fast path across ALL `M = 1..512` on Blackwell sm_120a:
+    // completely eliminates the 83.9 MB FP32 `y_gu` GDDR7 spill via L2-resident BF16 + 1-pass `amax_u32` quant!
+    const int ffn_two_a = (c->nvfp4_mode == 3u) ? 0 : 1;
+    if (fp4_pass && !c->pass_has_lora && d.d <= 24576u && d.ff <= 24576u
+        && c->swiglu_bf16 != nullptr && c->fp4_amax != nullptr) {
         vf.h_out = nullptr;
         ln.tag = "vec_ffn_in";
-        GLM_TRY(run_fast_vec_nvfp4_ctx(c, vf, n, l.gu.wmode != GLM_WMODE_NVFP4));
+        GLM_TRY(run_fast_vec_nvfp4_ctx(c, vf, n, l.gu.wmode != GLM_WMODE_NVFP4, ffn_two_a));
         const uint32_t fp4_two_w = (c->nvfp4_mode == 2u) ? 1u : 0u;
-        const uint32_t fp4_two_a = (c->nvfp4_mode == 3u) ? 0u : 1u;
         GlmNvfp4SwigluArgs sa = {};
         sa.gu_tiles = l.gu.tiles;
+        sa.host_tma_map = l.gu.has_tma ? &l.gu.tma_map : nullptr;
         sa.q1 = c->fp4_q1;
         sa.q2 = c->fp4_q2;
         sa.sf1 = c->fp4_sf1;
         sa.sf2 = c->fp4_sf2;
         sa.gscale = c->fp4_gscale;
         sa.usum = c->fp4_usum;
-        sa.out = c->h_fp4_in;
+        sa.out = nullptr;
+        sa.out_bf16 = c->swiglu_bf16;
+        sa.amax_u32 = c->fp4_amax;
         sa.n_ff_rt = d.ff / 16u;
         sa.n_groups = l.gu.n_groups;
         sa.group_stride = c->act.gsum_stride;
         sa.n_tok = n;
         sa.ff_dim = d.ff;
         sa.two_term_w = (l.gu.wmode == GLM_WMODE_NVFP4) ? 0u : fp4_two_w;
-        sa.two_term_a = fp4_two_a;
+        sa.two_term_a = static_cast<uint32_t>(ffn_two_a);
         sa.native_nvfp4 = (l.gu.wmode == GLM_WMODE_NVFP4) ? 1u : 0u;
         GLM_TRY(prof_call(ln.stream, ln.pass, "nvfp4_swiglu", [&] {
             return glm_launch_nvfp4_swiglu(ln.stream, ln.pdl, sa);
         }));
+        GlmNvfp4QuantBf16Args qa = {};
+        qa.h_bf16 = c->swiglu_bf16;
+        qa.amax_u32 = c->fp4_amax;
+        qa.q1 = c->fp4_q1;
+        qa.q2 = c->fp4_q2;
+        qa.sf1 = c->fp4_sf1;
+        qa.sf2 = c->fp4_sf2;
+        qa.gscale = c->fp4_gscale;
+        qa.usum = (l.down.wmode == GLM_WMODE_NVFP4) ? nullptr : c->fp4_usum;
+        qa.k = d.ff;
+        qa.n_groups = d.ff / 256u;
+        qa.group_stride = c->act.gsum_stride;
+        qa.two_term = static_cast<uint32_t>(ffn_two_a);
+        GLM_TRY(prof_call(ln.stream, ln.pass, "nvfp4_q_bf16", [&] {
+            return glm_launch_quant_bf16_nvfp4(ln.stream, ln.pdl, n, qa);
+        }));
         ln.tag = "gemm_down";
-        GLM_TRY(run_nvfp4_mm(c, c->h_fp4_in, d.ff, l.down, n, c->y_dn, mt * l.down.rows, dn_split));
+        GLM_TRY(launch_nvfp4_gemm_prequant(c, l.down, n, c->y_dn, mt * l.down.rows, dn_split, ffn_two_a));
         return cudaSuccess;
     }
 
@@ -4901,18 +5136,24 @@ cudaError_t enqueue_final_norm_and_head(Ctx* c, uint32_t n, uint32_t head_mode, 
         v.x_out = c->x;
     }
     const int slot = c->tap_slot(d.n_layers);
-    if (slot >= 0) {
-        v.tap_out = c->taps + static_cast<uint64_t>(slot) * d.d;
+    if (!c->pass_skip_taps && slot >= 0) {
+        if (c->bf16_taps) {
+            v.tap_out_bf16 = c->taps_bf16 + static_cast<uint64_t>(slot) * d.d;
+        } else {
+            v.tap_out = c->taps + static_cast<uint64_t>(slot) * d.d;
+        }
         v.tap_stride = d.n_taps * d.d;
     }
     v.gamma = c->out_norm;
     v.h_out = c->hidden;
 
-    const bool fused_head_q = fp4_head && hn_final == n && off == 0u && d.d <= 24576u;
+    const bool dynamic_last = (head_mode == GLM_HEAD_LAST && n > 1u && c->decide_hidden != nullptr);
+    const bool fused_head_q = fp4_head && !dynamic_last && hn_final == n && off == 0u
+        && d.d <= 24576u && v.tap_out == nullptr;
     if (fused_head_q) {
         GLM_TRY(run_fast_vec_nvfp4_ctx(c, v, n, c->head.wmode != GLM_WMODE_NVFP4));
     } else {
-        if (hn_final == 0u || fp4_head) {
+        if (hn_final == 0u || fp4_head || dynamic_last) {
             v.codes = nullptr;
         }
         ln.tag = "vec_in";
@@ -4922,17 +5163,35 @@ cudaError_t enqueue_final_norm_and_head(Ctx* c, uint32_t n, uint32_t head_mode, 
     if (hn_final == 0u) {
         return cudaSuccess;
     }
+    const float* head_h_src = c->hidden + static_cast<uint64_t>(off) * d.d;
+    if (dynamic_last) {
+        GatherLastHiddenArgs gh = {};
+        gh.st = c->step;
+        gh.src = c->hidden;
+        gh.dst = c->decide_hidden;
+        gh.d = d.d;
+        ln.tag = "gather_last";
+        GLM_TRY(ln.run(glm_gather_last_hidden_kernel, dim3(1), dim3(256), 0, gh));
+        head_h_src = c->decide_hidden;
+    }
     ln.tag = "gemm_head";
     if (fused_head_q) {
         GLM_TRY(launch_nvfp4_gemm_prequant(c, c->head, hn_final, c->y_head, mt * c->head.rows));
     } else if (fp4_head) {
-        GLM_TRY(run_nvfp4_mm(c, c->hidden + static_cast<uint64_t>(off) * d.d, d.d, c->head, hn_final, c->y_head, mt * c->head.rows));
+        GLM_TRY(run_nvfp4_mm(c, head_h_src, d.d, c->head, hn_final, c->y_head, mt * c->head.rows));
+    } else if (dynamic_last) {
+        VecArgs vh = vec_base(c, c->act, d.d, a16);
+        vh.res = head_h_src;
+        ln.tag = "head_vec";
+        GLM_TRY(ln.vec(vh, 1u));
+        ln.tag = "gemm_head";
+        GLM_TRY(ln.gemm(c->head, c->act, 0u, 1u, c->y_head, mt * c->head.rows));
     } else {
         GLM_TRY(ln.gemm(c->head, c->act, off, hn_final, c->y_head, mt * c->head.rows));
     }
     if (c->pass_has_lora) {
         GLM_TRY(enqueue_lora_proj(
-            c, d.n_layers, GLM_LORA_HEAD, c->hidden + static_cast<uint64_t>(off) * d.d,
+            c, d.n_layers, GLM_LORA_HEAD, head_h_src,
             d.d, c->y_head, d.vocab, 0u, c->head.rows, hn_final, true));
     }
     ln.tag = "argmax";
@@ -4948,17 +5207,31 @@ cudaError_t enqueue_final_norm_and_head(Ctx* c, uint32_t n, uint32_t head_mode, 
     return ln.run(glm_argmax_kernel, dim3(hn_final), dim3(1024), 0, am);
 }
 
+cudaError_t fork_async_dfl_inject(Ctx* c, uint32_t n);
+cudaError_t join_async_dfl_inject(Ctx* c);
+
 // Single-GPU forward pass of `n` tokens.
 cudaError_t record_forward(Ctx* c, uint32_t n, uint32_t head_mode, bool tree = false, bool is_batch = false) {
     const bool tree_fp4_ok = !tree || c->has_native_nvfp4;
     const bool fp4_pass = c->use_nvfp4 && c->all_fp4_capable && tree_fp4_ok && c->d.act16 == 0u
         && n >= nvfp4_min_tok(c->has_native_nvfp4);
+    const bool fork_dfl = c->pass_async_dfl && !tree && !is_batch && c->attached_dfl != nullptr
+        && c->d.n_taps > 0u && c->max_tap_layer < c->d.n_layers;
     GLM_TRY(enqueue_embed_stage(c, n, tree));
     for (uint32_t il = 0; il < c->d.n_layers; ++il) {
         GLM_TRY(enqueue_layer_pre_o(c, il, n, tree, is_batch, fp4_pass));
+        if (fork_dfl && il == c->max_tap_layer) {
+            // All 5 tap slots [0, 12, 24, 36, 48] are written at Layer 48's `vec_in`;
+            // fork `dflash.fc + norm + 5L kv_proj` onto Stream 2 concurrently with Layer 48 FFN + Layers 49..51!
+            GLM_TRY(fork_async_dfl_inject(c, n));
+        }
         GLM_TRY(enqueue_layer_ffn_pre_down(c, il, n, fp4_pass));
     }
-    return enqueue_final_norm_and_head(c, n, head_mode, tree, fp4_pass);
+    GLM_TRY(enqueue_final_norm_and_head(c, n, head_mode, tree, fp4_pass));
+    if (fork_dfl) {
+        GLM_TRY(join_async_dfl_inject(c));
+    }
+    return cudaSuccess;
 }
 
 // Event-driven Dual-GPU Zero-NCCL TP=2 forward pass (zero spinlocks, zero worker-thread races).
@@ -5082,7 +5355,8 @@ cudaError_t record_tree_commit(Ctx* c) {
     if (d.n_taps != 0u) {
         TreeRowsArgs r = {};
         r.tree = c->tree;
-        r.rows = c->taps;
+        r.rows = c->bf16_taps ? nullptr : c->taps;
+        r.rows_bf16 = c->bf16_taps ? c->taps_bf16 : nullptr;
         r.stride = d.n_taps * d.d;
         ln.tag = "tree_taps";
         GLM_TRY(ln.run(glm_tree_rows_kernel, dim3(1), dim3(1024), 0, r));
@@ -5136,6 +5410,13 @@ struct Dfl {
     Arena arena;
     Arena shortlist_arena;
     Launcher ln;
+    cudaStream_t inject_stream = nullptr;
+    cudaEvent_t ev_tap_ready = nullptr;
+    cudaEvent_t ev_inject_done = nullptr;
+    bool async_injected_valid = false;
+    uint32_t async_injected_slot = 0;
+    uint32_t async_injected_pos0 = 0;
+    uint32_t async_injected_n = 0;
     bool finalized = false;
     bool all_fp4_capable = true;
     bool has_native_nvfp4 = false;
@@ -5151,6 +5432,8 @@ struct Dfl {
     float* fp4_gscale = nullptr;
     float* fp4_usum = nullptr;
     float* swiglu_buf = nullptr;
+    uint16_t* swiglu_bf16 = nullptr;
+    uint32_t* fp4_amax = nullptr;
     float* enc_norm = nullptr;
     float* out_norm = nullptr;
     float* wide = nullptr;  // [max_tok][n_taps * d] vector kernel working values
@@ -5270,12 +5553,14 @@ cudaError_t launch_gemv_chunked(const Launcher& ln, const uint16_t* w, const flo
     return cudaSuccess;
 }
 
-cudaError_t dfl_launch_nvfp4_prequant(
-    Dfl* f, const Mat& m, uint32_t n_t, float* out, uint64_t seg_stride, uint32_t split_ovr = 0u
+cudaError_t dfl_launch_nvfp4_prequant_on(
+    Dfl* f, const Launcher& ln, const Mat& m, uint32_t n_t, float* out, uint64_t seg_stride,
+    uint32_t split_ovr = 0u, uint32_t two_a = 1u
 ) {
     const uint32_t fp4_two_w = (f->target->nvfp4_mode == 2u) ? 1u : 0u;
     GlmNvfp4GemmArgs ga = {};
     ga.tiles = m.tiles;
+    ga.host_tma_map = m.has_tma ? &m.tma_map : nullptr;
     ga.q1 = f->fp4_q1;
     ga.q2 = f->fp4_q2;
     ga.sf1 = f->fp4_sf1;
@@ -5291,14 +5576,20 @@ cudaError_t dfl_launch_nvfp4_prequant(
     ga.n_tok = n_t;
     ga.out_stride = m.rows;
     ga.two_term_w = (m.wmode == GLM_WMODE_NVFP4) ? 0u : fp4_two_w;
-    ga.two_term_a = 1u;
+    ga.two_term_a = two_a;
     ga.native_nvfp4 = (m.wmode == GLM_WMODE_NVFP4) ? 1u : 0u;
-    return glm_launch_nvfp4_gemm(f->ln.stream, f->ln.pdl, ga);
+    return glm_launch_nvfp4_gemm(ln.stream, ln.pdl, ga);
 }
 
-cudaError_t dfl_run_nvfp4_mm(
-    Dfl* f, const float* h_src, uint32_t k, const Mat& m, uint32_t n_t, float* out,
-    uint64_t seg_stride, uint32_t split_ovr = 0u
+cudaError_t dfl_launch_nvfp4_prequant(
+    Dfl* f, const Mat& m, uint32_t n_t, float* out, uint64_t seg_stride, uint32_t split_ovr = 0u
+) {
+    return dfl_launch_nvfp4_prequant_on(f, f->ln, m, n_t, out, seg_stride, split_ovr, 1u);
+}
+
+cudaError_t dfl_run_nvfp4_mm_on(
+    Dfl* f, const Launcher& ln, const float* h_src, uint32_t k, const Mat& m, uint32_t n_t,
+    float* out, uint64_t seg_stride, uint32_t split_ovr = 0u, uint32_t two_a = 1u
 ) {
     GlmNvfp4QuantArgs qa = {};
     qa.h_in = h_src;
@@ -5311,13 +5602,23 @@ cudaError_t dfl_run_nvfp4_mm(
     qa.k = k;
     qa.n_groups = k / 256u;
     qa.group_stride = f->act.gsum_stride;
-    qa.two_term = 1u;
-    GLM_TRY(glm_launch_fast_quant_only_nvfp4(f->ln.stream, f->ln.pdl, n_t, qa));
-    return dfl_launch_nvfp4_prequant(f, m, n_t, out, seg_stride, split_ovr);
+    qa.two_term = two_a;
+    GLM_TRY(glm_launch_fast_quant_only_nvfp4(ln.stream, ln.pdl, n_t, qa));
+    return dfl_launch_nvfp4_prequant_on(f, ln, m, n_t, out, seg_stride, split_ovr, two_a);
 }
 
-cudaError_t dfl_run_fast_vec_nvfp4(Dfl* f, const VecArgs& v, uint32_t n_t, bool need_usum) {
+cudaError_t dfl_run_nvfp4_mm(
+    Dfl* f, const float* h_src, uint32_t k, const Mat& m, uint32_t n_t, float* out,
+    uint64_t seg_stride, uint32_t split_ovr = 0u
+) {
+    return dfl_run_nvfp4_mm_on(f, f->ln, h_src, k, m, n_t, out, seg_stride, split_ovr, 1u);
+}
+
+cudaError_t dfl_run_fast_vec_nvfp4_on(
+    Dfl* f, const Launcher& ln, const VecArgs& v, uint32_t n_t, bool need_usum, uint32_t two_a = 1u
+) {
     GlmFastVecNvfp4Args fa = {};
+    fa.st = v.st;
     fa.res = v.res;
     fa.raw = v.raw;
     fa.post_gamma = v.post_gamma;
@@ -5326,7 +5627,7 @@ cudaError_t dfl_run_fast_vec_nvfp4(Dfl* f, const VecArgs& v, uint32_t n_t, bool 
     fa.conv_dyn = v.conv_dyn;
     fa.conv_base = v.conv_base;
     fa.x_out = v.x_out;
-    fa.tap_out = v.tap_out;
+    fa.tap_out_bf16 = v.tap_out_bf16;
     fa.h_out = v.h_out;
     fa.q1 = f->fp4_q1;
     fa.q2 = f->fp4_q2;
@@ -5347,27 +5648,58 @@ cudaError_t dfl_run_fast_vec_nvfp4(Dfl* f, const VecArgs& v, uint32_t n_t, bool 
     fa.conv_gs = v.conv_gs;
     fa.conv_side = v.conv_side;
     fa.conv_block = v.conv_block;
-    fa.two_term = 1u;
+    fa.two_term = two_a;
     fa.eps = v.eps;
     fa.post_eps = v.post_eps;
     fa.cvec_scale = v.cvec_scale;
-    return glm_launch_fast_vec_nvfp4(f->ln.stream, f->ln.pdl, n_t, fa);
+    return glm_launch_fast_vec_nvfp4(ln.stream, ln.pdl, n_t, fa);
 }
 
-// Context rows of `n` tokens starting at `tok_off` of the target's last pass.
-cudaError_t record_inject(Dfl* f, uint32_t tok_off, uint32_t n) {
+cudaError_t dfl_run_fast_vec_nvfp4(Dfl* f, const VecArgs& v, uint32_t n_t, bool need_usum) {
+    return dfl_run_fast_vec_nvfp4_on(f, f->ln, v, n_t, need_usum, 1u);
+}
+
+// Context rows of `n` tokens starting at `tok_off` of the target's last pass, executed on `stream`
+// with zero `f->wide` global staging (reading BF16 or FP32 taps directly).
+cudaError_t record_inject_on_stream(Dfl* f, cudaStream_t stream, uint32_t tok_off, uint32_t n) {
     const GlmDflDesc& d = f->d;
-    const Launcher& ln = f->ln;
+    Launcher ln = f->ln;
+    ln.stream = stream;
     snprintf(ln.pass, sizeof(ln.pass), "I%03u", n);
     const uint64_t mt = f->max_tok;
     const uint32_t fc_in = d.n_taps * d.d;
     const bool fp4 = f->use_nvfp4 && !prof().on;
-    const uint32_t fc_split = (fp4 && n >= 128u) ? 1u : f->fc.split;
-    const uint32_t kv_split = (fp4 && n >= 128u) ? 1u : f->kv_all.split;
-    const float* taps_src = f->target->taps + static_cast<uint64_t>(tok_off) * fc_in;
+    const uint32_t fc_split = (fp4 && n >= 48u && f->fc.wmode == GLM_WMODE_NVFP4) ? 1u : f->fc.split;
+    const uint32_t kv_split = (fp4 && n >= 48u && f->kv_all.wmode == GLM_WMODE_NVFP4) ? 1u : f->kv_all.split;
+    const bool use_bf16_taps = f->target->bf16_taps;
+    const uint16_t* taps_bf16 = use_bf16_taps
+        ? (f->target->taps_bf16 + static_cast<uint64_t>(tok_off) * fc_in)
+        : nullptr;
+    const float* taps_f32 = use_bf16_taps
+        ? nullptr
+        : (f->target->taps + static_cast<uint64_t>(tok_off) * fc_in);
 
     if (fp4) {
-        GLM_TRY(dfl_run_nvfp4_mm(f, taps_src, fc_in, f->fc, n, f->y_fc, mt * f->fc.rows, fc_split));
+        const uint32_t fc_two_a = (f->fc.wmode == GLM_WMODE_NVFP4 && n >= 32u) ? 0u : 1u;
+        if (use_bf16_taps) {
+            GlmNvfp4QuantBf16Args qa = {};
+            qa.h_bf16 = taps_bf16;
+            qa.amax_u32 = nullptr;
+            qa.q1 = f->fp4_q1;
+            qa.q2 = f->fp4_q2;
+            qa.sf1 = f->fp4_sf1;
+            qa.sf2 = f->fp4_sf2;
+            qa.gscale = f->fp4_gscale;
+            qa.usum = (f->fc.wmode == GLM_WMODE_NVFP4) ? nullptr : f->fp4_usum;
+            qa.k = fc_in;
+            qa.n_groups = fc_in / 256u;
+            qa.group_stride = f->act.gsum_stride;
+            qa.two_term = fc_two_a;
+            GLM_TRY(glm_launch_quant_bf16_nvfp4(ln.stream, ln.pdl, n, qa));
+            GLM_TRY(dfl_launch_nvfp4_prequant_on(f, ln, f->fc, n, f->y_fc, mt * f->fc.rows, fc_split, fc_two_a));
+        } else {
+            GLM_TRY(dfl_run_nvfp4_mm_on(f, ln, taps_f32, fc_in, f->fc, n, f->y_fc, mt * f->fc.rows, fc_split, fc_two_a));
+        }
         VecArgs g = dfl_vec(f, d.d);
         g.raw = f->y_fc;
         g.raw_seg = fc_split;
@@ -5375,18 +5707,30 @@ cudaError_t record_inject(Dfl* f, uint32_t tok_off, uint32_t n) {
         g.raw_stride = f->fc.rows;
         g.gamma = f->enc_norm;
         if (d.d <= 24576u) {
-            GLM_TRY(dfl_run_fast_vec_nvfp4(f, g, n, f->kv_all.wmode != GLM_WMODE_NVFP4));
-            GLM_TRY(dfl_launch_nvfp4_prequant(f, f->kv_all, n, f->y_kv, mt * f->kv_all.rows, kv_split));
+            const uint32_t kv_two_a = (f->kv_all.wmode == GLM_WMODE_NVFP4 && n >= 32u) ? 0u : 1u;
+            GLM_TRY(dfl_run_fast_vec_nvfp4_on(f, ln, g, n, f->kv_all.wmode != GLM_WMODE_NVFP4, kv_two_a));
+            GLM_TRY(dfl_launch_nvfp4_prequant_on(f, ln, f->kv_all, n, f->y_kv, mt * f->kv_all.rows, kv_split, kv_two_a));
         } else {
             g.codes = nullptr;
             g.h_out = f->hbuf_a;
             GLM_TRY(ln.vec(g, n));
-            GLM_TRY(dfl_run_nvfp4_mm(f, f->hbuf_a, d.d, f->kv_all, n, f->y_kv, mt * f->kv_all.rows, kv_split));
+            GLM_TRY(dfl_run_nvfp4_mm_on(f, ln, f->hbuf_a, d.d, f->kv_all, n, f->y_kv, mt * f->kv_all.rows, kv_split, 1u));
         }
     } else {
-        VecArgs v = dfl_vec(f, fc_in);
-        v.res = taps_src;
-        GLM_TRY(ln.vec(v, n));
+        TapQuantIntArgs tq = {};
+        tq.taps_bf16 = taps_bf16;
+        tq.taps_f32 = taps_f32;
+        tq.codes = f->act.codes;
+        tq.codes_hi = f->act.codes_hi;
+        tq.scale = f->act.scale;
+        tq.gsum = f->act.gsum;
+        tq.gsum64 = f->act.gsum64;
+        tq.k = fc_in;
+        tq.act16 = d.act16;
+        tq.code_stride = f->act.code_stride;
+        tq.gsum_stride = f->act.gsum_stride;
+        ln.tag = "vec_taps";
+        GLM_TRY(ln.run(glm_quant_taps_int_kernel, dim3(n), dim3(kVThreads), 0, tq));
         GLM_TRY(ln.gemm(f->fc, f->act, 0, n, f->y_fc, mt * f->fc.rows));
 
         VecArgs g = dfl_vec(f, d.d);
@@ -5406,6 +5750,29 @@ cudaError_t record_inject(Dfl* f, uint32_t tok_off, uint32_t n) {
         GLM_TRY(ln.run(glm_kv_kernel, dim3(d.n_kv_heads, n), dim3(32), 0, kv));
     }
     return cudaSuccess;
+}
+
+cudaError_t record_inject(Dfl* f, uint32_t tok_off, uint32_t n) {
+    return record_inject_on_stream(f, f->ln.stream, tok_off, n);
+}
+
+cudaError_t fork_async_dfl_inject(Ctx* c, uint32_t n) {
+    Dfl* f = c->attached_dfl;
+    if (f == nullptr || f->inject_stream == nullptr || f->ev_tap_ready == nullptr || f->ev_inject_done == nullptr) {
+        return cudaSuccess;
+    }
+    GLM_TRY(cudaEventRecord(f->ev_tap_ready, c->ln.stream));
+    GLM_TRY(cudaStreamWaitEvent(f->inject_stream, f->ev_tap_ready, 0));
+    GLM_TRY(record_inject_on_stream(f, f->inject_stream, 0u, n));
+    return cudaEventRecord(f->ev_inject_done, f->inject_stream);
+}
+
+cudaError_t join_async_dfl_inject(Ctx* c) {
+    Dfl* f = c->attached_dfl;
+    if (f == nullptr || f->inject_stream == nullptr || f->ev_inject_done == nullptr) {
+        return cudaSuccess;
+    }
+    return cudaStreamWaitEvent(c->ln.stream, f->ev_inject_done, 0);
 }
 
 // One draft pass over `n_seq` sequences of `k_blk` tokens each (`n_seq == 1`: standard single-slot draft).
@@ -5519,17 +5886,20 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
         fi.raw = f->hbuf_b;
         fi.raw_stride = d.d;
         dfl_conv(f, fi, f->dyn_f, l.ffn_conv_base, 0, cblk);
-        if (fp4 && total_tok <= 64u && d.d <= 24576u && f->swiglu_buf != nullptr) {
+        if (fp4 && d.d <= 24576u && d.ff <= 24576u && f->swiglu_bf16 != nullptr && f->fp4_amax != nullptr) {
             GLM_TRY(dfl_run_fast_vec_nvfp4(f, fi, total_tok, l.gu.wmode != GLM_WMODE_NVFP4));
             GlmNvfp4SwigluArgs sa = {};
             sa.gu_tiles = l.gu.tiles;
+            sa.host_tma_map = l.gu.has_tma ? &l.gu.tma_map : nullptr;
             sa.q1 = f->fp4_q1;
             sa.q2 = f->fp4_q2;
             sa.sf1 = f->fp4_sf1;
             sa.sf2 = f->fp4_sf2;
             sa.gscale = f->fp4_gscale;
             sa.usum = f->fp4_usum;
-            sa.out = f->swiglu_buf;
+            sa.out = nullptr;
+            sa.out_bf16 = f->swiglu_bf16;
+            sa.amax_u32 = f->fp4_amax;
             sa.n_ff_rt = d.ff / 16u;
             sa.n_groups = l.gu.n_groups;
             sa.group_stride = f->act.gsum_stride;
@@ -5539,7 +5909,21 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
             sa.two_term_a = 1u;
             sa.native_nvfp4 = (l.gu.wmode == GLM_WMODE_NVFP4) ? 1u : 0u;
             GLM_TRY(glm_launch_nvfp4_swiglu(ln.stream, ln.pdl, sa));
-            GLM_TRY(dfl_run_nvfp4_mm(f, f->swiglu_buf, d.ff, l.down, total_tok, f->y_dn, mt * l.down.rows));
+            GlmNvfp4QuantBf16Args qa = {};
+            qa.h_bf16 = f->swiglu_bf16;
+            qa.amax_u32 = f->fp4_amax;
+            qa.q1 = f->fp4_q1;
+            qa.q2 = f->fp4_q2;
+            qa.sf1 = f->fp4_sf1;
+            qa.sf2 = f->fp4_sf2;
+            qa.gscale = f->fp4_gscale;
+            qa.usum = (l.down.wmode == GLM_WMODE_NVFP4) ? nullptr : f->fp4_usum;
+            qa.k = d.ff;
+            qa.n_groups = d.ff / 256u;
+            qa.group_stride = f->act.gsum_stride;
+            qa.two_term = 1u;
+            GLM_TRY(glm_launch_quant_bf16_nvfp4(ln.stream, ln.pdl, total_tok, qa));
+            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.down, total_tok, f->y_dn, mt * l.down.rows));
         } else if (fp4 && d.d <= 24576u && d.ff <= 24576u) {
             GLM_TRY(dfl_run_fast_vec_nvfp4(f, fi, total_tok, l.gu.wmode != GLM_WMODE_NVFP4));
             GLM_TRY(dfl_launch_nvfp4_prequant(f, l.gu, total_tok, f->y_gu, mt * l.gu.rows));
@@ -5988,6 +6372,9 @@ int32_t loopy_glm_finalize(uint64_t handle) {
         GLM_TRY(ar.alloc(&c->fp4_sf2, mt * n_grp_max * 4u));
         GLM_TRY(ar.alloc(&c->fp4_gscale, mt));
         GLM_TRY(ar.alloc(&c->fp4_usum, mt * n_grp_max));
+        GLM_TRY(ar.alloc(&c->swiglu_bf16, mt * d.ff));
+        GLM_TRY(ar.alloc(&c->fp4_amax, mt));
+        GLM_TRY(cudaMemset(c->fp4_amax, 0, mt * sizeof(uint32_t)));
     }
 
     GLM_TRY(ar.alloc(&c->x, mt * d.d));
@@ -6057,7 +6444,21 @@ int32_t loopy_glm_finalize(uint64_t handle) {
         }
     }
     GLM_TRY(ar.alloc(&c->y_dn, s_dn * mt * d.d));
-    GLM_TRY(ar.alloc(&c->taps, mt * (d.n_taps == 0 ? 1u : d.n_taps) * d.d));
+    c->max_tap_layer = 0u;
+    for (uint32_t i = 0; i < d.n_taps; ++i) {
+        if (d.tap_layers[i] > c->max_tap_layer) {
+            c->max_tap_layer = d.tap_layers[i];
+        }
+    }
+    const uint64_t tap_elems = mt * (d.n_taps == 0 ? 1u : d.n_taps) * d.d;
+    c->bf16_taps = c->fast_prefill && (d.n_taps * d.d >= 4096u);
+    if (c->bf16_taps) {
+        GLM_TRY(ar.alloc(&c->taps_bf16, tap_elems));
+        GLM_TRY(cudaMemset(c->taps_bf16, 0, tap_elems * sizeof(uint16_t)));
+    } else {
+        GLM_TRY(ar.alloc(&c->taps, tap_elems));
+        GLM_TRY(cudaMemset(c->taps, 0, tap_elems * sizeof(float)));
+    }
     GLM_TRY(ar.alloc(&c->step, 1));
     GLM_TRY(cudaMemset(c->step, 0, sizeof(GlmStep)));
     GLM_TRY(ar.alloc(&c->tree, 1));
@@ -6075,8 +6476,14 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     uint64_t swa_cap16 = 0;
     uint64_t glob_cap16 = 0;
     if (c->paged_swa) {
-        // Exact non-power-of-two circular ring tile count saves 34%-41% SWA ring VRAM per slot!
-        const uint32_t ring_tiles = (d.window + d.max_tok + GLM_MAX_TREE + 15u) / 16u + 4u;
+        // Exact non-power-of-two circular ring tile count saves 34%-41% SWA ring VRAM per slot
+        // while guaranteeing `ring_tiles >= ceil((window + max_tok + 31) / 16) + 2` (`168 >= 161` tiles)
+        // so a full `max_tok`-token prefill chunk's `glm_kv_kernel` never clobbers the prior 2,048-key SWA window!
+        uint32_t ring_tiles = (d.window + d.max_tok + GLM_MAX_TREE + 15u) / 16u + 4u;
+        const uint32_t min_safe_tiles = (d.window + d.max_tok + 31u) / 16u + 2u;
+        if (ring_tiles < min_safe_tiles) {
+            ring_tiles = min_safe_tiles;
+        }
         c->swa_ring_tiles = ring_tiles;
         c->max_pages = (d.kv_cap + GLM_PAGE_TOKENS - 1u) / GLM_PAGE_TOKENS;
         size_t free_b = 0;
@@ -6607,6 +7014,7 @@ int32_t loopy_glm_radix_match_and_load(
         GLM_TRY(save_or_restore_dfl_tail(
             dfl, slot, chosen_snap->dfl_first_lt, chosen_snap->dfl_n_tiles, chosen_snap->dfl_host, false));
         dfl->slot_ctx[slot] = matched_len;
+        dfl->async_injected_valid = false;
     }
     *out_matched = matched_len;
     return cudaSuccess;
@@ -6780,6 +7188,18 @@ int32_t loopy_glm_set_logit_mask(
         c->ln.stream);
 }
 
+int32_t loopy_glm_set_skip_taps(uint64_t handle, uint32_t skip) {
+    Ctx* c = as_ctx(handle);
+    if (c == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    c->skip_next_taps = (skip != 0u);
+    if (c->tp != nullptr && c->tp->c1 != nullptr) {
+        c->tp->c1->skip_next_taps = c->skip_next_taps;
+    }
+    return cudaSuccess;
+}
+
 int32_t loopy_glm_lora_add(uint64_t handle, float alpha_over_rank, uint32_t* out_lora_id) {
     Ctx* c = as_ctx(handle);
     if (c == nullptr || out_lora_id == nullptr || c->n_loras >= GLM_MAX_LORAS) {
@@ -6918,6 +7338,49 @@ int32_t loopy_glm_forward_slot_sampled(
     GLM_TRY(cudaSetDevice(c->cuda_dev));
     GLM_TRY(c->ensure_slot_pages(slot, c->slot_len[slot] + n));
     const cudaStream_t s = c->ln.stream;
+    const bool skip_taps = c->skip_next_taps;
+    c->skip_next_taps = false;
+    c->pass_skip_taps = skip_taps;
+    if (c->tp != nullptr && c->tp->c1 != nullptr) {
+        c->tp->c1->skip_next_taps = false;
+        c->tp->c1->pass_skip_taps = skip_taps;
+    }
+
+    // Padded `{128, 256, 384, 512}` Single-Pass Tail Prefill:
+    // Rounds `32 < n <= max_tok` single-GPU prefill tails up to one of 4 static CUDA-graphed buckets
+    // (`m_pad in {128, 256, 384, 512}` capped to `max_tok`), clamping KV/tap writes to `t < n` (`st->n_tok`).
+    static const bool pad_prefill_on = env_u32("LOOPY_GLIMMER_PAD_PREFILL", 1u) != 0u;
+    uint32_t m_pad = n;
+    if (pad_prefill_on && c->fast_prefill && c->tp == nullptr && head_mode != GLM_HEAD_ALL
+        && n > 32u && c->d.head_dim == 128u && (c->d.n_heads / c->d.n_kv_heads) >= 8u) {
+        const uint32_t raw_b = n <= 128u ? 128u : (n <= 256u ? 256u : (n <= 384u ? 384u : 512u));
+        m_pad = raw_b < c->d.max_tok ? raw_b : c->d.max_tok;
+        if (m_pad < n) m_pad = n;
+    }
+
+    Dfl* af = c->attached_dfl;
+    if (af != nullptr) {
+        af->async_injected_valid = false;
+    }
+    static const bool async_dfl_on = env_u32("LOOPY_GLIMMER_ASYNC_TAPS", 1u) != 0u;
+    const bool async_dfl = async_dfl_on && c->tp == nullptr && !skip_taps
+        && head_mode != GLM_HEAD_ALL && af != nullptr && af->finalized
+        && af->inject_stream != nullptr && slot < af->max_slots
+        && af->slot_ctx[slot] == c->slot_len[slot]
+        && m_pad <= af->max_tok
+        && static_cast<uint64_t>(af->slot_ctx[slot]) + n + GLM_MAX_BLOCK <= af->d.ctx_cap
+        && c->d.n_taps > 0u && c->max_tap_layer < c->d.n_layers;
+    c->pass_async_dfl = async_dfl;
+    if (async_dfl) {
+        af->host_step.pos0 = af->slot_ctx[slot];
+        af->host_step.n_tok = n;
+        af->host_step.slot0 = slot;
+        af->host_step.batch_mode = 0u;
+        af->host_step.has_embd_override = 0u;
+        GLM_TRY(cudaMemcpyAsync(
+            af->step, &af->host_step, offsetof(GlmStep, tok_slot), cudaMemcpyHostToDevice, s));
+    }
+
     c->host_step.pos0 = c->slot_len[slot];
     c->host_step.n_tok = n;
     c->host_step.slot0 = slot;
@@ -6925,8 +7388,8 @@ int32_t loopy_glm_forward_slot_sampled(
     c->host_step.n_fa2_tiles = 0u;
     c->ragged_long_ctx = false;
     c->host_step.has_embd_override = embd_override != nullptr ? 1u : 0u;
-    const uint32_t hn = head_mode == GLM_HEAD_NONE ? 0u : (head_mode == GLM_HEAD_LAST ? 1u : n);
-    c->prepare_pass_lora_for_single_slot(slot, n, hn);
+    const uint32_t hn = head_mode == GLM_HEAD_NONE ? 0u : (head_mode == GLM_HEAD_LAST ? 1u : m_pad);
+    c->prepare_pass_lora_for_single_slot(slot, m_pad, hn);
     if (sample_last != nullptr && head_mode == GLM_HEAD_LAST && sample_last->temp > 0.0f && sample_last->top_k != 1u) {
         c->host_step.has_sampling = 1u;
         c->host_step.sample_on[0] = 1u;
@@ -6947,6 +7410,9 @@ int32_t loopy_glm_forward_slot_sampled(
     }
     if (embd_mask != nullptr) {
         memcpy(c->host_step.embd_mask, embd_mask, n * sizeof(uint8_t));
+        if (m_pad > n) {
+            memset(c->host_step.embd_mask + n, 0, (m_pad - n) * sizeof(uint8_t));
+        }
         GLM_TRY(cudaMemcpyAsync(
             c->embd_override,
             embd_override,
@@ -6965,17 +7431,27 @@ int32_t loopy_glm_forward_slot_sampled(
         }
     }
     memcpy(c->host_step.tok, tokens, n * sizeof(uint32_t));
+    if (m_pad > n) {
+        memset(c->host_step.tok + n, 0, (m_pad - n) * sizeof(uint32_t));
+    }
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
-        GLM_TRY(run_forward_tp2(c, n, head_mode, false, false));
+        GLM_TRY(run_forward_tp2(c, m_pad, head_mode, false, false));
     } else {
         GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
-        const uint64_t key = static_cast<uint64_t>(n)
+        const uint64_t key = static_cast<uint64_t>(m_pad)
             | (static_cast<uint64_t>(head_mode) << 32)
             | (c->pass_has_lora ? (1ull << 45) : 0ull)
-            | (c->host_step.pos0 >= 4096u ? (1ull << 47) : 0ull);
-        const bool graph_ok = c->use_graph && (n <= 32u || n == c->d.max_tok);
-        GLM_TRY(run_pass(s, graph_ok, c->graphs, key, [&] { return record_forward(c, n, head_mode, false, false); }));
+            | (c->host_step.pos0 >= 4096u ? (1ull << 47) : 0ull)
+            | (skip_taps ? (1ull << 55) : 0ull)
+            | (async_dfl ? (1ull << 56) : 0ull);
+        const bool graph_ok = c->use_graph
+            && (m_pad <= 32u || m_pad == 128u || m_pad == 256u || m_pad == 384u || m_pad == c->d.max_tok);
+        GLM_TRY(run_pass(s, graph_ok, c->graphs, key, [&] {
+            return record_forward(c, m_pad, head_mode, false, false);
+        }));
     }
+    c->pass_skip_taps = false;
+    c->pass_async_dfl = false;
     if (hn != 0u) {
         GLM_TRY(cudaMemcpyAsync(c->host_step.out_tok, c->step->out_tok, hn * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
         GLM_TRY(cudaMemcpyAsync(c->host_step.out_val, c->step->out_val, hn * sizeof(float), cudaMemcpyDeviceToHost, s));
@@ -6986,6 +7462,12 @@ int32_t loopy_glm_forward_slot_sampled(
     }
     if (out_val != nullptr) {
         memcpy(out_val, c->host_step.out_val, hn * sizeof(float));
+    }
+    if (async_dfl && af != nullptr) {
+        af->async_injected_valid = true;
+        af->async_injected_slot = slot;
+        af->async_injected_pos0 = af->slot_ctx[slot];
+        af->async_injected_n = n;
     }
     c->slot_len[slot] += n;
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
@@ -7707,6 +8189,16 @@ int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out,
             if (n != d.n_taps * d.d || d.n_taps == 0) {
                 return cudaErrorInvalidValue;
             }
+            if (c->bf16_taps) {
+                std::vector<uint16_t> tmp(n);
+                GLM_TRY(cudaMemcpy(
+                    tmp.data(), c->taps_bf16 + static_cast<uint64_t>(tok) * n,
+                    n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                for (uint32_t i = 0; i < n; ++i) {
+                    out[i] = host_bf16_to_f32(tmp[i]);
+                }
+                return cudaSuccess;
+            }
             return cudaMemcpy(out, c->taps + static_cast<uint64_t>(tok) * n, n * sizeof(float), cudaMemcpyDeviceToHost);
         default:
             return cudaErrorInvalidValue;
@@ -7763,9 +8255,18 @@ void loopy_glm_dfl_destroy(uint64_t handle) {
     if (f == nullptr) {
         return;
     }
+    if (f->target != nullptr && f->target->attached_dfl == f) {
+        f->target->attached_dfl = nullptr;
+    }
     cudaSetDevice(f->target->cuda_dev);
     cudaStreamSynchronize(f->ln.stream);
+    if (f->inject_stream != nullptr) {
+        cudaStreamSynchronize(f->inject_stream);
+    }
     destroy_graphs(f->graphs);
+    if (f->ev_tap_ready != nullptr) cudaEventDestroy(f->ev_tap_ready);
+    if (f->ev_inject_done != nullptr) cudaEventDestroy(f->ev_inject_done);
+    if (f->inject_stream != nullptr) cudaStreamDestroy(f->inject_stream);
     f->shortlist_arena.release();
     f->arena.release();
     delete f;
@@ -7906,12 +8407,19 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
             if (mp->wmode == GLM_WMODE_NVFP4) f->has_native_nvfp4 = true;
         }
     }
-    // Keep full 16-bit integer activation precision (`d.act16 != 0`) for DFlash-2's 5-tap block-diffusion
-    // projections (`fc_in = 15,360` + dynamic depthwise conv) unless 8-bit drafter activations are explicitly selected.
-    f->use_nvfp4 = (f->target->d.flags & GLM_FLAG_NVFP4) != 0u && d.act16 == 0u && f->all_fp4_capable
+    // Unlock native Blackwell `sm_120a` `mxf4nvf4` drafter GEMM on native NVFP4 checkpoints
+    // (unless `LOOPY_GLIMMER_DRAFT_ACT` explicitly requested `int16`), keeping full `Int16` fallback
+    // on non-Blackwell GPUs (`sm_80..sm_90`) and non-NVFP4 models.
+    const bool draft_act_forced_i16 = [&] {
+        const char* e = getenv("LOOPY_GLIMMER_DRAFT_ACT");
+        return e != nullptr && (strstr(e, "16") != nullptr);
+    }();
+    const bool dfl_fp4_act_ok = (d.act16 == 0u) || (f->has_native_nvfp4 && !draft_act_forced_i16);
+    f->use_nvfp4 = (f->target->d.flags & GLM_FLAG_NVFP4) != 0u && dfl_fp4_act_ok && f->all_fp4_capable
         && (f->has_native_nvfp4 || d.d >= 2048u) && glm_fast_sm120a_available()
         && env_u32("LOOPY_GLIMMER_DFL_NVFP4", 1u) != 0u;
     if (f->use_nvfp4) {
+        f->ln.act16 = false;
         const uint64_t n_grp_max = kmax / 256u;
         GLM_TRY(ar.alloc(&f->fp4_q1, mt * n_grp_max * 16u));
         GLM_TRY(ar.alloc(&f->fp4_q2, mt * n_grp_max * 16u));
@@ -7919,7 +8427,9 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
         GLM_TRY(ar.alloc(&f->fp4_sf2, mt * n_grp_max * 4u));
         GLM_TRY(ar.alloc(&f->fp4_gscale, mt));
         GLM_TRY(ar.alloc(&f->fp4_usum, mt * n_grp_max));
-        GLM_TRY(ar.alloc(&f->swiglu_buf, nb * d.ff));
+        GLM_TRY(ar.alloc(&f->swiglu_bf16, nb * d.ff));
+        GLM_TRY(ar.alloc(&f->fp4_amax, nb));
+        GLM_TRY(cudaMemset(f->fp4_amax, 0, nb * sizeof(uint32_t)));
     }
     if (const char* e = getenv("LOOPY_GLIMMER_VEC_SMEM")) {
         const long v = atol(e);
@@ -7927,11 +8437,16 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
             f->smem_max = static_cast<uint32_t>(v);
         }
     }
-    if (kmax > f->smem_max) {
-        if (kmax > kVecSmemMax && (d.ff > kVecSmemMax || q_dim > kVecSmemMax || d.d > kVecSmemMax)) {
+    // `fc_in = n_taps * d` (`33,280`) streams directly via `glm_quant_bf16_nvfp4_kernel` or
+    // `glm_quant_taps_int_kernel` with 0 global `f->wide` staging (`68.2 MB` saved!).
+    uint32_t max_non_tap_k = d.d;
+    if (q_dim > max_non_tap_k) max_non_tap_k = q_dim;
+    if (d.ff > max_non_tap_k) max_non_tap_k = d.ff;
+    if (max_non_tap_k > f->smem_max) {
+        if (max_non_tap_k > kVecSmemMax) {
             return cudaErrorInvalidValue;
         }
-        GLM_TRY(ar.alloc(&f->wide, mt * kmax));
+        GLM_TRY(ar.alloc(&f->wide, nb * max_non_tap_k));
     }
     GLM_TRY(ar.alloc(&f->x, nb * d.d));
     GLM_TRY(ar.alloc(&f->f, nb * d.d));
@@ -8024,6 +8539,18 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_vec_kernel), (kVWarps + tk) * sizeof(float)));
     const uint32_t bucket = (vocab + 1023u) / 1024u;
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_topk_kernel), (96u + 2u * GLM_MAX_TOPK + 2048u + 2u * d.top_k * bucket) * sizeof(uint32_t)));
+    if (f->target->tp == nullptr) {
+        if (cudaStreamCreateWithFlags(&f->inject_stream, cudaStreamNonBlocking) == cudaSuccess
+            && cudaEventCreateWithFlags(&f->ev_tap_ready, cudaEventDisableTiming) == cudaSuccess
+            && cudaEventCreateWithFlags(&f->ev_inject_done, cudaEventDisableTiming) == cudaSuccess) {
+            f->target->attached_dfl = f;
+        } else {
+            if (f->ev_tap_ready != nullptr) { cudaEventDestroy(f->ev_tap_ready); f->ev_tap_ready = nullptr; }
+            if (f->ev_inject_done != nullptr) { cudaEventDestroy(f->ev_inject_done); f->ev_inject_done = nullptr; }
+            if (f->inject_stream != nullptr) { cudaStreamDestroy(f->inject_stream); f->inject_stream = nullptr; }
+            cudaGetLastError();
+        }
+    }
     f->finalized = true;
     return cudaSuccess;
 }
@@ -8132,6 +8659,9 @@ int32_t loopy_glm_dfl_truncate_slot(uint64_t handle, uint32_t slot, uint32_t len
     if (f == nullptr) {
         return cudaErrorInvalidValue;
     }
+    if (f->async_injected_valid && f->async_injected_slot == slot) {
+        f->async_injected_valid = false;
+    }
     if (slot < f->max_slots && len < f->slot_ctx[slot]) {
         const uint32_t prev = f->slot_ctx[slot];
         f->slot_ctx[slot] = len;
@@ -8172,6 +8702,9 @@ int32_t loopy_glm_dfl_advance_slot(uint64_t handle, uint32_t slot, uint32_t n) {
         || static_cast<uint64_t>(f->slot_ctx[slot]) + n + GLM_MAX_BLOCK > f->d.ctx_cap) {
         return cudaErrorInvalidValue;
     }
+    if (f->async_injected_valid && f->async_injected_slot == slot) {
+        f->async_injected_valid = false;
+    }
     f->slot_ctx[slot] += n;
     return cudaSuccess;
 }
@@ -8183,6 +8716,13 @@ int32_t loopy_glm_dfl_inject_slot(uint64_t handle, uint32_t slot, uint32_t tok_o
         || static_cast<uint64_t>(f->slot_ctx[slot]) + n + GLM_MAX_BLOCK > f->d.ctx_cap) {
         return cudaErrorInvalidValue;
     }
+    if (tok_off == 0u && f->async_injected_valid && f->async_injected_slot == slot
+        && f->async_injected_pos0 == f->slot_ctx[slot] && f->async_injected_n == n) {
+        f->async_injected_valid = false;
+        f->slot_ctx[slot] += n;
+        return cudaSuccess;
+    }
+    f->async_injected_valid = false;
     GLM_TRY(cudaSetDevice(f->target->cuda_dev));
     const cudaStream_t s = f->ln.stream;
     f->host_step.pos0 = f->slot_ctx[slot];
@@ -8192,7 +8732,8 @@ int32_t loopy_glm_dfl_inject_slot(uint64_t handle, uint32_t slot, uint32_t tok_o
     f->host_step.has_embd_override = 0u;
     GLM_TRY(cudaMemcpyAsync(f->step, &f->host_step, offsetof(GlmStep, tok_slot), cudaMemcpyHostToDevice, s));
     if (tok_off == 0u) {
-        const bool graph_ok = f->target->use_graph && (n <= 32u || n == f->max_tok);
+        const bool graph_ok = f->target->use_graph
+            && (n <= 32u || n == 128u || n == 256u || n == 384u || n == f->max_tok);
         GLM_TRY(run_pass(s, graph_ok, f->graphs, static_cast<uint64_t>(n), [&] { return record_inject(f, 0u, n); }));
     } else {
         GLM_TRY(record_inject(f, tok_off, n));

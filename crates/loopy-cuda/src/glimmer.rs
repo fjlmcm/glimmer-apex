@@ -309,6 +309,7 @@ extern "C" {
         mask_words: *const u32,
         n_words: u32,
     ) -> i32;
+    fn loopy_glm_set_skip_taps(handle: u64, skip: u32) -> i32;
     fn loopy_glm_forward(
         handle: u64,
         tokens: *const u32,
@@ -721,6 +722,14 @@ impl GlmContext {
                 mask_words.as_ptr(),
                 mask_words.len() as u32,
             )
+        })
+    }
+
+    /// Suppresses tap writes and async Stream-2 drafter injection on the next forward pass
+    /// (auto-reset after the pass completes).
+    pub fn set_skip_taps(&mut self, skip: bool) -> Result<()> {
+        check("glimmer set_skip_taps", unsafe {
+            loopy_glm_set_skip_taps(self.handle, u32::from(skip))
         })
     }
 

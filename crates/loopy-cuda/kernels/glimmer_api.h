@@ -148,6 +148,10 @@ typedef struct {
 int32_t loopy_glm_set_logit_mask(
     uint64_t handle, uint32_t mask_slot, const uint32_t* mask_words, uint32_t n_words);
 
+// Suppresses tap capture (and async Stream-2 drafter injection) on the next forward pass when `skip != 0`
+// (used for interior prefill chunks wholly prior to `prompt_len - DF_RING_CAP`).
+int32_t loopy_glm_set_skip_taps(uint64_t handle, uint32_t skip);
+
 int32_t loopy_glm_forward(
     uint64_t handle, const uint32_t* tokens, uint32_t n, uint32_t head_mode, uint32_t* out_tok,
     float* out_val);
