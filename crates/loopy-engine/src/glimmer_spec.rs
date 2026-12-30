@@ -1116,6 +1116,103 @@ pub fn chain_two_block_draft_tree(
     (combined_tok, combined_par)
 }
 
+/// Default minimum cumulative prefix survival probability (`s_surv`) for counting an extra draft
+/// token toward sizing the adaptive static DSpark verification bucket `{64, 128, 256}`.
+pub const DSPARK_DEFAULT_MIN_SURV_PROB: f32 = 0.12;
+
+/// Selects the smallest static CUDA-Graphed DSpark verification bucket `T_verify in {64, 128, 256}`
+/// (clamped to `[n_active, max_pass_tok]`) covering all mandatory anchors plus confident draft positions.
+pub fn choose_dspark_verify_bucket(
+    n_active: usize,
+    k_blk: usize,
+    surv_probs: &[f32],
+    max_verify_lens: &[usize],
+    min_surv_prob: f32,
+    max_pass_tok: usize,
+) -> usize {
+    if n_active == 0 || max_pass_tok == 0 {
+        return 0;
+    }
+    let cap = max_pass_tok.min(256).max(n_active.min(max_pass_tok));
+    let mut worthy_extra = 0usize;
+    for b in 0..n_active {
+        let mlen = max_verify_lens.get(b).copied().unwrap_or(1).min(k_blk);
+        for j in 1..mlen {
+            let p = surv_probs.get(b * k_blk + j).copied().unwrap_or(0.0);
+            if p >= min_surv_prob {
+                worthy_extra += 1;
+            }
+        }
+    }
+    let want = (n_active + worthy_extra).min(cap);
+    let bucket = if want <= 64 {
+        64
+    } else if want <= 128 {
+        128
+    } else {
+        256
+    };
+    bucket.max(n_active).min(max_pass_tok)
+}
+
+/// Partitions a static `t_verify` token verification budget across `n_active` concurrent slots
+/// in `O(B * K)` time via `select_nth_unstable_by`.
+///
+/// Reserves `1` mandatory anchor token (`verify_len[b] >= 1`) per active slot `b`, then allocates
+/// `extra_budget = t_verify - n_active` to the highest-survival draft positions `(b, j)` (`1 <= j < max_verify_lens[b]`).
+/// Because `surv_probs[b * k_blk + j]` is monotonically non-increasing in `j` and ties break strictly
+/// toward smaller `j`, every slot is mathematically guaranteed to receive a contiguous prefix `0..verify_len[b]`.
+pub fn allocate_dspark_verify_lengths(
+    n_active: usize,
+    k_blk: usize,
+    surv_probs: &[f32],
+    max_verify_lens: &[usize],
+    t_verify: usize,
+    min_surv_floor: f32,
+) -> Vec<usize> {
+    if n_active == 0 {
+        return Vec::new();
+    }
+    let mut verify_lens = vec![1usize; n_active];
+    if k_blk <= 1 || t_verify <= n_active {
+        return verify_lens;
+    }
+    let extra_budget = t_verify - n_active;
+    let mut cands: Vec<(f32, u8, u16)> = Vec::with_capacity(n_active * (k_blk - 1));
+    for b in 0..n_active {
+        let mlen = max_verify_lens.get(b).copied().unwrap_or(1).min(k_blk);
+        let mut prev_p = 1.0f32;
+        for j in 1..mlen {
+            let raw_p = surv_probs.get(b * k_blk + j).copied().unwrap_or(0.0);
+            // Enforce strict non-increasing prefix monotonicity even under FP32 rounding.
+            let p = if raw_p.is_finite() {
+                raw_p.clamp(0.0, prev_p)
+            } else {
+                0.0
+            };
+            prev_p = p;
+            if p >= min_surv_floor {
+                cands.push((p, j as u8, b as u16));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return verify_lens;
+    }
+    let take = extra_budget.min(cands.len());
+    if take < cands.len() {
+        cands.select_nth_unstable_by(take, |a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+    }
+    for &(_p, _j, b_u16) in &cands[..take] {
+        verify_lens[b_u16 as usize] += 1;
+    }
+    verify_lens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +1430,85 @@ mod tests {
                 sl.binary_search(&kept_id).is_ok(),
                 "expected CJK/Kana/Code/Special token {kept_id} to be retained"
             );
+        }
+    }
+
+    #[test]
+    fn dspark_allocator_guarantees_contiguous_prefixes_and_static_buckets() {
+        let b_cnt = 32usize;
+        let k_blk = 7usize; // anchor + K=6 drafts
+        let mut surv = vec![0.0f32; b_cnt * k_blk];
+        let mut max_lens = vec![k_blk; b_cnt];
+        for b in 0..b_cnt {
+            surv[b * k_blk] = 2.0;
+            // First 8 users have high code/JSON confidence (0.95^j), next 8 medium (0.65^j),
+            // last 16 high-entropy creative chat (0.18^j), plus equal-probability 1.0 ties on b == 0.
+            let step_p = if b == 0 {
+                1.0f32
+            } else if b < 8 {
+                0.94f32
+            } else if b < 16 {
+                0.65f32
+            } else {
+                0.18f32
+            };
+            let mut cur = 1.0f32;
+            for j in 1..k_blk {
+                cur *= step_p;
+                surv[b * k_blk + j] = cur;
+            }
+        }
+        max_lens[1] = 3; // User 1 only has 2 tokens of room left.
+
+        let bucket = choose_dspark_verify_bucket(
+            b_cnt,
+            k_blk,
+            &surv,
+            &max_lens,
+            DSPARK_DEFAULT_MIN_SURV_PROB,
+            512,
+        );
+        assert!(matches!(bucket, 64 | 128 | 256));
+
+        for &t_verify in &[64usize, 128, 256] {
+            let lens = allocate_dspark_verify_lengths(b_cnt, k_blk, &surv, &max_lens, t_verify, 0.01);
+            assert_eq!(lens.len(), b_cnt);
+            let total: usize = lens.iter().sum();
+            assert!(total <= t_verify && total >= b_cnt);
+            assert_eq!(lens[1], 3.min(lens[1]));
+            assert!(lens[1] <= 3);
+            // High-confidence users must get strictly >= draft length of low-confidence users.
+            assert!(lens[0] >= lens[10]);
+            assert!(lens[2] >= lens[20]);
+
+            // Verify exactness + contiguous prefix property against an explicit full sort!
+            let mut all: Vec<(f32, u8, u16)> = Vec::new();
+            for b in 0..b_cnt {
+                for j in 1..max_lens[b] {
+                    let p = surv[b * k_blk + j];
+                    if p >= 0.01 {
+                        all.push((p, j as u8, b as u16));
+                    }
+                }
+            }
+            all.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            all.truncate((t_verify - b_cnt).min(all.len()));
+            for b in 0..b_cnt {
+                let mut picked_js: Vec<u8> = all
+                    .iter()
+                    .filter(|&&(_, _, ub)| ub as usize == b)
+                    .map(|&(_, j, _)| j)
+                    .collect();
+                picked_js.sort_unstable();
+                assert_eq!(picked_js.len() + 1, lens[b]);
+                for (idx, &j) in picked_js.iter().enumerate() {
+                    assert_eq!(j as usize, idx + 1, "selected positions for user {b} must form contiguous prefix 1..len");
+                }
+            }
         }
     }
 }

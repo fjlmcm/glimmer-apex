@@ -186,6 +186,15 @@ int32_t loopy_glm_step_batch_spec_masked(
     const uint32_t* cand_tokens, const uint32_t* cand_offsets, const uint32_t* cand_counts,
     const GlmSampleParam* sample_params, const int32_t* cand_mask_slots,
     uint32_t* out_emitted, uint32_t* out_counts);
+// DSpark Confidence-Gated Static-Graphed Ragged Target Verification (`t_verify` in `{64, 128, 256}`):
+// packs `total_m = sum(cand_counts[i]) <= t_verify` ragged candidate prefixes into a static `t_verify`-token
+// CUDA Graph (padding `[total_m .. t_verify)` with `tok_slot = 0xFFFFFFFFu` short-circuiting KV reads/writes),
+// performs greedy/sampled prefix matching, and executes 1 static Ragged Context KV Scatter Graph (`0.23 ms`).
+int32_t loopy_glm_step_batch_dspark(
+    uint64_t handle, uint64_t dfl_handle, uint32_t n_active, const uint32_t* slots,
+    const uint32_t* cand_tokens, const uint32_t* cand_offsets, const uint32_t* cand_counts,
+    uint32_t t_verify, const GlmSampleParam* sample_params, const int32_t* cand_mask_slots,
+    uint32_t* out_emitted, uint32_t* out_counts);
 
 // ---- Sub-Millisecond Per-Request Hot-Swappable Multi-LoRA ----
 
@@ -356,6 +365,13 @@ int32_t loopy_glm_dfl_draft_chained_slot(
 int32_t loopy_glm_dfl_draft_batch(
     uint64_t handle, uint32_t n_active, const uint32_t* slots, const uint32_t* anchors,
     uint32_t k_draft, uint32_t* out_drafts);
+// Batched DFlash-2 draft + GPU Top-16 conditional softmax selector walk across `n_active` (`1..=128`) slots.
+// Writes `n_active * (k_draft + 1)` token IDs (`[anchor_i, d_{i,0}, ..., d_{i,k_draft-1}]`) into `out_draft_ids`
+// and `n_active * (k_draft + 1)` monotonic cumulative survival probabilities (`2.0f` at slot 0 anchor,
+// `s_surv *= conf` for `1..=k_draft`) into `out_surv_probs`.
+int32_t loopy_glm_dfl_draft_batch_dspark(
+    uint64_t handle, uint32_t n_active, const uint32_t* slots, const uint32_t* anchors,
+    uint32_t k_draft, uint32_t* out_draft_ids, float* out_surv_probs);
 int32_t loopy_glm_dfl_lattice(uint64_t handle, uint32_t* cand, float* scores, uint32_t n_slots);
 int32_t loopy_glm_dfl_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_dfl_device_bytes(uint64_t handle, uint64_t* out);

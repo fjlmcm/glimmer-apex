@@ -385,6 +385,20 @@ extern "C" {
         out_emitted: *mut u32,
         out_counts: *mut u32,
     ) -> i32;
+    fn loopy_glm_step_batch_dspark(
+        handle: u64,
+        dfl_handle: u64,
+        n_active: u32,
+        slots: *const u32,
+        cand_tokens: *const u32,
+        cand_offsets: *const u32,
+        cand_counts: *const u32,
+        t_verify: u32,
+        sample_params: *const GlmSampleParam,
+        cand_mask_slots: *const i32,
+        out_emitted: *mut u32,
+        out_counts: *mut u32,
+    ) -> i32;
     fn loopy_glm_lora_add(handle: u64, alpha_over_rank: f32, out_lora_id: *mut u32) -> i32;
     fn loopy_glm_lora_set_proj(
         handle: u64,
@@ -516,6 +530,15 @@ extern "C" {
         anchors: *const u32,
         k_draft: u32,
         out_drafts: *mut u32,
+    ) -> i32;
+    fn loopy_glm_dfl_draft_batch_dspark(
+        handle: u64,
+        n_active: u32,
+        slots: *const u32,
+        anchors: *const u32,
+        k_draft: u32,
+        out_draft_ids: *mut u32,
+        out_surv_probs: *mut f32,
     ) -> i32;
     fn loopy_glm_dfl_read(handle: u64, what: u32, tok: u32, out: *mut f32, n: u32) -> i32;
     fn loopy_glm_dfl_device_bytes(handle: u64, out: *mut u64) -> i32;
@@ -1026,6 +1049,60 @@ impl GlmContext {
         })
     }
 
+    /// DSpark Confidence-Gated Static-Graphed Ragged Target Verification (`t_verify` in `{64, 128, 256}`)
+    /// + prefix match + Static-Graphed Ragged DFlash-2 Context KV Scatter (`0.23 ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_dspark(
+        &mut self,
+        dfl: Option<&mut GlmDrafter>,
+        slots: &[u32],
+        cand_tokens: &[u32],
+        cand_offsets: &[u32],
+        cand_counts: &[u32],
+        t_verify: u32,
+        sample_params: Option<&[GlmSampleParam]>,
+        cand_mask_slots: Option<&[i32]>,
+        out_emitted: &mut [u32],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        let n = slots.len();
+        if n == 0
+            || cand_offsets.len() < n
+            || cand_counts.len() < n
+            || out_counts.len() < n
+            || cand_tokens.is_empty()
+            || cand_tokens.len() > t_verify as usize
+            || t_verify as usize > self.desc.max_tok as usize
+            || out_emitted.len() < cand_tokens.len()
+            || sample_params.is_some_and(|sp| sp.len() < n)
+            || cand_mask_slots.is_some_and(|ms| ms.len() < cand_tokens.len())
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "glimmer step_batch_dspark invalid buffers (n_active={n}, total_cands={}, t_verify={t_verify})",
+                cand_tokens.len()
+            )));
+        }
+        let dfl_h = dfl.map_or(0u64, |d| d.handle);
+        let sp_ptr = sample_params.map_or(std::ptr::null(), |sp| sp.as_ptr());
+        let ms_ptr = cand_mask_slots.map_or(std::ptr::null(), |ms| ms.as_ptr());
+        check("glimmer step_batch_dspark", unsafe {
+            loopy_glm_step_batch_dspark(
+                self.handle,
+                dfl_h,
+                n as u32,
+                slots.as_ptr(),
+                cand_tokens.as_ptr(),
+                cand_offsets.as_ptr(),
+                cand_counts.as_ptr(),
+                t_verify,
+                sp_ptr,
+                ms_ptr,
+                out_emitted.as_mut_ptr(),
+                out_counts.as_mut_ptr(),
+            )
+        })
+    }
+
     /// Runs `slots.len()` ragged suffix passes in a single 52-layer forward pass, executes a sparse
     /// `slots.len()`-row LM Head GEMM, and computes exact 202K-vocab Softmax, Shannon entropy,
     /// and calibrated codebook probabilities in GPU L2 cache.
@@ -1442,6 +1519,44 @@ impl GlmDrafter {
                 anchors.as_ptr(),
                 k_draft,
                 out_drafts.as_mut_ptr(),
+            )
+        })
+    }
+
+    /// Batched DFlash-2 draft + GPU Top-16 conditional softmax selector walk across `slots.len()` slots,
+    /// writing `n * (k_draft + 1)` token IDs (`[anchor, d_0, ..., d_{K-1}]`) and cumulative survival probabilities.
+    pub fn draft_batch_dspark(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        k_draft: u32,
+        out_draft_ids: &mut [u32],
+        out_surv_probs: &mut [f32],
+    ) -> Result<()> {
+        let n = slots.len();
+        let k_blk = k_draft as usize + 1;
+        let need = n * k_blk;
+        if n == 0
+            || anchors.len() != n
+            || k_draft == 0
+            || out_draft_ids.len() < need
+            || out_surv_probs.len() < need
+        {
+            return Err(CudaError::InvalidArgument(format!(
+                "drafter draft_batch_dspark mismatch: n={n}, k={k_draft}, ids={}, surv={}",
+                out_draft_ids.len(),
+                out_surv_probs.len()
+            )));
+        }
+        check("drafter draft_batch_dspark", unsafe {
+            loopy_glm_dfl_draft_batch_dspark(
+                self.handle,
+                n as u32,
+                slots.as_ptr(),
+                anchors.as_ptr(),
+                k_draft,
+                out_draft_ids.as_mut_ptr(),
+                out_surv_probs.as_mut_ptr(),
             )
         })
     }

@@ -2618,8 +2618,8 @@ fn run_glimmer_batch_drain<'a>(
     let mut batch_rooms: Vec<usize> = Vec::with_capacity(max_slots);
     let mut batch_sample_params: Vec<loopy_cuda::glimmer::GlmSampleParam> = Vec::with_capacity(max_slots);
     let mut batch_out_toks: Vec<u32> = Vec::with_capacity(max_slots);
-    let mut batch_spec_out: Vec<Vec<u32>> = Vec::with_capacity(16);
-    let default_spec_c = (engine.dfl_max_slots() as usize).min(12);
+    let mut batch_spec_out: Vec<Vec<u32>> = Vec::with_capacity(max_slots.min(96));
+    let default_spec_c = (engine.dfl_max_slots() as usize).min(88);
     let batch_spec_max_c: usize = std::env::var("LOOPY_GLIMMER_BATCH_SPEC_MAX")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -3524,9 +3524,12 @@ fn run_glimmer_batch_drain<'a>(
             break;
         }
 
+        let kv_spec_ok = total_pages == 0
+            || (engine.free_pages().unwrap_or(0) as usize) > batch_slots.len() / 2 + 4;
         let use_batch_spec = draft_len > 0
             && batch_spec_max_c > 0
             && batch_slots.len() <= batch_spec_max_c
+            && kv_spec_ok
             && !any_has_penalties
             && batch_rooms.iter().any(|&r| r > 1);
 

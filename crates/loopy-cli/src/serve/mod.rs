@@ -645,7 +645,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
                     )?;
                     let parallel = args
                         .parallel
-                        .unwrap_or(64)
+                        .unwrap_or(80)
                         .clamp(1, loopy_cuda::glimmer::GLM_MAX_SLOTS);
                     args.max_queue = args.max_queue.max(parallel * 4);
                     let eff_ctx = if args.ctx_size == 0 { 1_048_576 } else { args.ctx_size };

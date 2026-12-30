@@ -49,6 +49,7 @@ struct GlmStep {
     float tok_lora_scale[GLM_MAX_TOK];
     float head_lora_scale[GLM_MAX_TOK];
     uint32_t tok[GLM_MAX_TOK];
+    uint32_t tap_src_idx[GLM_MAX_TOK]; // ragged tap row index for batched context KV scatter
     GlmFa2Tile fa2_tiles[GLM_MAX_FA2_TILES];
     uint32_t out_tok[GLM_MAX_TOK];
     float out_val[GLM_MAX_TOK];
@@ -416,8 +417,10 @@ struct GlmNvfp4SwigluArgs {
 
 // BF16 -> NVFP4 activation quantizer arguments (for pre-reduced SwiGLU BF16 or BF16 DFlash-2 taps).
 struct GlmNvfp4QuantBf16Args {
-    const uint16_t* h_bf16; // [n_tok][k]
-    uint32_t* amax_u32;     // optional pre-computed row max bits (read & reset to 0 when non-null)
+    const GlmStep* st;          // optional step pointer (`tok_slot[t] == 0xFFFFFFFFu` -> zero-pad ragged slot)
+    const uint32_t* src_row_map;// optional ragged tap source row index `src_t = src_row_map[t]`
+    const uint16_t* h_bf16;     // [n_tok][k]
+    uint32_t* amax_u32;         // optional pre-computed row max bits (read & reset to 0 when non-null)
     uint2* q1;
     uint2* q2;
     uint32_t* sf1;
@@ -428,6 +431,41 @@ struct GlmNvfp4QuantBf16Args {
     uint32_t n_groups;
     uint32_t group_stride;
     uint32_t two_term;
+};
+
+// Fast 4-Warp GQA-16 Double-Buffered cp.async Batched Decode & DSpark Ragged Verify Attention (HD = 128).
+struct GlmFastBatchAttnArgs {
+    const GlmStep* st;
+    const float* y;
+    const float* q_norm;
+    const float* freq;
+    const __half* kv_k;
+    const __half* kv_v;
+    const uint8_t* kv_k8;
+    const uint8_t* kv_v8;
+    const uint8_t* kv_k4;
+    const uint8_t* kv_v4;
+    const __half* kv_ks;
+    const __half* kv_vs;
+    const uint32_t* page_table;
+    uint32_t max_pages;
+    uint32_t ring_tiles;
+    float* part;           // used only when n_split > 1
+    float* out;
+    uint64_t y_seg_stride;
+    uint32_t y_seg;
+    uint32_t y_stride;
+    uint32_t q_off;
+    uint32_t gate_off;
+    uint32_t n_tok;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t neox;
+    uint32_t n_split;      // 1 = single-pass direct gated output; >1 = split-KV + deterministic merge
+    float eps;
+    float kq_scale;
 };
 
 // 2-Stage 1-Bit Sign-Screened LM Head arguments (glimmer_fast.cu).
@@ -493,6 +531,7 @@ cudaError_t glm_launch_build_head_sign_index(cudaStream_t stream, const GlmHeadS
 cudaError_t glm_launch_head_sign_screen(cudaStream_t stream, bool pdl, const GlmHeadSignScreenArgs& a);
 cudaError_t glm_launch_head_indexed_gemm(cudaStream_t stream, bool pdl, const GlmHeadIndexedGemmArgs& a);
 cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const GlmFastPrefillAttnArgs& a);
+cudaError_t glm_launch_fast_batch_attn(cudaStream_t stream, bool pdl, const GlmFastBatchAttnArgs& a);
 cudaError_t glm_launch_fast_tree_attn(cudaStream_t stream, bool pdl, const GlmFastTreeAttnArgs& a);
 cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
 cudaError_t glm_launch_nvfp4_quant(cudaStream_t stream, bool pdl, uint32_t n_tok, const GlmNvfp4QuantArgs& a);

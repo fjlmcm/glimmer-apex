@@ -37,9 +37,9 @@ use crate::cuda::glimmer_vision::CudaGlimmerVision;
 use crate::error::{EngineError, Result};
 use crate::glimmer_mm::{GlimmerImageSpan, GlimmerRawImage};
 use crate::glimmer_spec::{
-    build_drafter_shortlist, chain_two_block_draft_tree, draft_tree_with_graft_and_sam,
-    spine_cumulative_prob, SamLookup, DEFAULT_DRAFTER_SHORTLIST_LEN,
-    TWO_BLOCK_CHAIN_MIN_SPINE_PROB,
+    allocate_dspark_verify_lengths, build_drafter_shortlist, chain_two_block_draft_tree,
+    choose_dspark_verify_bucket, draft_tree_with_graft_and_sam, spine_cumulative_prob, SamLookup,
+    DEFAULT_DRAFTER_SHORTLIST_LEN, DSPARK_DEFAULT_MIN_SURV_PROB, TWO_BLOCK_CHAIN_MIN_SPINE_PROB,
 };
 use crate::speculative::StopReason;
 
@@ -3835,21 +3835,41 @@ impl CudaGlimmerEngine {
             self.detach_single_stream_slot0();
         }
 
-        let default_k = match n_active {
-            1 => 15,
-            2 => 7,
-            3..=4 => 5,
-            5..=8 => 3,
-            _ => 2,
+        let dspark_mode = std::env::var("LOOPY_GLIMMER_DSPARK")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let use_dspark = match dspark_mode.as_deref() {
+            Some("0" | "off" | "false") => false,
+            Some("force" | "always") => n_active >= 2 && n_active <= self.opts.max_tok.min(256),
+            _ => n_active >= 9 && n_active <= self.opts.max_tok.min(96),
+        };
+
+        let default_k = if use_dspark {
+            if n_active <= 64 { 6 } else { 5 }
+        } else {
+            match n_active {
+                1 => 15,
+                2 => 7,
+                3..=4 => 5,
+                5..=8 => 3,
+                _ => 2,
+            }
         };
         let env_k = std::env::var("LOOPY_GLIMMER_BATCH_DRAFT_K")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
-        let k_dfl = env_k
-            .unwrap_or(default_k)
-            .min(draft_cap)
-            .min(self.max_draft())
-            .min((128usize / n_active.max(1)).saturating_sub(1));
+        let k_dfl = if use_dspark {
+            env_k
+                .unwrap_or(default_k)
+                .min(draft_cap)
+                .min(self.max_draft())
+        } else {
+            env_k
+                .unwrap_or(default_k)
+                .min(draft_cap)
+                .min(self.max_draft())
+                .min((128usize / n_active.max(1)).saturating_sub(1))
+        };
 
         let dfl_cap = self.dfl_max_slots();
         let mut slot_seq_lens = vec![0usize; n_active];
@@ -4083,6 +4103,153 @@ impl CudaGlimmerEngine {
                     }
                 }
             }
+        }
+
+        // ---- DSpark Confidence-Gated Static-Graphed Ragged Verification (`B = 9..96, K = 5..6, T_verify in {64, 128, 256}`) ----
+        if use_dspark && !sub_slots.is_empty() && k_dfl > 0 {
+            let k_blk = k_dfl + 1;
+            let mut sub_ids = vec![0u32; sub_slots.len() * k_blk];
+            let mut sub_surv = vec![0.0f32; sub_slots.len() * k_blk];
+            if let Some(d) = &mut self.drafter {
+                d.dfl.draft_batch_dspark(
+                    &sub_slots,
+                    &sub_anchors,
+                    k_dfl as u32,
+                    &mut sub_ids,
+                    &mut sub_surv,
+                )?;
+            }
+
+            let mut full_ids = vec![0u32; n_active * k_blk];
+            let mut full_surv = vec![0.0f32; n_active * k_blk];
+            let mut max_verify_lens = vec![1usize; n_active];
+            let mut per_slot_masks: Vec<Vec<Option<Arc<Vec<u32>>>>> = Vec::with_capacity(n_active);
+            let mut sub_pos = 0usize;
+
+            for i in 0..n_active {
+                full_ids[i * k_blk] = anchors[i];
+                full_surv[i * k_blk] = 2.0;
+                let ctx_room = self.opts.ctx_len.saturating_sub(slot_seq_lens[i] + 1);
+                let draft_room = max_rooms[i].saturating_sub(1).min(ctx_room).min(k_dfl);
+                let has_sub = sub_pos < sub_idx.len() && sub_idx[sub_pos] == i;
+                if has_sub && draft_room > 0 {
+                    let s_off = sub_pos * k_blk;
+                    let proposed = &sub_ids[s_off + 1..s_off + 1 + draft_room];
+                    let (keep_drafts, slot_masks) = filter_slot_drafts(i, proposed);
+                    let keep = keep_drafts.min(proposed.len());
+                    full_ids[i * k_blk + 1..i * k_blk + 1 + keep]
+                        .copy_from_slice(&proposed[..keep]);
+                    full_surv[i * k_blk + 1..i * k_blk + 1 + keep]
+                        .copy_from_slice(&sub_surv[s_off + 1..s_off + 1 + keep]);
+                    max_verify_lens[i] = 1 + keep;
+                    per_slot_masks.push(slot_masks);
+                } else {
+                    let (_, slot_masks) = filter_slot_drafts(i, &[]);
+                    per_slot_masks.push(slot_masks);
+                }
+                if has_sub {
+                    sub_pos += 1;
+                }
+            }
+
+            let min_surv = std::env::var("LOOPY_GLIMMER_DSPARK_MIN_SURV")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(DSPARK_DEFAULT_MIN_SURV_PROB);
+            let t_verify_ovr = std::env::var("LOOPY_GLIMMER_DSPARK_TVERIFY")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v >= n_active && v <= self.opts.max_tok);
+            let t_verify = t_verify_ovr.unwrap_or_else(|| {
+                choose_dspark_verify_bucket(
+                    n_active,
+                    k_blk,
+                    &full_surv,
+                    &max_verify_lens,
+                    min_surv,
+                    self.opts.max_tok,
+                )
+            });
+            let verify_lens = allocate_dspark_verify_lengths(
+                n_active,
+                k_blk,
+                &full_surv,
+                &max_verify_lens,
+                t_verify,
+                0.02,
+            );
+
+            let mut cand_tokens: Vec<u32> = Vec::with_capacity(t_verify);
+            let mut cand_offsets: Vec<u32> = Vec::with_capacity(n_active);
+            let mut cand_counts: Vec<u32> = Vec::with_capacity(n_active);
+            let mut cand_mask_slots: Vec<i32> = Vec::with_capacity(t_verify);
+            let mut uploaded_masks: Vec<(usize, u32)> = Vec::new();
+            let mut next_mask_row: u32 = 0;
+            let mut any_cand_masked = false;
+
+            for i in 0..n_active {
+                let off = cand_tokens.len() as u32;
+                let cnt = verify_lens[i].max(1);
+                cand_offsets.push(off);
+                cand_counts.push(cnt as u32);
+                cand_tokens.extend_from_slice(&full_ids[i * k_blk..i * k_blk + cnt]);
+                let slot_masks = &per_slot_masks[i];
+                for j in 0..cnt {
+                    if let Some(Some(mask_arc)) = slot_masks.get(j) {
+                        let ptr_key = Arc::as_ptr(mask_arc) as usize;
+                        let row = if let Some(&(_, existing_row)) =
+                            uploaded_masks.iter().find(|&&(p, _)| p == ptr_key)
+                        {
+                            existing_row
+                        } else if (next_mask_row as usize) < GLM_MAX_TOK {
+                            let r = next_mask_row;
+                            next_mask_row += 1;
+                            self.ctx.set_logit_mask(r, mask_arc)?;
+                            uploaded_masks.push((ptr_key, r));
+                            r
+                        } else {
+                            u32::MAX
+                        };
+                        if row != u32::MAX {
+                            any_cand_masked = true;
+                            cand_mask_slots.push(row as i32);
+                        } else {
+                            cand_mask_slots.push(-1);
+                        }
+                    } else {
+                        cand_mask_slots.push(-1);
+                    }
+                }
+            }
+
+            let total_m = cand_tokens.len();
+            self.out_tok.resize(t_verify.max(GLM_MAX_TOK), 0);
+            let mut out_counts = vec![0u32; n_active];
+            self.ctx.step_batch_dspark(
+                self.drafter.as_mut().map(|d| &mut d.dfl),
+                slots,
+                &cand_tokens,
+                &cand_offsets,
+                &cand_counts,
+                t_verify as u32,
+                sample_params,
+                if any_cand_masked {
+                    Some(&cand_mask_slots)
+                } else {
+                    None
+                },
+                &mut self.out_tok[..total_m],
+                &mut out_counts,
+            )?;
+
+            out_per_slot.resize_with(n_active, Vec::new);
+            for i in 0..n_active {
+                let off = cand_offsets[i] as usize;
+                let cnt = out_counts[i] as usize;
+                out_per_slot[i].clear();
+                out_per_slot[i].extend_from_slice(&self.out_tok[off..off + cnt]);
+            }
+            return Ok(());
         }
 
         let mut dfl_drafts: Vec<u32> = Vec::new();
