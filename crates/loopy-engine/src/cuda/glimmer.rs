@@ -125,10 +125,10 @@ pub struct GlimmerCudaOptions {
     /// Draft tokens of a speculative step that has no lookup extension, checked as a tree
     /// built from the drafter's candidate lattice ([`draft_tree`]) instead of its single
     /// greedy chain. When [`Self::tree_auto`] is enabled (`from_env` default), native `NVFP4`
-    /// checkpoints auto-select `47` (`M = 48`) while `G256`/`G64` checkpoints auto-select `15` (`M = 16`).
+    /// checkpoints auto-select `23` (`M = 24`) while `G256`/`G64` checkpoints auto-select `15` (`M = 16`).
     pub tree_nodes: usize,
     /// When `true` and `LOOPY_GLIMMER_TREE` is unset, `CudaGlimmerEngine::load` selects the
-    /// hardware-optimal `tree_nodes` (`47` for native `NVFP4`, `15` for `G256`/`G64`).
+    /// hardware-optimal `tree_nodes` (`23` for native `NVFP4`, `15` for `G256`/`G64`).
     pub tree_auto: bool,
     /// Dynamically select `M in {16, 32, 48}` (`15`, `31`, or `47` tree nodes) per speculative round
     /// from cumulative selector reach probability (`LOOPY_GLIMMER_ADAPTIVE_TREE=1`).
@@ -212,7 +212,7 @@ impl Default for GlimmerCudaOptions {
             lookup_ramp: 2,
             tree_nodes: 15,
             tree_auto: false,
-            adaptive_tree: true,
+            adaptive_tree: false,
             drafter_shortlist: DEFAULT_DRAFTER_SHORTLIST_LEN,
             cvec_path: None,
             cvec_scale: 1.0,
@@ -1462,7 +1462,7 @@ impl CudaGlimmerEngine {
             let is_native_nvfp4 = gguf
                 .require_tensor("blk.0.ffn_down.weight")
                 .is_ok_and(|t| t.ggml_type == GgmlType::NVFP4);
-            opts.tree_nodes = if is_native_nvfp4 { 47 } else { 15 };
+            opts.tree_nodes = if is_native_nvfp4 { 23 } else { 15 };
         }
         Ok(Self {
             vision,
@@ -1518,23 +1518,11 @@ impl CudaGlimmerEngine {
         if !all_swa && !no_swa {
             return Err(EngineError::Unsupported("drafter with mixed sliding-window and global layers".into()));
         }
-        // On Blackwell `sm_120` with native `NVFP4` drafter weights, automatically unlock 8-bit/NVFP4
-        // drafter activations (`act16 = 0 -> f->use_nvfp4 = true`) unless `LOOPY_GLIMMER_DRAFT_ACT`
-        // explicitly requested `int16`, keeping `Int16` fallback for non-Blackwell (`sm_80..sm_90`).
-        let has_nvfp4_drafter = gguf
-            .tensor("fc.weight")
-            .is_some_and(|t| t.ggml_type == GgmlType::NVFP4);
-        let sm120_dev = loopy_cuda::CudaDevice::new(0)
-            .ok()
-            .is_some_and(|dev| dev.info().major == 12);
-        if self.opts.nvfp4 > 0
-            && sm120_dev
-            && has_nvfp4_drafter
-            && self.opts.drafter_act == GlimmerActQuant::Int16
-            && std::env::var("LOOPY_GLIMMER_DRAFT_ACT").is_err()
-        {
-            self.opts.drafter_act = GlimmerActQuant::Int8;
-        }
+        // Preserve 16-bit (`Int16`) DFlash-2 drafter activations by default across all architectures
+        // (including Blackwell `sm_120a`): physical `RTX PRO 6000 Blackwell` silicon benchmarks
+        // confirmed `Int16` drafter activations preserve `7.66 tok/step` acceptance (`407.0 tok/s`
+        // non-lookup mean) vs `6.82 tok/step` on `Int8` and `1.09 tok/step` on 4-bit `NVFP4`
+        // drafter activations due to post-tap / dynamic-conv activation dynamic range.
         let desc = GlmDflDesc {
             n_layers: cfg.n_layers as u32,
             d: d as u32,

@@ -7734,7 +7734,7 @@ int32_t loopy_glm_finalize(uint64_t handle) {
             const bool want_head_screen = c->head.tiles != nullptr && c->tp == nullptr
                 && (c->head.wmode == GLM_WMODE_NVFP4 || c->head.wmode == GLM_WMODE_G256)
                 && d.vocab >= 32768u && d.d >= 2048u && d.act16 == 0u
-                && env_u32("LOOPY_GLIMMER_HEAD_SCREEN", 1u) != 0u;
+                && env_u32("LOOPY_GLIMMER_HEAD_SCREEN", 0u) != 0u;
             const uint64_t screen_reserve_b = want_head_screen ? (216ull * 1024ull * 1024ull) : 0ull;
             const uint64_t dfl_extra_slots_b = (d.n_taps > 0u && d.cuda_device == 0u && c->max_slots > 16u)
                 ? (static_cast<uint64_t>(c->max_slots - 16u) * 6ull * 1024ull * 1024ull)
@@ -7824,7 +7824,7 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     if (c->head.tiles != nullptr && c->tp == nullptr
         && (c->head.wmode == GLM_WMODE_NVFP4 || c->head.wmode == GLM_WMODE_G256)
         && d.vocab >= 32768u && d.d >= 2048u && d.act16 == 0u
-        && env_u32("LOOPY_GLIMMER_HEAD_SCREEN", 1u) != 0u) {
+        && env_u32("LOOPY_GLIMMER_HEAD_SCREEN", 0u) != 0u) {
         const uint64_t n_tiles_head = static_cast<uint64_t>(c->head.n_rt) * c->head.n_groups;
         const uint64_t sign_bytes = n_tiles_head * (32ull * sizeof(uint4) + 8ull * sizeof(uint32_t));
         const uint64_t scratch_bytes = static_cast<uint64_t>(256u) * c->head.n_rt * sizeof(float)
@@ -10224,7 +10224,7 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
     const bool dfl_fp4_act_ok = (d.act16 == 0u) || (f->has_native_nvfp4 && !draft_act_forced_i16);
     f->use_nvfp4 = (f->target->d.flags & GLM_FLAG_NVFP4) != 0u && dfl_fp4_act_ok && f->all_fp4_capable
         && (f->has_native_nvfp4 || d.d >= 2048u) && glm_fast_sm120a_available()
-        && env_u32("LOOPY_GLIMMER_DFL_NVFP4", 1u) != 0u;
+        && env_u32("LOOPY_GLIMMER_DFL_NVFP4", 0u) != 0u;
     if (f->use_nvfp4) {
         f->ln.act16 = false;
         const uint64_t n_grp_max = kmax / 256u;
