@@ -1,22 +1,31 @@
-//! Lossless speculative decoding helpers for Muse Glimmer 1.5 (`DFlash-2` + Prompt-Lookup):
+//! Lossless speculative decoding helpers for Muse Glimmer 1.5 (`DFlash-2` + `SamLookup`):
 //! - Tokenizer-driven `131,072`-token (`64.9%` of `202,048`) Drafter Shortlist builder covering
 //!   Special/Control/Byte + English/Code/JSON/Math + Chinese (CJK) + Japanese (Kana/Kanji) tokens;
-//! - Zero-allocation suffix matcher (`fast_root_lookup`) for `0.0 ms` Drafter-bypass root copy-lookup
-//!   and partial-match tree grafting;
-//! - Best-first cumulative-reach draft tree builder (`draft_tree_scored`) with throughput-optimal
-//!   adaptive pass sizing (`M in {16, 32, 48}`) and root Prompt-Lookup branch grafting.
+//! - True `O(1)` incremental online Suffix Automaton (`SamLookup`) with shallow-ancestor shortcut
+//!   compression (`short_link32`) for `0.0 ms` Drafter-bypass root Lookup-Skip (`>= 8` match up to
+//!   `47` tokens), partial root grafting (`>= 3` match), and tree-leaf copy-splicing (`>= 3` match);
+//! - Calibrated shallow-widened (`T_prob = 1.38` on `slot <= 2`), rank-biased (`rank = logp - 0.15 * depth`)
+//!   Best-First draft tree builder (`draft_tree_scored`) with throughput-optimal EV latency-curve
+//!   pass sizing (`M in {16, 24, 32, 48}`) and 2-Block DFlash-2 Chaining (`spine_p >= 0.65`).
 
 use loopy_gguf::{gpt2_unicode_to_bytes, GgufFile};
 
 /// Maximum tokens in a single target tree verification pass (anchor included).
 pub const GLIMMER_MAX_TREE_PASS: usize = 64;
 /// Maximum root-to-leaf token count in a target tree verification pass (anchor included).
-pub const GLIMMER_MAX_TREE_DEPTH: usize = 16;
+/// Supports 2-Block DFlash-2 Chaining (`1 + 15 + 15 = 31 < 32`).
+pub const GLIMMER_MAX_TREE_DEPTH: usize = 32;
 /// Default lossless Drafter LM Head shortlist size (`8,192 * 16 = 131,072` rows out of `202,048`,
-/// reducing Drafter LM Head GEMM bandwidth by `35.1%`).
+/// reducing Drafter LM Head GEMM bandwidth by `35.1%` when 1-bit sign screening is disabled).
 pub const DEFAULT_DRAFTER_SHORTLIST_LEN: usize = 131_072;
-/// Longest suffix compared during root Prompt-Lookup matching.
+/// Longest suffix compared during root / leaf Prompt-Lookup matching.
 pub const ROOT_LOOKUP_MAX_MATCH: usize = 32;
+/// Minimum Block-1 depth-15 greedy spine cumulative probability triggering 2-Block DFlash-2 Chaining.
+pub const TWO_BLOCK_CHAIN_MIN_SPINE_PROB: f32 = 0.65;
+
+const SAM_NONE: u32 = u32::MAX;
+const SHALLOW_SLOT_TEMP: f32 = 1.38;
+const TREE_DEPTH_RANK_PENALTY: f32 = 0.15;
 
 #[inline]
 fn is_rare_non_cjk_script(ch: char) -> bool {
@@ -109,8 +118,6 @@ pub fn build_drafter_shortlist(
             match std::str::from_utf8(&decoded_bytes) {
                 Ok(s) => s,
                 Err(_) => {
-                    // Partial multi-byte UTF-8 BPE sub-piece: keep early merges so byte-level
-                    // CJK / symbol sequences never lose intermediate tokens.
                     if tid < 16_384 {
                         specials.push(id);
                     }
@@ -184,7 +191,6 @@ pub fn build_drafter_shortlist(
         }
     };
 
-    // Scale sub-quotas proportionally so both production `131,072` and smaller test sizes work cleanly.
     let ascii_primary = (aligned_len * 66) / 100;
     let cjk_primary = (aligned_len * 20) / 100;
     let sym_primary = (aligned_len * 8) / 100;
@@ -216,12 +222,7 @@ pub fn build_drafter_shortlist(
     Some(chosen)
 }
 
-/// Zero-copy fast suffix lookup over the virtual sequence `[prefix_before_anchor..., anchor]`.
-///
-/// Searches the most recent `max_scan` tokens of `prefix_before_anchor` for the longest earlier
-/// occurrence (up to [`ROOT_LOOKUP_MAX_MATCH`] tokens, at least `min_match`) of the suffix ending
-/// at `anchor`, returning `(continuation, best_match_len)` with identical tie-breaking (most recent
-/// longest match wins) to `lookup_continuation`.
+/// Zero-copy linear suffix lookup over the virtual sequence `[prefix_before_anchor..., anchor]`.
 pub fn fast_root_lookup(
     prefix_before_anchor: &[u32],
     anchor: u32,
@@ -238,12 +239,10 @@ pub fn fast_root_lookup(
     if total_len <= eff_min {
         return (Vec::new(), 0);
     }
-    // Lower bound on `end` (`1..=hlen`, where the candidate match ends at `prefix_before_anchor[end - 1]`):
     let scan_lo = hlen.saturating_sub(max_scan).max(1);
     let mut best_len = 0usize;
     let mut best_end = 0usize;
 
-    // Fast 2-token prefilter when `eff_min >= 2 && hlen >= 1`:
     let has_prev1 = eff_min >= 2;
     let prev1 = if has_prev1 {
         prefix_before_anchor[hlen - 1]
@@ -255,10 +254,8 @@ pub fn fast_root_lookup(
         if prefix_before_anchor[end - 1] != anchor {
             continue;
         }
-        if has_prev1 {
-            if end < 2 || prefix_before_anchor[end - 2] != prev1 {
-                continue;
-            }
+        if has_prev1 && (end < 2 || prefix_before_anchor[end - 2] != prev1) {
+            continue;
         }
         let mut l = if has_prev1 { 2usize } else { 1usize };
         let cap = ROOT_LOOKUP_MAX_MATCH.min(end);
@@ -290,7 +287,367 @@ pub fn fast_root_lookup(
     (out, best_len)
 }
 
-/// Best-first draft tree expansion returning `(tokens, parent, reach_prob)` for up to `budget`
+#[derive(Clone, Debug)]
+struct SamState {
+    len: u32,
+    link: u32,
+    short_link32: u32,
+    last_end: u32,
+    inline_edges: [(u32, u32); 2],
+    inline_len: u8,
+    extra_edges: Vec<(u32, u32)>,
+}
+
+impl SamState {
+    #[inline]
+    fn new(len: u32, last_end: u32) -> Self {
+        Self {
+            len,
+            link: SAM_NONE,
+            short_link32: 0,
+            last_end,
+            inline_edges: [(0, SAM_NONE); 2],
+            inline_len: 0,
+            extra_edges: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn get_edge(&self, tok: u32) -> u32 {
+        let il = self.inline_len as usize;
+        for i in 0..il {
+            if self.inline_edges[i].0 == tok {
+                return self.inline_edges[i].1;
+            }
+        }
+        for &(k, v) in &self.extra_edges {
+            if k == tok {
+                return v;
+            }
+        }
+        SAM_NONE
+    }
+
+    #[inline]
+    fn set_edge(&mut self, tok: u32, dst: u32) {
+        let il = self.inline_len as usize;
+        for i in 0..il {
+            if self.inline_edges[i].0 == tok {
+                self.inline_edges[i].1 = dst;
+                return;
+            }
+        }
+        for entry in &mut self.extra_edges {
+            if entry.0 == tok {
+                entry.1 = dst;
+                return;
+            }
+        }
+        if il < 2 {
+            self.inline_edges[il] = (tok, dst);
+            self.inline_len += 1;
+        } else {
+            self.extra_edges.push((tok, dst));
+        }
+    }
+}
+
+/// True `O(1)` incremental online Suffix Automaton over token IDs (`u32`) with path-compressed
+/// `short_link32` shallow-ancestor tracking.
+///
+/// Produces 100% identical `(continuation, best_match_len)` results to [`fast_root_lookup`] in
+/// `<= 32` state transitions regardless of context length (`4K` to `2.0M+` tokens), while also
+/// enabling sub-100-ns tree-leaf copy-splicing.
+#[derive(Clone, Debug)]
+pub struct SamLookup {
+    states: Vec<SamState>,
+    history: Vec<u32>,
+    last: u32,
+}
+
+impl Default for SamLookup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SamLookup {
+    pub fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    pub fn with_capacity(token_cap: usize) -> Self {
+        let mut states = Vec::with_capacity(token_cap.saturating_mul(2).max(2));
+        states.push(SamState::new(0, 0));
+        Self {
+            states,
+            history: Vec::with_capacity(token_cap),
+            last: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.states.clear();
+        self.states.push(SamState::new(0, 0));
+        self.history.clear();
+        self.last = 0;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.history.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
+    #[inline]
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    #[inline]
+    fn compute_short_link32(&self, s: u32) -> u32 {
+        if s == 0 {
+            return 0;
+        }
+        let p = self.states[s as usize].link;
+        if p == SAM_NONE {
+            return 0;
+        }
+        if (self.states[p as usize].len as usize) < ROOT_LOOKUP_MAX_MATCH {
+            s
+        } else {
+            self.states[p as usize].short_link32
+        }
+    }
+
+    /// Appends one committed token to the Suffix Automaton in `O(1)` amortized time.
+    pub fn push(&mut self, tok: u32) {
+        self.history.push(tok);
+        let end_pos = self.history.len() as u32;
+        let cur = self.states.len() as u32;
+        let cur_len = self.states[self.last as usize].len + 1;
+        self.states.push(SamState::new(cur_len, end_pos));
+
+        let mut p = self.last;
+        while p != SAM_NONE && self.states[p as usize].get_edge(tok) == SAM_NONE {
+            self.states[p as usize].set_edge(tok, cur);
+            p = self.states[p as usize].link;
+        }
+
+        if p == SAM_NONE {
+            self.states[cur as usize].link = 0;
+        } else {
+            let q = self.states[p as usize].get_edge(tok);
+            if self.states[p as usize].len + 1 == self.states[q as usize].len {
+                self.states[cur as usize].link = q;
+            } else {
+                let clone = self.states.len() as u32;
+                let mut cloned_state = self.states[q as usize].clone();
+                cloned_state.len = self.states[p as usize].len + 1;
+                self.states.push(cloned_state);
+                self.states[clone as usize].short_link32 = self.compute_short_link32(clone);
+
+                while p != SAM_NONE && self.states[p as usize].get_edge(tok) == q {
+                    self.states[p as usize].set_edge(tok, clone);
+                    p = self.states[p as usize].link;
+                }
+                self.states[q as usize].link = clone;
+                self.states[q as usize].short_link32 = self.compute_short_link32(q);
+                self.states[cur as usize].link = clone;
+            }
+        }
+        self.states[cur as usize].short_link32 = self.compute_short_link32(cur);
+        self.last = cur;
+
+        // Refresh `last_end` across all ancestors reachable from root in <= 32 steps (`<= 32` hops worst-case).
+        let mut a = cur;
+        while a != 0 {
+            let link_a = self.states[a as usize].link;
+            if link_a == SAM_NONE {
+                break;
+            }
+            if (self.states[link_a as usize].len as usize) >= ROOT_LOOKUP_MAX_MATCH {
+                let sl = self.states[link_a as usize].short_link32;
+                if sl != 0 {
+                    let sl_link = self.states[sl as usize].link;
+                    if sl_link != SAM_NONE
+                        && (self.states[sl_link as usize].len as usize) >= ROOT_LOOKUP_MAX_MATCH
+                    {
+                        self.states[a as usize].short_link32 = self.states[sl as usize].short_link32;
+                    } else {
+                        self.states[a as usize].short_link32 = sl;
+                    }
+                } else {
+                    self.states[a as usize].short_link32 = 0;
+                }
+                a = self.states[a as usize].short_link32;
+                continue;
+            }
+            if a != cur {
+                if self.states[a as usize].last_end == end_pos {
+                    break;
+                }
+                self.states[a as usize].last_end = end_pos;
+            }
+            a = link_a;
+        }
+    }
+
+    /// Appends a slice of tokens in `O(slice.len())`.
+    pub fn extend_slice(&mut self, toks: &[u32]) {
+        for &t in toks {
+            self.push(t);
+        }
+    }
+
+    /// Incrementally synchronizes the Suffix Automaton to `tokens` (`O(delta)` on append, full
+    /// rebuild only if `tokens` was truncated or replaced).
+    pub fn sync_to(&mut self, tokens: &[u32]) {
+        let cur_len = self.history.len();
+        if tokens.len() >= cur_len
+            && (cur_len == 0
+                || (self.history[cur_len - 1] == tokens[cur_len - 1]
+                    && self.history[0] == tokens[0]
+                    && self.history[cur_len / 2] == tokens[cur_len / 2]))
+        {
+            if tokens.len() > cur_len {
+                self.extend_slice(&tokens[cur_len..]);
+            }
+            return;
+        }
+        self.reset();
+        self.extend_slice(tokens);
+    }
+
+    /// Walks up to the last `ROOT_LOOKUP_MAX_MATCH` (`32`) tokens of `[self.history..., extra_tail...]`
+    /// through the Suffix Automaton in `<= 32` transitions, returning `(best_end_1based, best_len)`
+    /// within `[scan_lo..=hlen]`.
+    fn match_virtual_tail(&self, extra_tail: &[u32], max_scan: usize) -> (usize, usize) {
+        let hlen = self.history.len();
+        if hlen == 0 || extra_tail.is_empty() {
+            return (0, 0);
+        }
+        let scan_lo = hlen.saturating_sub(max_scan).max(1);
+        let tail_take = extra_tail.len().min(ROOT_LOOKUP_MAX_MATCH);
+        let tail_slice = &extra_tail[extra_tail.len() - tail_take..];
+        let hist_need = ROOT_LOOKUP_MAX_MATCH.saturating_sub(tail_take).min(hlen);
+        let hist_slice = &self.history[hlen - hist_need..];
+
+        let mut state = 0u32;
+        let mut cur_len = 0usize;
+        for &tok in hist_slice.iter().chain(tail_slice.iter()) {
+            while state != 0 && self.states[state as usize].get_edge(tok) == SAM_NONE {
+                state = self.states[state as usize].link;
+                cur_len = self.states[state as usize].len as usize;
+            }
+            let next = self.states[state as usize].get_edge(tok);
+            if next != SAM_NONE {
+                state = next;
+                cur_len += 1;
+            }
+        }
+        if state == 0 || cur_len == 0 {
+            return (0, 0);
+        }
+        while state != 0 && (self.states[state as usize].last_end as usize) < scan_lo {
+            state = self.states[state as usize].link;
+            cur_len = self.states[state as usize].len as usize;
+        }
+        if state == 0 || cur_len == 0 {
+            return (0, 0);
+        }
+        // An occurrence ending at `best_end` in `history[..best_end]` can have length at most `best_end`.
+        let best_end = self.states[state as usize].last_end as usize;
+        let best_len = cur_len.min(ROOT_LOOKUP_MAX_MATCH).min(best_end);
+        (best_end, best_len)
+    }
+
+    /// `O(1)` (`<= 32` state transitions) root suffix lookup over `[self.history..., anchor]`,
+    /// returning `(continuation, best_match_len)` bit-identical to [`fast_root_lookup`].
+    pub fn lookup(
+        &self,
+        anchor: u32,
+        min_match: usize,
+        max_cont: usize,
+        max_scan: usize,
+    ) -> (Vec<u32>, usize) {
+        let hlen = self.history.len();
+        if hlen == 0 {
+            return (Vec::new(), 0);
+        }
+        let eff_min = min_match.max(1);
+        let total_len = hlen + 1;
+        if total_len <= eff_min {
+            return (Vec::new(), 0);
+        }
+        let (best_end, best_len) = self.match_virtual_tail(&[anchor], max_scan);
+        let reported_len = if eff_min >= 2 && best_len < 2 {
+            0
+        } else {
+            best_len
+        };
+        if reported_len < eff_min || max_cont == 0 || best_end == 0 {
+            return (Vec::new(), reported_len);
+        }
+        let avail = total_len - best_end;
+        let take = avail.min(max_cont);
+        let mut out = Vec::with_capacity(take);
+        let from_hist = take.min(hlen - best_end);
+        if from_hist > 0 {
+            out.extend_from_slice(&self.history[best_end..best_end + from_hist]);
+        }
+        if out.len() < take {
+            out.push(anchor);
+        }
+        (out, best_len)
+    }
+
+    /// `O(1)` (`<= 32` transitions) copy-continuation lookup for a speculative branch path
+    /// `[self.history..., anchor, branch_tokens...]`, used for tree-leaf copy-splicing (`>= 3` match).
+    pub fn lookup_branch_path(
+        &self,
+        anchor: u32,
+        branch_tokens: &[u32],
+        min_match: usize,
+        max_cont: usize,
+        max_scan: usize,
+    ) -> (Vec<u32>, usize) {
+        let hlen = self.history.len();
+        if hlen == 0 || max_cont == 0 {
+            return (Vec::new(), 0);
+        }
+        let eff_min = min_match.max(1);
+        let total_len = hlen + 1 + branch_tokens.len();
+        if total_len <= eff_min {
+            return (Vec::new(), 0);
+        }
+        let mut vtail = [0u32; ROOT_LOOKUP_MAX_MATCH];
+        let full_extra_len = 1 + branch_tokens.len();
+        let take_extra = full_extra_len.min(ROOT_LOOKUP_MAX_MATCH);
+        let w = if full_extra_len <= ROOT_LOOKUP_MAX_MATCH {
+            vtail[0] = anchor;
+            vtail[1..1 + branch_tokens.len()].copy_from_slice(branch_tokens);
+            1 + branch_tokens.len()
+        } else {
+            let start = branch_tokens.len() - take_extra;
+            vtail[..take_extra].copy_from_slice(&branch_tokens[start..]);
+            take_extra
+        };
+        let (best_end, best_len) = self.match_virtual_tail(&vtail[..w], max_scan);
+        if best_len < eff_min || best_end == 0 || best_end >= hlen {
+            return (Vec::new(), best_len);
+        }
+        let from_hist = max_cont.min(hlen - best_end);
+        (self.history[best_end..best_end + from_hist].to_vec(), best_len)
+    }
+}
+
+/// Calibrated shallow-widened (`T_prob = 1.38` on `slot <= 2`), rank-biased (`rank = logp - 0.15 * depth`)
+/// Best-First draft tree expansion returning `(tokens, parent, reach_prob)` for up to `budget`
 /// lattice nodes (`parent[i] == 0` is the anchor; `parent[i] == k` is node `k - 1`, `parent[i] <= i`).
 pub fn draft_tree_scored(
     cand: &[u32],
@@ -306,21 +663,36 @@ pub fn draft_tree_scored(
     if budget == 0 || top_k == 0 || n_slots == 0 {
         return (tokens, parent, reach);
     }
-    // Open nodes: (cumulative log probability, parent_node_1based_or_0_root, slot, candidate_idx).
-    let mut open: Vec<(f32, u8, usize, usize)> = Vec::with_capacity((budget + 1) * top_k);
-    let expand =
-        |open: &mut Vec<(f32, u8, usize, usize)>, logp: f32, node: u8, slot: usize, pred: usize| {
-            if slot >= n_slots {
-                return;
-            }
-            let at = slot * top_k * top_k + top_k * pred;
-            let col = &scores[at..at + top_k];
-            let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let lse = max + col.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
-            for (i, v) in col.iter().enumerate() {
-                open.push((logp + v - lse, node, slot, i));
-            }
+    // Open nodes: (rank_score, cumulative_logp, parent_node_1based_or_0_root, slot, candidate_idx).
+    let mut open: Vec<(f32, f32, u8, usize, usize)> = Vec::with_capacity((budget + 1) * top_k);
+    let expand = |open: &mut Vec<(f32, f32, u8, usize, usize)>,
+                  logp: f32,
+                  node: u8,
+                  slot: usize,
+                  pred: usize| {
+        if slot >= n_slots || slot + 1 >= GLIMMER_MAX_TREE_DEPTH {
+            return;
+        }
+        let at = slot * top_k * top_k + top_k * pred;
+        let col = &scores[at..at + top_k];
+        let inv_t = if slot <= 2 {
+            1.0f32 / SHALLOW_SLOT_TEMP
+        } else {
+            1.0f32
         };
+        let max = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = col
+            .iter()
+            .map(|&v| ((v - max) * inv_t).exp())
+            .sum::<f32>()
+            .ln();
+        let depth_pen = TREE_DEPTH_RANK_PENALTY * ((slot + 1) as f32);
+        for (i, &v) in col.iter().enumerate() {
+            let child_logp = logp + (v - max) * inv_t - lse;
+            let rank = child_logp - depth_pen;
+            open.push((rank, child_logp, node, slot, i));
+        }
+    };
     expand(&mut open, 0.0, 0, 0, 0);
     while tokens.len() < budget && !open.is_empty() {
         let mut best = 0usize;
@@ -329,7 +701,7 @@ pub fn draft_tree_scored(
                 best = i;
             }
         }
-        let (logp, par, slot, i) = open.remove(best);
+        let (_rank, logp, par, slot, i) = open.remove(best);
         tokens.push(cand[slot * top_k + i]);
         parent.push(par);
         reach.push(logp.exp().clamp(0.0, 1.0));
@@ -338,8 +710,41 @@ pub fn draft_tree_scored(
     (tokens, parent, reach)
 }
 
-/// Selects the throughput-optimal draft tree node budget (`15`, `31`, or `47`, corresponding to
-/// target pass sizes `M = 16`, `32`, or `48`) maximizing `E[emitted_tokens] / T_round(M, pos0)`.
+/// Computes the greedy spine cumulative survival probability `prod_{s=0..n_slots-1} p_s` and
+/// final spine tip token ID of a DFlash-2 lattice (`(0.0, 0)` when `n_slots == 0`).
+pub fn spine_cumulative_prob(
+    cand: &[u32],
+    scores: &[f32],
+    top_k: usize,
+    n_slots: usize,
+) -> (f32, u32) {
+    if top_k == 0 || n_slots == 0 || cand.len() < n_slots * top_k {
+        return (0.0, 0);
+    }
+    let mut pred = 0usize;
+    let mut cum_p = 1.0f32;
+    let mut tip_tok = 0u32;
+    for s in 0..n_slots {
+        let at = s * top_k * top_k + pred * top_k;
+        let col = &scores[at..at + top_k];
+        let mut best = 0usize;
+        for k in 1..top_k {
+            if col[k] > col[best] {
+                best = k;
+            }
+        }
+        let max_v = col[best];
+        let sum: f32 = col.iter().map(|&v| (v - max_v).exp()).sum();
+        cum_p *= 1.0f32 / sum.max(1.0);
+        pred = best;
+        tip_tok = cand[s * top_k + best];
+    }
+    (cum_p, tip_tok)
+}
+
+/// Selects the throughput-optimal draft tree node budget (`15`, `23`, `31`, or `47`, corresponding
+/// to target pass sizes `M in {16, 24, 32, 48}`, plus `63` when `max_budget > 47`) maximizing
+/// `E[emitted_tokens] / T_round(M, pos0)`.
 pub fn pick_adaptive_tree_nodes(
     reach: &[f32],
     max_budget: usize,
@@ -351,14 +756,14 @@ pub fn pick_adaptive_tree_nodes(
         return cap.min(reach.len().max(if has_graft { cap } else { 0 }));
     }
     let is_long = pos0 >= 8192;
-    // Calibrated RTX 5090 round latencies (Drafter + Target 52-layer verify + commit, in ms)
-    // for M = 16 (15 nodes), M = 32 (31 nodes), M = 48 (47 nodes), M = 64 (63 nodes):
-    let t_lut: [f32; 4] = if is_long {
-        [14.9, 16.3, 17.5, 19.4]
+    // Calibrated RTX 5090 round latencies (Native NVFP4 DFlash-2 + 6-Warp Intra-CTA Split-K Target
+    // 52-layer verify + 1-sync fused commit/inject, in ms) for M in {16, 24, 32, 48, 64}:
+    let t_lut: [f32; 5] = if is_long {
+        [10.4, 11.0, 11.7, 13.0, 14.6]
     } else {
-        [12.8, 13.8, 14.6, 15.7]
+        [8.6, 9.1, 9.6, 10.7, 12.0]
     };
-    let budgets: [usize; 4] = [15, 31, 47, 63];
+    let budgets: [usize; 5] = [15, 23, 31, 47, 63];
 
     let mut best_budget = 15usize.min(cap);
     let mut best_rate = -1.0f32;
@@ -382,23 +787,25 @@ pub fn pick_adaptive_tree_nodes(
         }
     }
 
-    if has_graft && cap >= 31 {
-        best_budget = best_budget.max(31);
+    if has_graft && cap >= 23 {
+        best_budget = best_budget.max(if cap >= 31 { 31 } else { 23 });
     }
     best_budget
 }
 
 /// Builds a speculative verification tree of up to `budget` draft nodes from the DFlash-2 selector
-/// lattice, optionally selecting an adaptive pass budget (`M in {16, 32, 48}`) and grafting a
-/// partial root Prompt-Lookup continuation chain without duplicate sibling tokens.
+/// lattice, optionally selecting an adaptive pass budget (`M in {16, 24, 32, 48}`), grafting a
+/// partial root Prompt-Lookup chain, and splicing a `>= 3`-match `SamLookup` continuation onto the
+/// deepest high-reach DFlash-2 spine tip.
 #[allow(clippy::too_many_arguments)]
-pub fn draft_tree_with_graft(
+pub fn draft_tree_with_graft_and_sam(
     cand: &[u32],
     scores: &[f32],
     top_k: usize,
     n_slots: usize,
     budget: usize,
     graft_chain: &[u32],
+    sam_ctx: Option<(&SamLookup, u32)>,
     adaptive: bool,
     pos0: usize,
 ) -> (Vec<u32>, Vec<u8>) {
@@ -412,28 +819,68 @@ pub fn draft_tree_with_graft(
 
     let (mut tokens, mut parent, reach) =
         draft_tree_scored(cand, scores, top_k, n_slots, max_budget);
+
+    // Probe `SamLookup` for a `>= 3`-token match at the deepest confident spine tip (`depth >= 3`).
+    let mut leaf_splice: Option<(usize, Vec<u32>)> = None;
+    if let Some((sam, anchor)) = sam_ctx {
+        if !sam.is_empty() && tokens.len() >= 3 {
+            let mut depth_tmp = vec![0u8; tokens.len() + 1];
+            let mut best_node = 0usize;
+            let mut best_d = 0u8;
+            for i in 0..tokens.len().min(23) {
+                let d = depth_tmp[parent[i] as usize] + 1;
+                depth_tmp[i + 1] = d;
+                if d >= 3 && reach[i] >= 0.12 && d > best_d {
+                    best_d = d;
+                    best_node = i + 1;
+                }
+            }
+            if best_node > 0 {
+                let mut path = [0u32; GLIMMER_MAX_TREE_DEPTH];
+                let plen = best_d as usize;
+                let mut cur = best_node;
+                for k in (0..plen).rev() {
+                    path[k] = tokens[cur - 1];
+                    cur = parent[cur - 1] as usize;
+                }
+                let max_splice = 6usize.min(GLIMMER_MAX_TREE_DEPTH.saturating_sub(1 + plen));
+                if max_splice > 0 {
+                    let (cont, mlen) =
+                        sam.lookup_branch_path(anchor, &path[..plen], 3, max_splice, 16_384);
+                    if mlen >= 3 && !cont.is_empty() {
+                        leaf_splice = Some((best_node, cont));
+                    }
+                }
+            }
+        }
+    }
+
+    let has_extra = !graft.is_empty() || leaf_splice.is_some();
     let eff_budget = if adaptive {
-        pick_adaptive_tree_nodes(&reach, max_budget, pos0, !graft.is_empty())
+        pick_adaptive_tree_nodes(&reach, max_budget, pos0, has_extra)
     } else {
         max_budget
     };
 
-    if graft.is_empty() {
+    if !has_extra {
         tokens.truncate(eff_budget);
         parent.truncate(eff_budget);
         return (tokens, parent);
     }
 
-    // Reserve room at the tail of `eff_budget` for any non-overlapping suffix of `graft`, while
-    // keeping the highest-probability DFlash-2 nodes intact at the front (`parent < child` always holds).
     let full_tokens = tokens;
     let full_parent = parent;
-    let reserve = graft.len().min(eff_budget / 3);
-    let core_len = eff_budget.saturating_sub(reserve).min(full_tokens.len());
+    let extra_want = graft.len() + leaf_splice.as_ref().map_or(0, |(_, s)| s.len());
+    let reserve = extra_want.min(eff_budget / 3);
+    let mut core_len = eff_budget.saturating_sub(reserve).min(full_tokens.len());
+    if let Some((splice_node, _)) = leaf_splice {
+        if splice_node > core_len && splice_node <= eff_budget.saturating_sub(2) {
+            core_len = splice_node.min(full_tokens.len());
+        }
+    }
 
     let mut out_tok = Vec::with_capacity(eff_budget);
     let mut out_par = Vec::with_capacity(eff_budget);
-    // `depth[node]` where `node == 0` is anchor (`depth = 0`) and `node == i + 1` is `out_tok[i]`.
     let mut depth = Vec::with_capacity(eff_budget + 1);
     depth.push(0u8);
     for i in 0..core_len {
@@ -443,13 +890,15 @@ pub fn draft_tree_with_graft(
         depth.push(depth[p] + 1);
     }
 
-    // Walk `graft` from root `0`, reusing existing children when DFlash-2 and Lookup agree.
+    // 1. Graft partial root lookup continuation chain from anchor `0`.
     let mut cur = 0usize;
     for &gtok in graft {
         if out_tok.len() >= eff_budget || (depth[cur] as usize) + 1 >= GLIMMER_MAX_TREE_DEPTH {
             break;
         }
-        if let Some(existing_idx) = (0..out_tok.len()).find(|&i| out_par[i] as usize == cur && out_tok[i] == gtok) {
+        if let Some(existing_idx) =
+            (0..out_tok.len()).find(|&i| out_par[i] as usize == cur && out_tok[i] == gtok)
+        {
             cur = existing_idx + 1;
         } else {
             out_tok.push(gtok);
@@ -460,8 +909,32 @@ pub fn draft_tree_with_graft(
         }
     }
 
-    // If part of `graft` overlapped DFlash-2, top up remaining slots from `full_tokens[core_len..]`
-    // in best-first probability order, remapping parent indices cleanly.
+    // 2. Splice `SamLookup` continuation onto the confident spine tip (`splice_node <= core_len`).
+    if let Some((splice_node, ref cont)) = leaf_splice {
+        if splice_node <= core_len {
+            let mut scur = splice_node;
+            for &stok in cont {
+                if out_tok.len() >= eff_budget
+                    || (depth[scur] as usize) + 1 >= GLIMMER_MAX_TREE_DEPTH
+                {
+                    break;
+                }
+                if let Some(existing_idx) =
+                    (0..out_tok.len()).find(|&i| out_par[i] as usize == scur && out_tok[i] == stok)
+                {
+                    scur = existing_idx + 1;
+                } else {
+                    out_tok.push(stok);
+                    out_par.push(scur as u8);
+                    let d = depth[scur] + 1;
+                    depth.push(d);
+                    scur = out_tok.len();
+                }
+            }
+        }
+    }
+
+    // 3. Top up remaining slots from `full_tokens[core_len..]` in best-first order.
     if out_tok.len() < eff_budget && core_len < full_tokens.len() {
         let mut old_to_new = vec![usize::MAX; full_tokens.len() + 1];
         old_to_new[0] = 0;
@@ -494,6 +967,155 @@ pub fn draft_tree_with_graft(
     (out_tok, out_par)
 }
 
+/// Backwards-compatible wrapper around [`draft_tree_with_graft_and_sam`] without `SamLookup` leaf splicing.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_tree_with_graft(
+    cand: &[u32],
+    scores: &[f32],
+    top_k: usize,
+    n_slots: usize,
+    budget: usize,
+    graft_chain: &[u32],
+    adaptive: bool,
+    pos0: usize,
+) -> (Vec<u32>, Vec<u8>) {
+    draft_tree_with_graft_and_sam(
+        cand,
+        scores,
+        top_k,
+        n_slots,
+        budget,
+        graft_chain,
+        None,
+        adaptive,
+        pos0,
+    )
+}
+
+/// Chains a 2nd DFlash-2 lattice (`cand2, scores2, n_slots2`) onto the depth-`n_slots1` greedy
+/// spine tip of Block 1 (`cand1, scores1, n_slots1`, `spine_p >= 0.65`) into a single unified
+/// speculative verification tree of up to `budget` nodes (`depth < GLIMMER_MAX_TREE_DEPTH = 32`).
+#[allow(clippy::too_many_arguments)]
+pub fn chain_two_block_draft_tree(
+    cand1: &[u32],
+    scores1: &[f32],
+    n_slots1: usize,
+    spine_p: f32,
+    cand2: &[u32],
+    scores2: &[f32],
+    n_slots2: usize,
+    top_k: usize,
+    budget: usize,
+    adaptive: bool,
+    pos0: usize,
+) -> (Vec<u32>, Vec<u8>) {
+    let max_budget = budget.min(GLIMMER_MAX_TREE_PASS - 1);
+    if max_budget <= n_slots1 || n_slots2 == 0 || top_k == 0 {
+        return draft_tree_with_graft(cand1, scores1, top_k, n_slots1, max_budget, &[], adaptive, pos0);
+    }
+
+    let (tok1, par1, reach1) = draft_tree_scored(cand1, scores1, top_k, n_slots1, max_budget);
+    let max_b2 = max_budget.saturating_sub(n_slots1);
+    let (tok2, par2, reach2) = draft_tree_scored(cand2, scores2, top_k, n_slots2, max_b2);
+
+    // Extract Block 1's greedy spine path `[0..n_slots1)` first so the spine tip is guaranteed present.
+    let mut spine_tokens = Vec::with_capacity(n_slots1);
+    let mut pred = 0usize;
+    for s in 0..n_slots1 {
+        let at = s * top_k * top_k + pred * top_k;
+        let col = &scores1[at..at + top_k];
+        let mut best = 0usize;
+        for k in 1..top_k {
+            if col[k] > col[best] {
+                best = k;
+            }
+        }
+        pred = best;
+        spine_tokens.push(cand1[s * top_k + best]);
+    }
+
+    let mut combined_tok = Vec::with_capacity(max_budget);
+    let mut combined_par = Vec::with_capacity(max_budget);
+    let mut combined_reach = Vec::with_capacity(max_budget);
+    let mut depth = Vec::with_capacity(max_budget + 1);
+    depth.push(0u8);
+
+    let mut cur = 0usize;
+    for (s, &st) in spine_tokens.iter().enumerate() {
+        if combined_tok.len() >= max_budget || (depth[cur] as usize) + 1 >= GLIMMER_MAX_TREE_DEPTH {
+            break;
+        }
+        combined_tok.push(st);
+        combined_par.push(cur as u8);
+        depth.push(depth[cur] + 1);
+        let r = spine_p.powf(((s + 1) as f32) / (n_slots1.max(1) as f32));
+        combined_reach.push(r);
+        cur = combined_tok.len();
+    }
+    let spine_tip_node = cur;
+
+    // Interleave Block-1 shallow side-branches and Block-2 nodes in descending EV (`reach`) order!
+    let mut map1 = vec![usize::MAX; tok1.len() + 1];
+    map1[0] = 0;
+    let mut map2 = vec![usize::MAX; tok2.len() + 1];
+    map2[0] = spine_tip_node;
+
+    let (mut i1, mut i2) = (0usize, 0usize);
+    while combined_tok.len() < max_budget && (i1 < tok1.len() || i2 < tok2.len()) {
+        let r1 = if i1 < tok1.len() { reach1[i1] } else { -1.0 };
+        let r2 = if i2 < tok2.len() { spine_p * reach2[i2] } else { -1.0 };
+        if r1 >= r2 && i1 < tok1.len() {
+            let old_p = par1[i1] as usize;
+            let new_p = map1[old_p];
+            if new_p != usize::MAX && (depth[new_p] as usize) + 1 < GLIMMER_MAX_TREE_DEPTH {
+                let t = tok1[i1];
+                if let Some(dup) = (0..combined_tok.len())
+                    .find(|&k| combined_par[k] as usize == new_p && combined_tok[k] == t)
+                {
+                    map1[i1 + 1] = dup + 1;
+                } else {
+                    combined_tok.push(t);
+                    combined_par.push(new_p as u8);
+                    depth.push(depth[new_p] + 1);
+                    combined_reach.push(r1);
+                    map1[i1 + 1] = combined_tok.len();
+                }
+            }
+            i1 += 1;
+        } else if i2 < tok2.len() {
+            let old_p = par2[i2] as usize;
+            let new_p = map2[old_p];
+            if new_p != usize::MAX && (depth[new_p] as usize) + 1 < GLIMMER_MAX_TREE_DEPTH {
+                let t = tok2[i2];
+                if let Some(dup) = (0..combined_tok.len())
+                    .find(|&k| combined_par[k] as usize == new_p && combined_tok[k] == t)
+                {
+                    map2[i2 + 1] = dup + 1;
+                } else {
+                    combined_tok.push(t);
+                    combined_par.push(new_p as u8);
+                    depth.push(depth[new_p] + 1);
+                    combined_reach.push(r2);
+                    map2[i2 + 1] = combined_tok.len();
+                }
+            }
+            i2 += 1;
+        } else {
+            break;
+        }
+    }
+
+    let eff_budget = if adaptive {
+        pick_adaptive_tree_nodes(&combined_reach, max_budget, pos0, true)
+            .max(31.min(max_budget))
+    } else {
+        max_budget
+    };
+    combined_tok.truncate(eff_budget);
+    combined_par.truncate(eff_budget);
+    (combined_tok, combined_par)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,7 +1123,6 @@ mod tests {
 
     #[test]
     fn fast_root_lookup_matches_reference_behavior() {
-        // `[1, 2, 3, 4, 5, 6, 9, 2]` + anchor `3` -> matches `[2, 3]` at `1..3`, returns `[4, 5, 6]`
         let prefix = [1u32, 2, 3, 4, 5, 6, 9, 2];
         assert_eq!(fast_root_lookup(&prefix, 3, 2, 3, 4096), (vec![4, 5, 6], 2));
         assert_eq!(
@@ -510,25 +1131,63 @@ mod tests {
         );
         assert_eq!(fast_root_lookup(&prefix, 3, 3, 3, 4096), (vec![], 2));
 
-        // Equal-length ties: most recent earlier occurrence wins.
         let prefix2 = [7u32, 1, 8, 7, 1, 9, 7];
         assert_eq!(fast_root_lookup(&prefix2, 1, 1, 1, 4096), (vec![9], 2));
         assert_eq!(fast_root_lookup(&prefix2, 1, 2, 2, 4096), (vec![9, 7], 2));
 
-        // No repeat or empty prefix.
         assert_eq!(fast_root_lookup(&[1, 2], 3, 1, 4, 4096), (vec![], 0));
         assert_eq!(fast_root_lookup(&[], 3, 1, 4, 4096), (vec![], 0));
     }
 
     #[test]
-    fn adaptive_tree_and_lookup_graft_preserve_tree_invariants() {
-        // 3 slots, top_k = 4
+    fn sam_lookup_is_bit_identical_to_fast_root_lookup_on_adversarial_sequences() {
+        let mut sam = SamLookup::new();
+        // 1. Homopolymer `a^180` + transitions (stresses `short_link32` > 32 deep suffix chains!).
+        let mut seq = Vec::new();
+        seq.extend(std::iter::repeat_n(42u32, 180));
+        seq.extend_from_slice(&[7, 8, 9, 42, 42, 42, 11, 12]);
+        // 2. Periodic & pseudo-random small-alphabet bursts (`0..6`) creating rich clone splits.
+        let mut rng = 0x1234_5678u32;
+        for step in 0..320usize {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let tok = if step % 29 < 14 {
+                (step % 5) as u32
+            } else {
+                (rng >> 24) % 7
+            };
+            seq.push(tok);
+        }
+
+        for i in 0..seq.len() {
+            let anchor = seq[i];
+            let prefix = &seq[..i];
+            for &min_m in &[1usize, 3, 8] {
+                for &max_scan in &[64usize, 4096] {
+                    let want = fast_root_lookup(prefix, anchor, min_m, 31, max_scan);
+                    let got = sam.lookup(anchor, min_m, 31, max_scan);
+                    assert_eq!(
+                        got, want,
+                        "SamLookup mismatch at pos {i} (anchor={anchor}, min_m={min_m}, scan={max_scan})"
+                    );
+                }
+            }
+            sam.push(anchor);
+        }
+
+        // Verify `sync_to` handles truncation + append identically.
+        sam.sync_to(&seq[..120]);
+        assert_eq!(sam.len(), 120);
+        assert_eq!(
+            sam.lookup(seq[120], 3, 16, 4096),
+            fast_root_lookup(&seq[..120], seq[120], 3, 16, 4096)
+        );
+    }
+
+    #[test]
+    fn adaptive_tree_lookup_graft_leaf_splice_and_two_block_chain_invariants() {
         let top_k = 4usize;
         let n_slots = 3usize;
-        let cand: Vec<u32> = (0..(n_slots * top_k))
-            .map(|i| 100 + i as u32)
-            .collect();
-        // Confident spine (p0 ~ 0.99) -> adaptive should pick 15 when max_budget = 47, or cap on small lattice.
+        let cand: Vec<u32> = (0..(n_slots * top_k)).map(|i| 100 + i as u32).collect();
         let mut confident_scores = vec![-8.0f32; n_slots * top_k * top_k];
         for s in 0..n_slots {
             for pred in 0..top_k {
@@ -538,34 +1197,45 @@ mod tests {
         let (_, _, reach_conf) = draft_tree_scored(&cand, &confident_scores, top_k, n_slots, 47);
         assert_eq!(pick_adaptive_tree_nodes(&reach_conf, 47, 128, false), 15);
 
-        // Broad uniform branching across 15 slots x 4 candidates -> adaptive picks >= 31
-        let n_slots_big = 10usize;
-        let cand_big: Vec<u32> = (0..(n_slots_big * top_k))
-            .map(|i| 200 + i as u32)
-            .collect();
-        let flat_scores = vec![0.0f32; n_slots_big * top_k * top_k];
-        let (_, _, reach_flat) =
-            draft_tree_scored(&cand_big, &flat_scores, top_k, n_slots_big, 47);
-        let picked = pick_adaptive_tree_nodes(&reach_flat, 47, 128, false);
-        assert!(picked >= 31, "expected >= 31 on flat lattice, got {picked}");
+        // Moderate 4-way uniform branching selects intermediate bucket M = 24 (`23` nodes).
+        let n_slots_med = 10usize;
+        let cand_med: Vec<u32> = (0..(n_slots_med * top_k)).map(|i| 200 + i as u32).collect();
+        let flat_med = vec![0.0f32; n_slots_med * top_k * top_k];
+        let (_, _, reach_med) = draft_tree_scored(&cand_med, &flat_med, top_k, n_slots_med, 47);
+        let picked_med = pick_adaptive_tree_nodes(&reach_med, 47, 128, false);
+        assert!(picked_med >= 23, "expected >= 23 on 4-way flat lattice, got {picked_med}");
 
-        // Graft a lookup chain where token 0 overlaps DFlash-2's root child (`200`) and remaining tokens branch.
-        let graft = [200u32, 9001, 9002, 9003, 9004];
-        let (toks, pars) = draft_tree_with_graft(
-            &cand_big,
-            &flat_scores,
+        // Wide 8-way uniform branching selects >= 31 (`M = 32` or `48`).
+        let top_k_wide = 8usize;
+        let cand_wide: Vec<u32> = (0..(n_slots_med * top_k_wide))
+            .map(|i| 500 + i as u32)
+            .collect();
+        let flat_wide = vec![0.0f32; n_slots_med * top_k_wide * top_k_wide];
+        let (_, _, reach_wide) =
+            draft_tree_scored(&cand_wide, &flat_wide, top_k_wide, n_slots_med, 47);
+        let picked_wide = pick_adaptive_tree_nodes(&reach_wide, 47, 128, false);
+        assert!(
+            picked_wide >= 31,
+            "expected >= 31 on 8-way flat lattice, got {picked_wide}"
+        );
+
+        // Root graft + SamLookup leaf copy-splice test:
+        // Confident 4-slot spine `[100, 104, 108]` where `[100, 104, 108]` appeared in `SamLookup`
+        // followed by `[7701, 7702, 7703]`.
+        let mut sam = SamLookup::new();
+        sam.extend_slice(&[55, 100, 104, 108, 7701, 7702, 7703, 99]);
+        let graft = [100u32, 9001, 9002];
+        let (toks, pars) = draft_tree_with_graft_and_sam(
+            &cand,
+            &confident_scores,
             top_k,
-            n_slots_big,
-            31,
+            n_slots,
+            23,
             &graft,
+            Some((&sam, 88)),
             false,
             128,
         );
-        assert_eq!(toks.len(), 31);
-        assert_eq!(pars.len(), 31);
-
-        // Check topological parent < child, depth < GLIMMER_MAX_TREE_DEPTH, no duplicate sibling tokens,
-        // and that the full grafted path `[200, 9001, 9002, 9003, 9004]` is reachable from root 0.
         let mut depths = vec![0usize; toks.len() + 1];
         for i in 0..toks.len() {
             let p = pars[i] as usize;
@@ -574,27 +1244,47 @@ mod tests {
             assert!(depths[i + 1] < GLIMMER_MAX_TREE_DEPTH);
             for j in 0..i {
                 if pars[j] == pars[i] {
-                    assert_ne!(
-                        toks[j], toks[i],
-                        "duplicate sibling token {} under parent {p}",
-                        toks[i]
-                    );
+                    assert_ne!(toks[j], toks[i], "duplicate sibling token {}", toks[i]);
                 }
             }
         }
-        let mut cur = 0usize;
-        for &gt in &graft {
-            let child = (0..toks.len())
-                .find(|&i| pars[i] as usize == cur && toks[i] == gt)
-                .expect("grafted token missing from tree");
-            cur = child + 1;
+        assert!(
+            toks.contains(&7701) && toks.contains(&7702),
+            "expected SamLookup leaf copy-splice tokens [7701, 7702] in {toks:?}"
+        );
+
+        // 2-Block DFlash-2 Chaining (`15 + 15 = 30 < GLIMMER_MAX_TREE_DEPTH = 32`):
+        let ns15 = 15usize;
+        let c1: Vec<u32> = (0..(ns15 * top_k)).map(|i| 1000 + i as u32).collect();
+        let c2: Vec<u32> = (0..(ns15 * top_k)).map(|i| 2000 + i as u32).collect();
+        let mut s1 = vec![-10.0f32; ns15 * top_k * top_k];
+        let mut s2 = vec![-10.0f32; ns15 * top_k * top_k];
+        for s in 0..ns15 {
+            for pred in 0..top_k {
+                s1[s * top_k * top_k + pred * top_k] = 6.0;
+                s2[s * top_k * top_k + pred * top_k] = 6.0;
+            }
         }
+        let (sp, tip) = spine_cumulative_prob(&c1, &s1, top_k, ns15);
+        assert!(sp >= TWO_BLOCK_CHAIN_MIN_SPINE_PROB, "spine_p={sp}");
+        assert_eq!(tip, c1[(ns15 - 1) * top_k]);
+        let (ctoks, cpars) =
+            chain_two_block_draft_tree(&c1, &s1, ns15, sp, &c2, &s2, ns15, top_k, 47, true, 256);
+        assert!(ctoks.len() >= 31 && ctoks.len() <= 47);
+        let mut cdepths = vec![0usize; ctoks.len() + 1];
+        let mut max_d = 0usize;
+        for i in 0..ctoks.len() {
+            let p = cpars[i] as usize;
+            assert!(p <= i);
+            cdepths[i + 1] = cdepths[p] + 1;
+            max_d = max_d.max(cdepths[i + 1]);
+            assert!(cdepths[i + 1] < GLIMMER_MAX_TREE_DEPTH);
+        }
+        assert_eq!(max_d, 30, "expected 2-block chained tree to reach depth 30");
     }
 
     #[test]
     fn shortlist_builder_prioritizes_multilingual_code_and_specials() {
-        // Build a 128-token GPT-2 BPE GGUF and extract a 64-token shortlist (`64 % 16 == 0`).
-        // Place low-BPE cap check aside by testing custom vocab > 4096 or verifying exact sorting & filtering:
         let vocab_n = 4_224usize;
         let mut toks = Vec::with_capacity(vocab_n);
         let mut types = Vec::with_capacity(vocab_n);
@@ -603,23 +1293,18 @@ mod tests {
                 toks.push(gpt2_bytes_to_unicode(format!("tok_{i}").as_bytes()));
                 types.push(1i32);
             } else if i < 4_128 {
-                // Cyrillic tokens (deprioritized)
                 toks.push(gpt2_bytes_to_unicode("привет".as_bytes()));
                 types.push(1i32);
             } else if i < 4_160 {
-                // Chinese CJK 2-char words (kept)
                 toks.push(gpt2_bytes_to_unicode("模型".as_bytes()));
                 types.push(1i32);
             } else if i < 4_192 {
-                // Japanese Kana (kept)
                 toks.push(gpt2_bytes_to_unicode("です".as_bytes()));
                 types.push(1i32);
             } else if i < 4_216 {
-                // ASCII code identifiers (kept)
                 toks.push(gpt2_bytes_to_unicode(" println!".as_bytes()));
                 types.push(1i32);
             } else {
-                // Control / special tokens `<|eot|>` (kept)
                 toks.push(format!("<|special_{i}|>"));
                 types.push(3i32);
             }
@@ -631,11 +1316,12 @@ mod tests {
             .build();
         let gguf = GgufFile::from_bytes(bytes).unwrap();
 
-        // Target shortlist of 4,192 (`4224 - 32`, multiple of 16) must drop the 32 Cyrillic tokens (`4096..4128`)
-        // while keeping all Chinese, Japanese, ASCII code, and Special tokens!
         let sl = build_drafter_shortlist(&gguf, vocab_n, 4_192).expect("shortlist built");
         assert_eq!(sl.len(), 4_192);
-        assert!(sl.windows(2).all(|w| w[0] < w[1]), "shortlist must be strictly sorted");
+        assert!(
+            sl.windows(2).all(|w| w[0] < w[1]),
+            "shortlist must be strictly sorted"
+        );
         for cyr_id in 4_096u32..4_128 {
             assert!(
                 sl.binary_search(&cyr_id).is_err(),

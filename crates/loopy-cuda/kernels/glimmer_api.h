@@ -25,7 +25,7 @@ extern "C" {
 #define GLM_MAX_TOPK 16u
 #define GLM_MAX_BLOCK 16u     // drafter block tokens
 #define GLM_MAX_TREE 64u      // tokens of a tree pass, the anchor included
-#define GLM_TREE_DEPTH 16u    // tokens on a root path of a tree pass, the anchor included
+#define GLM_TREE_DEPTH 32u    // tokens on a root path of a tree pass, the anchor included (supports 2-block chaining)
 #define GLM_PAGE_TOKENS 256u  // 16 tiles of 16 keys per KV page
 #define GLM_PAGE_TILES 16u
 #define GLM_MAX_SLOTS 128u    // concurrent request slots supported by paged KV
@@ -220,6 +220,14 @@ int32_t loopy_glm_forward_tree_slot_sampled(
     const GlmSampleParam* sample_param, uint32_t* out_tok, float* out_val);
 int32_t loopy_glm_tree_commit(uint64_t handle, const uint32_t* keep, uint32_t n_keep);
 int32_t loopy_glm_tree_commit_slot(uint64_t handle, uint32_t slot, const uint32_t* keep, uint32_t n_keep);
+// Fused single-sync speculative step transition: commits `keep[0..n_keep)` into target KV + taps,
+// injects the `n_keep` tap rows into `dfl_handle` on `slot`, and immediately runs the next DFlash-2
+// draft block of `next_n_block` tokens rooted at `next_anchor` on the same stream with PDL overlap.
+int32_t loopy_glm_tree_commit_inject_draft_slot(
+    uint64_t handle, uint64_t dfl_handle, uint32_t slot,
+    const uint32_t* keep, uint32_t n_keep,
+    uint32_t next_anchor, uint32_t next_n_block, float p_min,
+    uint32_t* out_tok, float* out_conf, uint32_t* n_out);
 int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n);
 int32_t loopy_glm_device_bytes(uint64_t handle, uint64_t* out);
 
@@ -335,6 +343,13 @@ int32_t loopy_glm_dfl_draft(
     float* out_conf, uint32_t* n_out);
 int32_t loopy_glm_dfl_draft_slot(
     uint64_t handle, uint32_t slot, uint32_t anchor, uint32_t n_block, float p_min,
+    uint32_t* out_tok, float* out_conf, uint32_t* n_out);
+// Drafts a chained 2nd DFlash-2 block at temporary position `slot_ctx[slot] + ctx_offset`
+// (attending to target context `[0..slot_ctx)` plus Block 1's uncommitted draft KV `[slot_ctx..slot_ctx+ctx_offset)`)
+// without advancing `slot_ctx[slot]`.
+int32_t loopy_glm_dfl_draft_chained_slot(
+    uint64_t handle, uint32_t slot, uint32_t ctx_offset,
+    uint32_t anchor, uint32_t n_block, float p_min,
     uint32_t* out_tok, float* out_conf, uint32_t* n_out);
 // Drafts `k_draft` tokens (`1 <= k_draft < block_size`) simultaneously across `n_active` slots in a single GPU pass.
 // `out_drafts` receives `[n_active * k_draft]` token IDs (`slot i` at `out_drafts + i * k_draft`).

@@ -37,7 +37,9 @@ use crate::cuda::glimmer_vision::CudaGlimmerVision;
 use crate::error::{EngineError, Result};
 use crate::glimmer_mm::{GlimmerImageSpan, GlimmerRawImage};
 use crate::glimmer_spec::{
-    build_drafter_shortlist, draft_tree_with_graft, fast_root_lookup, DEFAULT_DRAFTER_SHORTLIST_LEN,
+    build_drafter_shortlist, chain_two_block_draft_tree, draft_tree_with_graft_and_sam,
+    spine_cumulative_prob, SamLookup, DEFAULT_DRAFTER_SHORTLIST_LEN,
+    TWO_BLOCK_CHAIN_MIN_SPINE_PROB,
 };
 use crate::speculative::StopReason;
 
@@ -194,7 +196,7 @@ impl Default for GlimmerCudaOptions {
             act: GlimmerActQuant::Int8,
             drafter_act: GlimmerActQuant::Int16,
             graphs: true,
-            pdl: false,
+            pdl: true,
             lookup: 112,
             lookup_min_match: 3,
             // Measured on the four-prompt suite on an RTX 5090: 12 / 3 / 2 gave the best mean
@@ -204,7 +206,7 @@ impl Default for GlimmerCudaOptions {
             lookup_ramp: 2,
             tree_nodes: 15,
             tree_auto: false,
-            adaptive_tree: false,
+            adaptive_tree: true,
             drafter_shortlist: DEFAULT_DRAFTER_SHORTLIST_LEN,
             cvec_path: None,
             cvec_scale: 1.0,
@@ -962,6 +964,8 @@ pub struct CudaGlimmerEngine {
     ovr_buf: Vec<f32>,
     ovr_mask: Vec<u8>,
     last_slot_lkp_hit: Option<u32>,
+    sam: SamLookup,
+    slot_sams: Vec<SamLookup>,
 }
 
 impl CudaGlimmerEngine {
@@ -1405,6 +1409,8 @@ impl CudaGlimmerEngine {
             ovr_buf: Vec::new(),
             ovr_mask: Vec::new(),
             last_slot_lkp_hit: None,
+            sam: SamLookup::new(),
+            slot_sams: (0..GLM_MAX_SLOTS).map(|_| SamLookup::new()).collect(),
         })
     }
 
@@ -1471,7 +1477,7 @@ impl CudaGlimmerEngine {
             top_k: cfg.selector_top_k as u32,
             n_taps: cfg.target_layers.len() as u32,
             window: if all_swa && !cfg.layer_is_swa.is_empty() { cfg.sliding_window as u32 } else { 0 },
-            ctx_cap: (self.opts.ctx_len + GLM_MAX_BLOCK) as u32,
+            ctx_cap: (self.opts.ctx_len + 2 * GLM_MAX_BLOCK) as u32,
             act16: act16(self.opts.drafter_act, "drafter")?,
             mask_token: cfg.mask_token_id,
             softcap_post: cfg.softcap_after_correction as u32,
@@ -1786,6 +1792,9 @@ impl CudaGlimmerEngine {
             d.dfl.truncate(len as u32)?;
         }
         self.tokens.truncate(len);
+        if len == 0 {
+            self.sam.reset();
+        }
         if let Some(u) = self.unreusable_from {
             if len <= u {
                 self.unreusable_from = None;
@@ -2041,10 +2050,13 @@ impl CudaGlimmerEngine {
         let tree_nodes = self.opts.tree_nodes;
         let use_adaptive = self.opts.adaptive_tree && self.config.hidden_size >= 2048;
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
+        let (mut tree_cand2, mut tree_scores2) = (Vec::new(), Vec::new());
         let mut tree_parent: Vec<u8> = Vec::new();
         let mut tree_keep: Vec<u32> = Vec::new();
         let mut prev_root_lkp_hit = false;
+        let mut prefetched_draft: Option<(u32, usize, Vec<u32>)> = None;
         while !stop_ids.contains(&anchor) && out.len() < max_new {
+            self.sam.sync_to(&self.tokens);
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
@@ -2054,11 +2066,8 @@ impl CudaGlimmerEngine {
                 let total_room = (max_new - out.len() - 1)
                     .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1));
                 if tree_nodes > 0 && self.opts.lookup > 0 && total_room >= 4 {
-                    let bypass_cap = (if prev_root_lkp_hit { 47 } else { 31 })
-                        .min(self.opts.lookup)
-                        .min(total_room);
-                    let (lkp_cont, matched) = fast_root_lookup(
-                        &self.tokens,
+                    let bypass_cap = 47.min(self.opts.lookup).min(total_room);
+                    let (lkp_cont, matched) = self.sam.lookup(
                         anchor,
                         self.opts.lookup_min_match.max(3),
                         bypass_cap,
@@ -2070,6 +2079,7 @@ impl CudaGlimmerEngine {
                         self.opts.lookup_strong_match.max(8)
                     };
                     if matched >= strong_req && lkp_cont.len() >= 4 {
+                        prefetched_draft = None;
                         draft = lkp_cont;
                         n_block = 0;
                         used_root_bypass = true;
@@ -2080,9 +2090,15 @@ impl CudaGlimmerEngine {
                     }
                 }
                 if !used_root_bypass {
-                    let td = Instant::now();
-                    draft = self.draft(anchor, k, p_min)?.0;
-                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    draft = match prefetched_draft.take() {
+                        Some((pa, pk, pd)) if pa == anchor && pk == k => pd,
+                        _ => {
+                            let td = Instant::now();
+                            let d0 = self.draft(anchor, k, p_min)?.0;
+                            stats.draft_secs += td.elapsed().as_secs_f64();
+                            d0
+                        }
+                    };
                     edit_draft(stats.spec.steps, &mut draft);
                     draft.truncate(k);
                     n_block = draft.len();
@@ -2116,6 +2132,7 @@ impl CudaGlimmerEngine {
                 stats.spec.drafted += draft.len();
                 stats.pass_tokens += 1 + draft.len();
             } else {
+                prefetched_draft = None;
                 stats.spec.plain_steps += 1;
             }
 
@@ -2127,19 +2144,75 @@ impl CudaGlimmerEngine {
             let (mut nodes, mut parents) = (Vec::new(), Vec::new());
             let pos0 = self.tokens.len();
             if use_tree {
-                let d = self.drafter.as_ref().expect("checked above");
-                d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
+                let top_k = {
+                    let d = self.drafter.as_ref().expect("checked above");
+                    d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
+                    d.config.selector_top_k
+                };
                 let tree_cap = tree_nodes.min(self.opts.max_tok.saturating_sub(1));
-                (nodes, parents) = draft_tree_with_graft(
-                    &tree_cand,
-                    &tree_scores,
-                    d.config.selector_top_k,
-                    n_block,
-                    tree_cap,
-                    &root_graft,
-                    use_adaptive,
-                    pos0,
-                );
+                let chain_room = (max_new - out.len() - 1)
+                    .min(self.opts.ctx_len.saturating_sub(pos0 + 1))
+                    .saturating_sub(n_block);
+                let mut chained_two_blocks = false;
+                if use_adaptive && n_block == 15 && tree_cap >= 31 && root_graft.is_empty() && chain_room >= 4 {
+                    let (spine_p, tip_tok) =
+                        spine_cumulative_prob(&tree_cand, &tree_scores, top_k, n_block);
+                    if spine_p >= TWO_BLOCK_CHAIN_MIN_SPINE_PROB {
+                        let k2 = 15.min(chain_room);
+                        let dfl_cap_ok = self.drafter.as_ref().is_some_and(|d| {
+                            (pos0 + n_block + k2 + 1) <= d.dfl.desc().ctx_cap as usize
+                        });
+                        if dfl_cap_ok {
+                            let mut c_tok = [0u32; GLM_MAX_BLOCK];
+                            let mut c_conf = [0.0f32; GLM_MAX_BLOCK];
+                            let td2 = Instant::now();
+                            let d = self.drafter.as_mut().expect("checked above");
+                            d.dfl.draft_chained_slot(
+                                0,
+                                n_block as u32,
+                                tip_tok,
+                                (k2 + 1) as u32,
+                                p_min,
+                                &mut c_tok,
+                                &mut c_conf,
+                            )?;
+                            stats.draft_secs += td2.elapsed().as_secs_f64();
+                            d.dfl.lattice(k2, &mut tree_cand2, &mut tree_scores2)?;
+                            (nodes, parents) = chain_two_block_draft_tree(
+                                &tree_cand,
+                                &tree_scores,
+                                n_block,
+                                spine_p,
+                                &tree_cand2,
+                                &tree_scores2,
+                                k2,
+                                top_k,
+                                tree_cap,
+                                use_adaptive,
+                                pos0,
+                            );
+                            chained_two_blocks = !nodes.is_empty();
+                        }
+                    }
+                }
+                if !chained_two_blocks {
+                    let sam_ctx = if self.opts.lookup > 0 {
+                        Some((&self.sam, anchor))
+                    } else {
+                        None
+                    };
+                    (nodes, parents) = draft_tree_with_graft_and_sam(
+                        &tree_cand,
+                        &tree_scores,
+                        top_k,
+                        n_block,
+                        tree_cap,
+                        &root_graft,
+                        sam_ctx,
+                        use_adaptive,
+                        pos0,
+                    );
+                }
                 // A tree that is one chain of the block's length goes as a plain window, which
                 // is the cheaper pass.
                 if nodes.len() == draft.len() && parents.iter().enumerate().all(|(i, &p)| p as usize == i) {
@@ -2185,12 +2258,53 @@ impl CudaGlimmerEngine {
                         None => break,
                     }
                 }
-                self.ctx.tree_commit(&tree_keep)?;
                 for &i in &tree_keep {
                     self.tokens.push(window[i as usize]);
                 }
-                if let Some(d) = &mut self.drafter {
-                    d.dfl.inject(emitted as u32)?;
+                self.sam.sync_to(&self.tokens);
+                let next_anchor = out[out.len() - 1];
+                let next_k = n_draft.min(max_new.saturating_sub(out.len() + 1));
+                let will_continue = !stop_ids.contains(&next_anchor) && out.len() < max_new && next_k > 0;
+                let next_total_room = max_new
+                    .saturating_sub(out.len() + 1)
+                    .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1));
+                let next_will_bypass = if will_continue && tree_nodes > 0 && self.opts.lookup > 0 && next_total_room >= 4 {
+                    let bcap = 47.min(self.opts.lookup).min(next_total_room);
+                    let (lc, mlen) = self.sam.lookup(
+                        next_anchor,
+                        self.opts.lookup_min_match.max(3),
+                        bcap,
+                        16_384,
+                    );
+                    mlen >= self.opts.lookup_strong_match.max(8) && lc.len() >= 4
+                } else {
+                    false
+                };
+                let dfl_room_ok = self.drafter.as_ref().is_some_and(|d| {
+                    self.tokens.len() + next_k + 1 + GLM_MAX_BLOCK <= d.dfl.desc().ctx_cap as usize
+                });
+                if will_continue && !next_will_bypass && dfl_room_ok {
+                    let mut f_tok = [0u32; GLM_MAX_BLOCK];
+                    let mut f_conf = [0.0f32; GLM_MAX_BLOCK];
+                    let td = Instant::now();
+                    let d = self.drafter.as_mut().expect("checked above");
+                    let n_got = self.ctx.tree_commit_inject_draft_slot(
+                        &mut d.dfl,
+                        0,
+                        &tree_keep,
+                        next_anchor,
+                        (next_k + 1) as u32,
+                        p_min,
+                        &mut f_tok,
+                        &mut f_conf,
+                    )?;
+                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    prefetched_draft = Some((next_anchor, next_k, f_tok[..n_got].to_vec()));
+                } else {
+                    self.ctx.tree_commit(&tree_keep)?;
+                    if let Some(d) = &mut self.drafter {
+                        d.dfl.inject(emitted as u32)?;
+                    }
                 }
             } else {
                 window.clear();
@@ -2704,11 +2818,13 @@ impl CudaGlimmerEngine {
         let tree_nodes = self.opts.tree_nodes;
         let use_adaptive = self.opts.adaptive_tree && self.config.hidden_size >= 2048;
         let (mut tree_cand, mut tree_scores) = (Vec::new(), Vec::new());
+        let (mut tree_cand2, mut tree_scores2) = (Vec::new(), Vec::new());
         let mut tree_parent: Vec<u8> = Vec::new();
         let mut tree_keep: Vec<u32> = Vec::new();
         let mut stop_reason = StopReason::Length;
         let mut finished = false;
         let mut prev_root_lkp_hit = false;
+        let mut prefetched_draft: Option<(u32, usize, Vec<u32>)> = None;
 
         while !finished && out.len() < max_new {
             if in_thinking && !budget_injected {
@@ -2717,6 +2833,7 @@ impl CudaGlimmerEngine {
                         && out.len() + think_close_tokens.len() < max_new
                         && self.tokens.len() + 1 + think_close_tokens.len() <= self.opts.ctx_len
                     {
+                        prefetched_draft = None;
                         budget_injected = true;
                         in_thinking = false;
                         let mut inj = Vec::with_capacity(1 + think_close_tokens.len());
@@ -2761,6 +2878,7 @@ impl CudaGlimmerEngine {
                     }
                 }
             }
+            self.sam.sync_to(&self.tokens);
             let k = n_draft.min(max_new - out.len() - 1);
             let mut draft = Vec::new();
             let mut n_block = 0usize;
@@ -2770,11 +2888,8 @@ impl CudaGlimmerEngine {
                 let total_room = (max_new - out.len() - 1)
                     .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1));
                 if tree_nodes > 0 && self.opts.lookup > 0 && total_room >= 4 {
-                    let bypass_cap = (if prev_root_lkp_hit { 47 } else { 31 })
-                        .min(self.opts.lookup)
-                        .min(total_room);
-                    let (lkp_cont, matched) = fast_root_lookup(
-                        &self.tokens,
+                    let bypass_cap = 47.min(self.opts.lookup).min(total_room);
+                    let (lkp_cont, matched) = self.sam.lookup(
                         anchor,
                         self.opts.lookup_min_match.max(3),
                         bypass_cap,
@@ -2786,6 +2901,7 @@ impl CudaGlimmerEngine {
                         self.opts.lookup_strong_match.max(8)
                     };
                     if matched >= strong_req && lkp_cont.len() >= 4 {
+                        prefetched_draft = None;
                         draft = lkp_cont;
                         n_block = 0;
                         used_root_bypass = true;
@@ -2796,9 +2912,15 @@ impl CudaGlimmerEngine {
                     }
                 }
                 if !used_root_bypass {
-                    let td = Instant::now();
-                    draft = self.draft(anchor, k, 0.0)?.0;
-                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    draft = match prefetched_draft.take() {
+                        Some((pa, pk, pd)) if pa == anchor && pk == k => pd,
+                        _ => {
+                            let td = Instant::now();
+                            let d0 = self.draft(anchor, k, 0.0)?.0;
+                            stats.draft_secs += td.elapsed().as_secs_f64();
+                            d0
+                        }
+                    };
                     draft.truncate(k);
                     n_block = draft.len();
                     let room = (max_new - out.len() - 1 - n_block)
@@ -2830,6 +2952,7 @@ impl CudaGlimmerEngine {
                 stats.spec.drafted += draft.len();
                 stats.pass_tokens += 1 + draft.len();
             } else {
+                prefetched_draft = None;
                 stats.spec.plain_steps += 1;
             }
 
@@ -2841,19 +2964,75 @@ impl CudaGlimmerEngine {
             let (mut nodes, mut parents) = (Vec::new(), Vec::new());
             let pos0 = self.tokens.len();
             if use_tree {
-                let d = self.drafter.as_ref().expect("checked above");
-                d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
+                let top_k = {
+                    let d = self.drafter.as_ref().expect("checked above");
+                    d.dfl.lattice(n_block, &mut tree_cand, &mut tree_scores)?;
+                    d.config.selector_top_k
+                };
                 let tree_cap = tree_nodes.min(self.opts.max_tok.saturating_sub(1));
-                (nodes, parents) = draft_tree_with_graft(
-                    &tree_cand,
-                    &tree_scores,
-                    d.config.selector_top_k,
-                    n_block,
-                    tree_cap,
-                    &root_graft,
-                    use_adaptive,
-                    pos0,
-                );
+                let chain_room = (max_new - out.len() - 1)
+                    .min(self.opts.ctx_len.saturating_sub(pos0 + 1))
+                    .saturating_sub(n_block);
+                let mut chained_two_blocks = false;
+                if use_adaptive && n_block == 15 && tree_cap >= 31 && root_graft.is_empty() && chain_room >= 4 {
+                    let (spine_p, tip_tok) =
+                        spine_cumulative_prob(&tree_cand, &tree_scores, top_k, n_block);
+                    if spine_p >= TWO_BLOCK_CHAIN_MIN_SPINE_PROB {
+                        let k2 = 15.min(chain_room);
+                        let dfl_cap_ok = self.drafter.as_ref().is_some_and(|d| {
+                            (pos0 + n_block + k2 + 1) <= d.dfl.desc().ctx_cap as usize
+                        });
+                        if dfl_cap_ok {
+                            let mut c_tok = [0u32; GLM_MAX_BLOCK];
+                            let mut c_conf = [0.0f32; GLM_MAX_BLOCK];
+                            let td2 = Instant::now();
+                            let d = self.drafter.as_mut().expect("checked above");
+                            d.dfl.draft_chained_slot(
+                                0,
+                                n_block as u32,
+                                tip_tok,
+                                (k2 + 1) as u32,
+                                0.0,
+                                &mut c_tok,
+                                &mut c_conf,
+                            )?;
+                            stats.draft_secs += td2.elapsed().as_secs_f64();
+                            d.dfl.lattice(k2, &mut tree_cand2, &mut tree_scores2)?;
+                            (nodes, parents) = chain_two_block_draft_tree(
+                                &tree_cand,
+                                &tree_scores,
+                                n_block,
+                                spine_p,
+                                &tree_cand2,
+                                &tree_scores2,
+                                k2,
+                                top_k,
+                                tree_cap,
+                                use_adaptive,
+                                pos0,
+                            );
+                            chained_two_blocks = !nodes.is_empty();
+                        }
+                    }
+                }
+                if !chained_two_blocks {
+                    let sam_ctx = if self.opts.lookup > 0 {
+                        Some((&self.sam, anchor))
+                    } else {
+                        None
+                    };
+                    (nodes, parents) = draft_tree_with_graft_and_sam(
+                        &tree_cand,
+                        &tree_scores,
+                        top_k,
+                        n_block,
+                        tree_cap,
+                        &root_graft,
+                        sam_ctx,
+                        use_adaptive,
+                        pos0,
+                    );
+                }
                 if nodes.len() == draft.len() && parents.iter().enumerate().all(|(i, &p)| p as usize == i) {
                     draft.copy_from_slice(&nodes);
                     use_tree = false;
@@ -2942,12 +3121,61 @@ impl CudaGlimmerEngine {
                         None => break,
                     }
                 }
-                self.ctx.tree_commit(&tree_keep)?;
                 for &i in &tree_keep {
                     self.tokens.push(window[i as usize]);
                 }
-                if let Some(d) = &mut self.drafter {
-                    d.dfl.inject(tree_keep.len() as u32)?;
+                self.sam.sync_to(&self.tokens);
+                let next_anchor = out[out.len() - 1];
+                let next_k = n_draft.min(max_new.saturating_sub(out.len() + 1));
+                let hit_think_budget = in_thinking
+                    && !budget_injected
+                    && stream_opts.thinking_budget.is_some_and(|b| out.len() >= b);
+                let will_continue =
+                    !finished && !hit_think_budget && out.len() < max_new && next_k > 0;
+                let next_total_room = max_new
+                    .saturating_sub(out.len() + 1)
+                    .min(self.opts.ctx_len.saturating_sub(self.tokens.len() + 1));
+                let next_will_bypass = if will_continue
+                    && tree_nodes > 0
+                    && self.opts.lookup > 0
+                    && next_total_room >= 4
+                {
+                    let bcap = 47.min(self.opts.lookup).min(next_total_room);
+                    let (lc, mlen) = self.sam.lookup(
+                        next_anchor,
+                        self.opts.lookup_min_match.max(3),
+                        bcap,
+                        16_384,
+                    );
+                    mlen >= self.opts.lookup_strong_match.max(8) && lc.len() >= 4
+                } else {
+                    false
+                };
+                let dfl_room_ok = self.drafter.as_ref().is_some_and(|d| {
+                    self.tokens.len() + next_k + 1 + GLM_MAX_BLOCK <= d.dfl.desc().ctx_cap as usize
+                });
+                if will_continue && !next_will_bypass && dfl_room_ok {
+                    let mut f_tok = [0u32; GLM_MAX_BLOCK];
+                    let mut f_conf = [0.0f32; GLM_MAX_BLOCK];
+                    let td = Instant::now();
+                    let d = self.drafter.as_mut().expect("checked above");
+                    let n_got = self.ctx.tree_commit_inject_draft_slot(
+                        &mut d.dfl,
+                        0,
+                        &tree_keep,
+                        next_anchor,
+                        (next_k + 1) as u32,
+                        0.0,
+                        &mut f_tok,
+                        &mut f_conf,
+                    )?;
+                    stats.draft_secs += td.elapsed().as_secs_f64();
+                    prefetched_draft = Some((next_anchor, next_k, f_tok[..n_got].to_vec()));
+                } else {
+                    self.ctx.tree_commit(&tree_keep)?;
+                    if let Some(d) = &mut self.drafter {
+                        d.dfl.inject(tree_keep.len() as u32)?;
+                    }
                 }
             } else {
                 window.clear();
@@ -3050,6 +3278,7 @@ impl CudaGlimmerEngine {
             d.dfl.truncate(0)?;
         }
         self.tokens.clear();
+        self.sam.reset();
         self.unreusable_from = None;
         self.tree_tokens.clear();
         Ok(())
@@ -3059,6 +3288,7 @@ impl CudaGlimmerEngine {
     /// while preserving Slot 0's DFlash-2 KV ring so multi-slot speculative decoding stays aligned.
     pub fn detach_single_stream_slot0(&mut self) {
         self.tokens.clear();
+        self.sam.reset();
         self.unreusable_from = None;
         self.tree_tokens.clear();
     }
@@ -3067,6 +3297,9 @@ impl CudaGlimmerEngine {
     pub fn reset_slot(&mut self, slot: u32) -> Result<()> {
         if self.last_slot_lkp_hit == Some(slot) {
             self.last_slot_lkp_hit = None;
+        }
+        if let Some(s) = self.slot_sams.get_mut(slot as usize) {
+            s.reset();
         }
         if slot == 0 {
             self.invalidate_single_stream_cache()?;
@@ -3663,14 +3896,12 @@ impl CudaGlimmerEngine {
                 } else {
                     h
                 };
+                self.slot_sams[sl as usize].sync_to(prefix);
                 let prev_hit = self.last_slot_lkp_hit == Some(sl);
                 let mut root_graft: Vec<u32> = Vec::new();
                 if self.opts.lookup > 0 && draft_room >= 4 {
-                    let bypass_cap = (if prev_hit { 47 } else { 31 })
-                        .min(self.opts.lookup)
-                        .min(draft_room);
-                    let (lkp_cont, matched) = fast_root_lookup(
-                        prefix,
+                    let bypass_cap = 47.min(self.opts.lookup).min(draft_room);
+                    let (lkp_cont, matched) = self.slot_sams[sl as usize].lookup(
                         anchor,
                         self.opts.lookup_min_match.max(3),
                         bypass_cap,
@@ -3738,16 +3969,72 @@ impl CudaGlimmerEngine {
                         .min(self.opts.max_tok.saturating_sub(1));
                     let use_adaptive =
                         self.opts.adaptive_tree && self.config.hidden_size >= 2048;
-                    let (nodes, parents) = draft_tree_with_graft(
-                        &tree_cand,
-                        &tree_scores,
-                        top_k,
-                        k_blk,
-                        tree_cap,
-                        &root_graft,
-                        use_adaptive,
-                        cur_len,
-                    );
+                    let chain_room = draft_room.saturating_sub(k_blk);
+                    let mut nodes_parents = None;
+                    if use_adaptive && k_blk == 15 && tree_cap >= 31 && root_graft.is_empty() && chain_room >= 4 {
+                        let (spine_p, tip_tok) =
+                            spine_cumulative_prob(&tree_cand, &tree_scores, top_k, k_blk);
+                        if spine_p >= TWO_BLOCK_CHAIN_MIN_SPINE_PROB {
+                            let k2 = 15.min(chain_room);
+                            let dfl_cap_ok = self.drafter.as_ref().is_some_and(|d| {
+                                (cur_len + k_blk + k2 + 1) <= d.dfl.desc().ctx_cap as usize
+                            });
+                            if dfl_cap_ok {
+                                let mut c_tok = [0u32; GLM_MAX_BLOCK];
+                                let mut c_conf = [0.0f32; GLM_MAX_BLOCK];
+                                let mut tree_cand2 = Vec::new();
+                                let mut tree_scores2 = Vec::new();
+                                let d = self.drafter.as_mut().expect("checked above");
+                                d.dfl.draft_chained_slot(
+                                    sl,
+                                    k_blk as u32,
+                                    tip_tok,
+                                    (k2 + 1) as u32,
+                                    0.0,
+                                    &mut c_tok,
+                                    &mut c_conf,
+                                )?;
+                                d.dfl.lattice(k2, &mut tree_cand2, &mut tree_scores2)?;
+                                let pair = chain_two_block_draft_tree(
+                                    &tree_cand,
+                                    &tree_scores,
+                                    k_blk,
+                                    spine_p,
+                                    &tree_cand2,
+                                    &tree_scores2,
+                                    k2,
+                                    top_k,
+                                    tree_cap,
+                                    use_adaptive,
+                                    cur_len,
+                                );
+                                if !pair.0.is_empty() {
+                                    nodes_parents = Some(pair);
+                                }
+                            }
+                        }
+                    }
+                    let (nodes, parents) = match nodes_parents {
+                        Some(pair) => pair,
+                        None => {
+                            let sam_ctx = if self.opts.lookup > 0 {
+                                Some((&self.slot_sams[sl as usize], anchor))
+                            } else {
+                                None
+                            };
+                            draft_tree_with_graft_and_sam(
+                                &tree_cand,
+                                &tree_scores,
+                                top_k,
+                                k_blk,
+                                tree_cap,
+                                &root_graft,
+                                sam_ctx,
+                                use_adaptive,
+                                cur_len,
+                            )
+                        }
+                    };
                     if !nodes.is_empty() {
                         let mut window = Vec::with_capacity(1 + nodes.len());
                         window.push(anchor);

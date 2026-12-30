@@ -8,7 +8,7 @@ pub const GLM_MAX_TOK: usize = 512;
 /// Tokens of a tree pass, the root included (`GLM_MAX_TREE`).
 pub const GLM_MAX_TREE: usize = 64;
 /// Tokens on a root path of a tree pass, the root included (`GLM_TREE_DEPTH`).
-pub const GLM_TREE_DEPTH: usize = 16;
+pub const GLM_TREE_DEPTH: usize = 32;
 pub const GLM_MAX_TAPS: usize = 8;
 pub const GLM_MAX_SPLIT: usize = 8;
 pub const GLM_MAX_TOPK: usize = 16;
@@ -439,6 +439,19 @@ extern "C" {
     ) -> i32;
     fn loopy_glm_tree_commit(handle: u64, keep: *const u32, n_keep: u32) -> i32;
     fn loopy_glm_tree_commit_slot(handle: u64, slot: u32, keep: *const u32, n_keep: u32) -> i32;
+    fn loopy_glm_tree_commit_inject_draft_slot(
+        handle: u64,
+        dfl_handle: u64,
+        slot: u32,
+        keep: *const u32,
+        n_keep: u32,
+        next_anchor: u32,
+        next_n_block: u32,
+        p_min: f32,
+        out_tok: *mut u32,
+        out_conf: *mut f32,
+        n_out: *mut u32,
+    ) -> i32;
     fn loopy_glm_read(handle: u64, what: u32, tok: u32, out: *mut f32, n: u32) -> i32;
     fn loopy_glm_device_bytes(handle: u64, out: *mut u64) -> i32;
 
@@ -478,6 +491,17 @@ extern "C" {
     fn loopy_glm_dfl_draft_slot(
         handle: u64,
         slot: u32,
+        anchor: u32,
+        n_block: u32,
+        p_min: f32,
+        out_tok: *mut u32,
+        out_conf: *mut f32,
+        n_out: *mut u32,
+    ) -> i32;
+    fn loopy_glm_dfl_draft_chained_slot(
+        handle: u64,
+        slot: u32,
+        ctx_offset: u32,
         anchor: u32,
         n_block: u32,
         p_min: f32,
@@ -1190,6 +1214,48 @@ impl GlmContext {
         })
     }
 
+    /// Fused single-sync speculative transition: commits `keep` on `slot`, injects the accepted tap
+    /// rows into `dfl`, and immediately runs the next DFlash-2 draft block (`next_n_block` tokens
+    /// rooted at `next_anchor`) on the same stream with PDL overlap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tree_commit_inject_draft_slot(
+        &mut self,
+        dfl: &mut GlmDrafter,
+        slot: u32,
+        keep: &[u32],
+        next_anchor: u32,
+        next_n_block: u32,
+        p_min: f32,
+        out_tok: &mut [u32],
+        out_conf: &mut [f32],
+    ) -> Result<usize> {
+        let want = next_n_block.saturating_sub(1) as usize;
+        if keep.is_empty() || next_n_block < 2 || out_tok.len() < want || out_conf.len() < want {
+            return Err(CudaError::InvalidArgument(format!(
+                "tree_commit_inject_draft_slot invalid args: keep={}, next_n_block={next_n_block}, out={}",
+                keep.len(),
+                out_tok.len()
+            )));
+        }
+        let mut n_out = 0u32;
+        check("glimmer tree_commit_inject_draft_slot", unsafe {
+            loopy_glm_tree_commit_inject_draft_slot(
+                self.handle,
+                dfl.handle,
+                slot,
+                keep.as_ptr(),
+                keep.len() as u32,
+                next_anchor,
+                next_n_block,
+                p_min,
+                out_tok.as_mut_ptr(),
+                out_conf.as_mut_ptr(),
+                &mut n_out,
+            )
+        })?;
+        Ok(n_out as usize)
+    }
+
     fn read(&self, what: u32, tok: u32, n: usize) -> Result<Vec<f32>> {
         let mut out = vec![0.0f32; n];
         check("glimmer read", unsafe { loopy_glm_read(self.handle, what, tok, out.as_mut_ptr(), n as u32) })?;
@@ -1415,6 +1481,42 @@ impl GlmDrafter {
             loopy_glm_dfl_draft_slot(
                 self.handle,
                 slot,
+                anchor,
+                n_block,
+                p_min,
+                out_tok.as_mut_ptr(),
+                out_conf.as_mut_ptr(),
+                &mut n_out,
+            )
+        })?;
+        Ok(n_out as usize)
+    }
+
+    /// Drafts a chained 2nd DFlash-2 block at temporary position `slot_ctx[slot] + ctx_offset`
+    /// without advancing `slot_ctx[slot]`, populating the selector lattice for 2-block tree chaining.
+    pub fn draft_chained_slot(
+        &mut self,
+        slot: u32,
+        ctx_offset: u32,
+        anchor: u32,
+        n_block: u32,
+        p_min: f32,
+        out_tok: &mut [u32],
+        out_conf: &mut [f32],
+    ) -> Result<usize> {
+        let want = n_block.saturating_sub(1) as usize;
+        if n_block < 2 || out_tok.len() < want || out_conf.len() < want {
+            return Err(CudaError::InvalidArgument(format!(
+                "drafter chained slot {slot} block of {n_block} with {} output slots",
+                out_tok.len()
+            )));
+        }
+        let mut n_out = 0u32;
+        check("drafter draft_chained_slot", unsafe {
+            loopy_glm_dfl_draft_chained_slot(
+                self.handle,
+                slot,
+                ctx_offset,
                 anchor,
                 n_block,
                 p_min,

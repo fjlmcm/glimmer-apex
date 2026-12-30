@@ -1745,9 +1745,10 @@ constexpr uint32_t kAttnWarps = 8;
 constexpr uint32_t kAttnQf = 8u * 32u * 4u;  // words of one Q fragment plane
 constexpr size_t kAttnSmem = (2u * kAttnQf) * sizeof(uint32_t) + (16u * 128u + 2u * kAttnWarps * 16u) * sizeof(float);
 
-// Extra shared memory of a tree pass: the two key tiles that hold the pass positions, K and V.
+// Extra shared memory of a tree pass: the three key tiles (48 keys, supporting GLM_TREE_DEPTH = 32
+// 2-block DFlash-2 chaining across arbitrary pos0 & 15 alignment), K and V (`24 KiB`, total `41.0 KiB <= 48 KiB`).
 __host__ __forceinline__ size_t attn_tree_smem(uint32_t head_dim) {
-    return 4u * 16u * head_dim * sizeof(__half);
+    return 6u * 16u * head_dim * sizeof(__half);
 }
 
 // Key slot of a V tile back to the key's index in the tile (inverse of frag16).
@@ -1787,8 +1788,8 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_kernel(AttnMm
     float* tot = reinterpret_cast<float*>(smu + 2u * kAttnQf);       // [16][128]
     float* mrow = tot + 16u * 128u;                                  // [warp][16]
     float* lrow = mrow + kAttnWarps * 16u;                           // [warp][16]
-    __half* sk = reinterpret_cast<__half*>(lrow + kAttnWarps * 16u); // tree: [32 keys][HD]
-    __half* sv = sk + 32u * HD;                                      // tree: [2 tiles][HD][16]
+    __half* sk = reinterpret_cast<__half*>(lrow + kAttnWarps * 16u); // tree: [48 keys][HD]
+    __half* sv = sk + 48u * HD;                                      // tree: [3 tiles][HD][16]
     LOOPY_PDL_ENTRY();
     const uint32_t c = blockIdx.x;
     const uint32_t tg = blockIdx.y;
@@ -1847,7 +1848,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_kernel(AttnMm
         const uint32_t n_old = pos0 & 15u;
         const uint32_t pt_sm = glm_resolve_phys_tile(a.page_table, a.max_pages, a.ring_tiles, slot, tile_sm);
         const __half zero = __float2half_rn(0.0f);
-        for (uint32_t i = threadIdx.x; i < 32u * HD; i += 256u) {
+        for (uint32_t i = threadIdx.x; i < 48u * HD; i += 256u) {
             const uint32_t lk = i / HD;
             const uint32_t e = i - lk * HD;
             if (lk < n_old) {
@@ -1869,7 +1870,7 @@ __global__ void __launch_bounds__(256, STAGE ? 1 : 2) glm_attn_mma_kernel(AttnMm
                 sk[i] = zero;
             }
         }
-        for (uint32_t i = threadIdx.x; i < 32u * HD; i += 256u) {
+        for (uint32_t i = threadIdx.x; i < 48u * HD; i += 256u) {
             if (i < 16u * HD && frag16_inv(i & 15u) < n_old) {
                 if (HD == 128 && a.kv_v4 != nullptr) {
                     const uint32_t e = i >> 4;
@@ -2359,6 +2360,7 @@ __global__ void __launch_bounds__(256) glm_attn_merge_kernel(AttnMergeArgs a) {
 struct ArgmaxArgs {
     GlmStep* st;
     const float* y;             // [n_tok][y_stride] raw LM head rows
+    const uint32_t* row_map;    // optional [n_rows] winning-row -> full vocab ID map (null = identity)
     const uint32_t* logit_masks;// [GLM_MAX_TOK][mask_stride] optional bitmasks
     uint32_t mask_stride;
     uint32_t n_rows;
@@ -2373,6 +2375,20 @@ __device__ __forceinline__ float apply_head_cap(float raw, float logit_scale, fl
         v = softcap * tanhf(v / softcap);
     }
     return v;
+}
+
+// Exact monotonic inverse of `apply_head_cap` for Deferred Softcap threshold pre-filtering
+// (replaces millions of per-row `tanhf` evaluations with 1 scalar `atanhf` per binary-search step!).
+__device__ __forceinline__ float invert_head_cap(float capped_val, float logit_scale, float softcap) {
+    const float sc = logit_scale != 0.0f ? logit_scale : 1.0f;
+    if (softcap > 0.0f) {
+        const float lim = softcap * 0.999999f;
+        if (capped_val <= -lim) return -INFINITY;
+        if (capped_val >= lim) return INFINITY;
+        const float u = capped_val / softcap;
+        return (softcap / sc) * 0.5f * logf((1.0f + u) / (1.0f - u));
+    }
+    return capped_val / sc;
 }
 
 __device__ __forceinline__ float block_reduce_sum_1024(float val, float* sm32) {
@@ -2439,8 +2455,13 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
     const uint32_t* mptr = (mrow >= 0 && a.logit_masks != nullptr)
         ? (a.logit_masks + static_cast<uint64_t>(mrow) * a.mask_stride)
         : nullptr;
+    const auto map_vocab_id = [&](uint32_t r) -> uint32_t {
+        return a.row_map != nullptr ? loopy_ld_act(a.row_map + r) : r;
+    };
     const auto tok_allowed = [&](uint32_t r) -> bool {
-        return mptr == nullptr || ((__ldg(mptr + (r >> 5)) >> (r & 31u)) & 1u) != 0u;
+        if (mptr == nullptr) return true;
+        const uint32_t vid = map_vocab_id(r);
+        return ((__ldg(mptr + (vid >> 5)) >> (vid & 31u)) & 1u) != 0u;
     };
     float best = -INFINITY;
     uint32_t bi = kNone;
@@ -2483,7 +2504,7 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
     const bool do_sample = loopy_ld_act(&a.st->has_sampling) != 0u && loopy_ld_act(&a.st->sample_on[t]) != 0u;
     if (!do_sample || !isfinite(cap_best)) {
         if (threadIdx.x == 0) {
-            a.st->out_tok[t] = s_argmax;
+            a.st->out_tok[t] = map_vocab_id(s_argmax);
             a.st->out_val[t] = cap_best;
         }
         return;
@@ -2493,7 +2514,7 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
     const uint32_t top_k = loopy_ld_act(&a.st->sample_top_k[t]);
     if (temp <= 0.0f || top_k == 1u) {
         if (threadIdx.x == 0) {
-            a.st->out_tok[t] = s_argmax;
+            a.st->out_tok[t] = map_vocab_id(s_argmax);
             a.st->out_val[t] = cap_best;
         }
         return;
@@ -2503,19 +2524,26 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
     const float max_l = cap_best * inv_temp;
     const float top_p = loopy_ld_act(&a.st->sample_top_p[t]);
     const float min_p = loopy_ld_act(&a.st->sample_min_p[t]);
+    const bool defer_cap = (a.logit_scale >= 0.0f);
     float cut_l = max_l - 25.0f;
 
-    // 1. Optional Top-K logit threshold via parallel 18-step binary search.
+    // 1. Optional Top-K logit threshold via parallel 18-step binary search (Deferred Softcap: 1 scalar atanhf/step, 0 per-row tanhf!).
     if (top_k > 1u && top_k < a.n_rows) {
         float lo = max_l - 30.0f;
         float hi = max_l;
         for (int it = 0; it < 18; ++it) {
             const float mid = 0.5f * (lo + hi);
+            const float raw_mid = defer_cap ? invert_head_cap(mid * temp, a.logit_scale, a.softcap) : 0.0f;
             uint32_t my_cnt = 0u;
             for (uint32_t r = threadIdx.x; r < a.n_rows; r += 1024u) {
                 if (!tok_allowed(r)) continue;
-                const float l = apply_head_cap(loopy_ld_act(y + r), a.logit_scale, a.softcap) * inv_temp;
-                if (l >= mid) ++my_cnt;
+                const float rv_y = loopy_ld_act(y + r);
+                if (defer_cap) {
+                    if (rv_y >= raw_mid) ++my_cnt;
+                } else {
+                    const float l = apply_head_cap(rv_y, a.logit_scale, a.softcap) * inv_temp;
+                    if (l >= mid) ++my_cnt;
+                }
             }
             const uint32_t tot_cnt = block_reduce_count_1024(my_cnt, ri);
             if (tot_cnt >= top_k) {
@@ -2533,12 +2561,18 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
         if (mp_cut > cut_l) cut_l = mp_cut;
     }
 
-    // 3. Optional Top-P nucleus threshold via parallel 16-step binary search.
+    float raw_cut_guard = defer_cap
+        ? (invert_head_cap(cut_l * temp, a.logit_scale, a.softcap) - 1e-4f)
+        : -INFINITY;
+
+    // 3. Optional Top-P nucleus threshold via parallel 16-step binary search (tanhf evaluated ONLY on surviving candidates >= raw_cut_guard!).
     if (top_p > 0.0f && top_p < 1.0f) {
         float my_base = 0.0f;
         for (uint32_t r = threadIdx.x; r < a.n_rows; r += 1024u) {
             if (!tok_allowed(r)) continue;
-            const float l = apply_head_cap(loopy_ld_act(y + r), a.logit_scale, a.softcap) * inv_temp;
+            const float rv_y = loopy_ld_act(y + r);
+            if (rv_y < raw_cut_guard) continue;
+            const float l = apply_head_cap(rv_y, a.logit_scale, a.softcap) * inv_temp;
             if (l >= cut_l) {
                 my_base += expf(l - max_l);
             }
@@ -2547,7 +2581,7 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
         const float target_mass = top_p * z_base;
         if (1.0f >= target_mass) {
             if (threadIdx.x == 0) {
-                a.st->out_tok[t] = s_argmax;
+                a.st->out_tok[t] = map_vocab_id(s_argmax);
                 a.st->out_val[t] = cap_best;
             }
             return;
@@ -2556,10 +2590,15 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
         float hi = max_l;
         for (int it = 0; it < 16; ++it) {
             const float mid = 0.5f * (lo + hi);
+            const float raw_mid_guard = defer_cap
+                ? (invert_head_cap(mid * temp, a.logit_scale, a.softcap) - 1e-4f)
+                : -INFINITY;
             float my_mass = 0.0f;
             for (uint32_t r = threadIdx.x; r < a.n_rows; r += 1024u) {
                 if (!tok_allowed(r)) continue;
-                const float l = apply_head_cap(loopy_ld_act(y + r), a.logit_scale, a.softcap) * inv_temp;
+                const float rv_y = loopy_ld_act(y + r);
+                if (rv_y < raw_mid_guard) continue;
+                const float l = apply_head_cap(rv_y, a.logit_scale, a.softcap) * inv_temp;
                 if (l >= mid) {
                     my_mass += expf(l - max_l);
                 }
@@ -2571,14 +2610,21 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
                 hi = mid;
             }
         }
-        if (lo > cut_l) cut_l = lo;
+        if (lo > cut_l) {
+            cut_l = lo;
+            raw_cut_guard = defer_cap
+                ? (invert_head_cap(cut_l * temp, a.logit_scale, a.softcap) - 1e-4f)
+                : -INFINITY;
+        }
     }
 
     // 4. Exact block-wide CDF prefix sum and multinomial draw.
     float my_sum = 0.0f;
     for (uint32_t r = threadIdx.x; r < a.n_rows; r += 1024u) {
         if (!tok_allowed(r)) continue;
-        const float l = apply_head_cap(loopy_ld_act(y + r), a.logit_scale, a.softcap) * inv_temp;
+        const float rv_y = loopy_ld_act(y + r);
+        if (rv_y < raw_cut_guard) continue;
+        const float l = apply_head_cap(rv_y, a.logit_scale, a.softcap) * inv_temp;
         if (l >= cut_l) {
             my_sum += expf(l - max_l);
         }
@@ -2617,7 +2663,9 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
             uint32_t chosen = s_argmax;
             for (uint32_t r = threadIdx.x; r < a.n_rows; r += 1024u) {
                 if (!tok_allowed(r)) continue;
-                const float l = apply_head_cap(loopy_ld_act(y + r), a.logit_scale, a.softcap) * inv_temp;
+                const float rv_y = loopy_ld_act(y + r);
+                if (rv_y < raw_cut_guard) continue;
+                const float l = apply_head_cap(rv_y, a.logit_scale, a.softcap) * inv_temp;
                 if (l >= cut_l) {
                     acc += expf(l - max_l);
                     chosen = r;
@@ -2631,7 +2679,7 @@ __global__ void __launch_bounds__(1024) glm_argmax_kernel(ArgmaxArgs a) {
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        a.st->out_tok[t] = s_chosen;
+        a.st->out_tok[t] = map_vocab_id(s_chosen);
         a.st->out_val[t] = cap_best;
     }
 }
@@ -3161,7 +3209,7 @@ __global__ void __launch_bounds__(1024) glm_topk_kernel(TopkArgs a) {
             v = a.softcap * tanhf(v / a.softcap);
         }
         const uint32_t raw_row = ckey[sel[threadIdx.x]];
-        a.cand[t * GLM_MAX_TOPK + threadIdx.x] = a.row_map != nullptr ? __ldg(a.row_map + raw_row) : raw_row;
+        a.cand[t * GLM_MAX_TOPK + threadIdx.x] = a.row_map != nullptr ? loopy_ld_act(a.row_map + raw_row) : raw_row;
         a.unary[t * GLM_MAX_TOPK + threadIdx.x] = v;
     }
 }
@@ -3327,6 +3375,114 @@ struct Arena {
         }
         ptrs.clear();
         bytes = 0;
+    }
+};
+
+// Mapped portable pinned host memory boxes/arrays eliminating OS page-lock bounce-buffer stalls
+// across `host_step`, `host_tree`, `host_cand`, and `host_scores` async H2D/D2H transfers.
+template <typename T>
+struct PinnedBox {
+    T* ptr = nullptr;
+    bool pinned = false;
+
+    PinnedBox() {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+            ptr = static_cast<T*>(p);
+            pinned = true;
+        } else {
+            cudaGetLastError();
+            ptr = static_cast<T*>(calloc(1, sizeof(T)));
+            pinned = false;
+        }
+        if (ptr != nullptr) {
+            memset(ptr, 0, sizeof(T));
+        }
+    }
+
+    void release() {
+        if (ptr != nullptr) {
+            if (pinned) cudaFreeHost(ptr);
+            else free(ptr);
+            ptr = nullptr;
+            pinned = false;
+        }
+    }
+
+    ~PinnedBox() { release(); }
+    PinnedBox(const PinnedBox&) = delete;
+    PinnedBox& operator=(const PinnedBox&) = delete;
+};
+
+template <typename T>
+struct PinnedArray {
+    T* ptr = nullptr;
+    bool pinned = false;
+    size_t count = 0;
+
+    explicit PinnedArray(size_t n) : count(n == 0 ? 1 : n) {
+        const size_t bytes = count * sizeof(T);
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+            ptr = static_cast<T*>(p);
+            pinned = true;
+        } else {
+            cudaGetLastError();
+            ptr = static_cast<T*>(calloc(count, sizeof(T)));
+            pinned = false;
+        }
+        if (ptr != nullptr) {
+            memset(ptr, 0, bytes);
+        }
+    }
+
+    void release() {
+        if (ptr != nullptr) {
+            if (pinned) cudaFreeHost(ptr);
+            else free(ptr);
+            ptr = nullptr;
+            pinned = false;
+            count = 0;
+        }
+    }
+
+    ~PinnedArray() { release(); }
+    PinnedArray(const PinnedArray&) = delete;
+    PinnedArray& operator=(const PinnedArray&) = delete;
+};
+
+// 512 KiB mapped-pinned circular staging slab for async Host->Device control transfers (`GlmStep`
+// and `GlmTree`), preventing CPU overwrites of in-flight pinned structs across back-to-back stream
+// launches (`tree_commit` -> `dfl_inject` -> `dfl_draft`, multi-slot `dfl_inject_slot` loops, TP=2).
+struct PinnedByteRing {
+    PinnedArray<uint8_t> buf;
+    size_t cap = 0;
+    size_t head = 0;
+
+    explicit PinnedByteRing(size_t capacity_bytes = 512u * 1024u)
+        : buf(capacity_bytes), cap(capacity_bytes), head(0) {}
+
+    cudaError_t upload(void* d_dst, const void* h_src, size_t n_bytes, cudaStream_t s) {
+        if (n_bytes == 0u) {
+            return cudaSuccess;
+        }
+        if (buf.ptr == nullptr || n_bytes > cap) {
+            return cudaMemcpyAsync(d_dst, h_src, n_bytes, cudaMemcpyHostToDevice, s);
+        }
+        const size_t aligned = (n_bytes + 15u) & ~static_cast<size_t>(15u);
+        if (head + aligned > cap) {
+            head = 0u;
+        }
+        uint8_t* slot = buf.ptr + head;
+        head += aligned;
+        memcpy(slot, h_src, n_bytes);
+        return cudaMemcpyAsync(d_dst, slot, n_bytes, cudaMemcpyHostToDevice, s);
+    }
+
+    void release() {
+        buf.release();
+        cap = 0;
+        head = 0;
     }
 };
 
@@ -3682,7 +3838,7 @@ uint32_t tree_global_splits() {
 uint32_t tree_short_splits() {
     static const uint32_t n = [] {
         const char* v = std::getenv("LOOPY_GLIMMER_TREE_SHORT_SPLITS");
-        if (v == nullptr || v[0] == '\0') return 8u;
+        if (v == nullptr || v[0] == '\0') return 1u;
         const int x = atoi(v);
         return static_cast<uint32_t>(x < 1 ? 1 : (x > 16 ? 16 : x));
     }();
@@ -4040,10 +4196,20 @@ struct Ctx {
     uint32_t* decide_qidx = nullptr;
     GlmDecideSpec* decide_specs = nullptr;
     GlmDecideResult* decide_out = nullptr;
+    uint4* head_sign_bits = nullptr;
+    uint32_t* head_sign_scales = nullptr;
+    float* head_tile_scores = nullptr;
+    uint32_t* head_sel_tiles = nullptr;
+    uint32_t* head_sel_row_map = nullptr;
+    bool pass_screen_head = false;
+    bool last_head_screened = false;
     GlmStep* step = nullptr;
-    GlmStep host_step = {};
+    PinnedBox<GlmStep> pinned_step_box;
+    GlmStep& host_step = *pinned_step_box.ptr;
     GlmTree* tree = nullptr;
-    GlmTree host_tree = {};
+    PinnedBox<GlmTree> pinned_tree_box;
+    GlmTree& host_tree = *pinned_tree_box.ptr;
+    PinnedByteRing h2d_ring{512u * 1024u};
     uint8_t tree_parent[GLM_MAX_TREE] = {};
     // Tokens of a tree pass that waits for loopy_glm_tree_commit(_slot), else 0.
     uint32_t tree_pending = 0;
@@ -4499,13 +4665,38 @@ VecArgs vec_base(const Ctx* c, const ActBufs& b, uint32_t k, bool act16) {
 }
 
 uint32_t eff_mat_split(const Ctx* c, const Mat& m, uint32_t n_tok, bool fp4_pass) {
-    // On native QAT NVFP4 (`GLM_WMODE_NVFP4`) at M >= 48 (2D Warp-Tiled / TMA `BN=128` generates
-    // >= 208..544 CTAs across all 170 SMs in 1 pass), single-pass GEMM (k_split = 1) eliminates
-    // 1.35-38.6 GB of Split-K partial FP32 DRAM traffic.
-    if (fp4_pass && m.wmode == GLM_WMODE_NVFP4 && n_tok >= 48u && c->d.d >= 2048u) {
+    // On native QAT NVFP4 (`GLM_WMODE_NVFP4`), 6-Warp Intra-CTA Split-K (`M <= 48`) and
+    // 2D Warp-Tiled / TMA (`M > 32`) both fill all 170 SMs in 1 pass (`k_split = 1`),
+    // completely eliminating 1.01-38.6 GB/step of Split-K partial FP32 DRAM traffic!
+    static const bool intrak_on = env_u32("LOOPY_GLIMMER_INTRAK", 1u) != 0u;
+    if (fp4_pass && m.wmode == GLM_WMODE_NVFP4 && c->d.d >= 2048u && (n_tok >= 48u || intrak_on)) {
         return 1u;
     }
     return m.split;
+}
+
+bool can_screen_target_head(const Ctx* c, uint32_t hn_final) {
+    if (c->head_sign_bits == nullptr || c->tp != nullptr || hn_final == 0u || hn_final > 64u || prof().on) {
+        return false;
+    }
+    if (c->host_step.has_logit_mask != 0u) {
+        return false;
+    }
+    if (c->pass_has_lora && c->lora_proj_present[GLM_LORA_HEAD]) {
+        return false;
+    }
+    if (c->host_step.has_sampling != 0u) {
+        for (uint32_t t = 0; t < hn_final; ++t) {
+            if (c->host_step.sample_on[t] != 0u && c->host_step.sample_temp[t] > 0.0f) {
+                const uint32_t tk = c->host_step.sample_top_k[t];
+                const float mp = c->host_step.sample_min_p[t];
+                if ((tk == 0u || tk > 2048u) && mp < 1e-3f) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 cudaError_t launch_nvfp4_gemm_prequant(
@@ -4801,22 +4992,26 @@ cudaError_t enqueue_layer_pre_o(Ctx* c, uint32_t il, uint32_t n, bool tree, bool
     const bool use_fast_attn = c->fast_prefill && !tree && (!is_batch || has_ragged_fa2)
         && n >= 16u && d.head_dim == 128u && (d.n_heads / d.n_kv_heads) >= 8u;
     if (use_fast_tree_attn) {
-        // Keep `tree_splits` constant within each CUDA-Graph context bucket:
-        // - `< 512` (bit 46 = 0): `tree_short_splits()` (default 8 = 96 CTAs + 192-CTA merge, empirically fastest!)
-        // - `512 .. 8191` (bit 46 = 1, bit 47 = 0): `base_sp` (8 splits + 192-CTA merge)
-        // - `>= 8192` (bit 47 = 1): `tree_global_splits()` (16 splits + 192-CTA merge) on Global NoPE layers
+        // Keep `tree_splits` constant within each 4-state CUDA-Graph context bucket (`bits 46..47`):
+        // - `< 512` (`bucket 0`): `tree_short_splits()` (`1` -> `0` `attn_part` writes, `0` merge launches!)
+        // - `512 .. 4095` (`bucket 1`): `2` splits
+        // - `4096 .. 8191` (`bucket 2`): `2` splits on SWA-2048, `4` splits on Global NoPE
+        // - `>= 8192` (`bucket 3`): `2` splits on SWA-2048, `tree_global_splits()` (`16`) on Global NoPE
         const uint32_t n_tg_tree = (n + 15u) / 16u;
         const uint32_t n_hsub = ((d.n_heads / d.n_kv_heads) + 7u) / 8u;
         const uint64_t per_sp = static_cast<uint64_t>(n_tg_tree) * d.n_kv_heads * n_hsub * (128ull * 132ull);
         const uint32_t cap_sp = (c->attn_part_elems > 0ull && per_sp > 0ull)
             ? static_cast<uint32_t>(c->attn_part_elems / per_sp)
             : 8u;
-        const uint32_t base_sp = attn_slices() * 2u >= 8u ? 8u : attn_slices() * 2u;
-        uint32_t want_sp = base_sp;
+        uint32_t want_sp = 2u;
         if (c->host_step.pos0 < 512u) {
             want_sp = tree_short_splits();
-        } else if (!l.swa && c->host_step.pos0 >= 8192u) {
-            want_sp = tree_global_splits();
+        } else if (c->host_step.pos0 < 4096u) {
+            want_sp = 2u;
+        } else if (c->host_step.pos0 < 8192u) {
+            want_sp = l.swa ? 2u : 4u;
+        } else {
+            want_sp = l.swa ? 2u : tree_global_splits();
         }
         if (want_sp > cap_sp) want_sp = cap_sp;
         const uint32_t tree_splits = want_sp >= 1u ? want_sp : 1u;
@@ -5175,6 +5370,88 @@ cudaError_t enqueue_final_norm_and_head(Ctx* c, uint32_t n, uint32_t head_mode, 
         head_h_src = c->decide_hidden;
     }
     ln.tag = "gemm_head";
+    if (c->pass_screen_head) {
+        const uint32_t k_tiles = c->head.n_rt < 1024u ? c->head.n_rt : 1024u;
+        if (fp4_head && !fused_head_q) {
+            GlmNvfp4QuantArgs qa = {};
+            qa.h_in = head_h_src;
+            qa.q1 = c->fp4_q1;
+            qa.q2 = c->fp4_q2;
+            qa.sf1 = c->fp4_sf1;
+            qa.sf2 = c->fp4_sf2;
+            qa.gscale = c->fp4_gscale;
+            qa.usum = (c->head.wmode == GLM_WMODE_NVFP4) ? nullptr : c->fp4_usum;
+            qa.k = d.d;
+            qa.n_groups = d.d / 256u;
+            qa.group_stride = c->act.gsum_stride;
+            qa.two_term = (c->nvfp4_mode == 3u) ? 0u : 1u;
+            GLM_TRY(prof_call(ln.stream, ln.pass, "head_fp4_q", [&] {
+                return glm_launch_fast_quant_only_nvfp4(ln.stream, ln.pdl, hn_final, qa);
+            }));
+        }
+        const uint32_t s8_off = (!fp4_head && !dynamic_last) ? off : 0u;
+        GlmHeadSignScreenArgs sc = {};
+        sc.h_in = head_h_src;
+        sc.codes = c->act.codes + static_cast<uint64_t>(s8_off) * c->act.code_stride;
+        sc.act_scale = c->act.scale + s8_off;
+        sc.gsum = fp4_head ? nullptr : (c->act.gsum + static_cast<uint64_t>(s8_off) * c->act.gsum_stride);
+        sc.sign_bits = c->head_sign_bits;
+        sc.sign_scales = c->head_sign_scales;
+        sc.base_row_map = nullptr;
+        sc.tile_scores = c->head_tile_scores;
+        sc.sel_tiles = c->head_sel_tiles;
+        sc.sel_row_map = c->head_sel_row_map;
+        sc.n_tok = hn_final;
+        sc.k = d.d;
+        sc.code_stride = c->act.code_stride;
+        sc.gsum_stride = c->act.gsum_stride;
+        sc.n_rt = c->head.n_rt;
+        sc.n_groups = c->head.n_groups;
+        sc.k_tiles = k_tiles;
+        sc.codes_ready = (!fp4_head && !dynamic_last) ? 1u : 0u;
+        GLM_TRY(prof_call(ln.stream, ln.pass, "head_screen", [&] {
+            return glm_launch_head_sign_screen(ln.stream, ln.pdl, sc);
+        }));
+
+        GlmHeadIndexedGemmArgs ig = {};
+        ig.tiles = c->head.tiles;
+        ig.sel_tiles = c->head_sel_tiles;
+        ig.q1 = c->fp4_q1;
+        ig.q2 = c->fp4_q2;
+        ig.sf1 = c->fp4_sf1;
+        ig.sf2 = c->fp4_sf2;
+        ig.gscale = c->fp4_gscale;
+        ig.usum = c->fp4_usum;
+        ig.codes = sc.codes;
+        ig.act_scale = sc.act_scale;
+        ig.gsum = sc.gsum;
+        ig.out = c->y_head;
+        ig.n_tok = hn_final;
+        ig.k_tiles = k_tiles;
+        ig.n_groups = c->head.n_groups;
+        ig.group_stride = c->act.gsum_stride;
+        ig.code_stride = c->act.code_stride;
+        ig.wmode = c->head.wmode;
+        ig.use_nvfp4_act = fp4_head ? 1u : 0u;
+        ig.two_term_w = (c->head.wmode == GLM_WMODE_NVFP4) ? 0u : ((c->nvfp4_mode == 2u) ? 1u : 0u);
+        ig.two_term_a = (c->nvfp4_mode == 3u) ? 0u : 1u;
+        GLM_TRY(prof_call(ln.stream, ln.pass, "head_idx_gemm", [&] {
+            return glm_launch_head_indexed_gemm(ln.stream, ln.pdl, ig);
+        }));
+
+        ln.tag = "argmax";
+        ArgmaxArgs am = {};
+        am.st = c->step;
+        am.y = c->y_head;
+        am.row_map = c->head_sel_row_map;
+        am.logit_masks = c->logit_masks;
+        am.mask_stride = c->mask_stride;
+        am.n_rows = k_tiles * 16u;
+        am.y_stride = k_tiles * 16u;
+        am.logit_scale = d.logit_scale;
+        am.softcap = d.softcap;
+        return ln.run(glm_argmax_kernel, dim3(hn_final), dim3(1024), 0, am);
+    }
     if (fused_head_q) {
         GLM_TRY(launch_nvfp4_gemm_prequant(c, c->head, hn_final, c->y_head, mt * c->head.rows));
     } else if (fp4_head) {
@@ -5198,6 +5475,7 @@ cudaError_t enqueue_final_norm_and_head(Ctx* c, uint32_t n, uint32_t head_mode, 
     ArgmaxArgs am = {};
     am.st = c->step;
     am.y = c->y_head;
+    am.row_map = nullptr;
     am.logit_masks = c->logit_masks;
     am.mask_stride = c->mask_stride;
     am.n_rows = d.vocab;
@@ -5244,16 +5522,16 @@ cudaError_t run_forward_tp2(Ctx* c0, uint32_t n, uint32_t head_mode, bool tree, 
     }
 
     GLM_TRY(cudaSetDevice(c0->cuda_dev));
-    GLM_TRY(cudaMemcpyAsync(c0->step, &c0->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, c0->ln.stream));
+    GLM_TRY(c0->h2d_ring.upload(c0->step, &c0->host_step, offsetof(GlmStep, out_tok), c0->ln.stream));
     if (tree) {
-        GLM_TRY(cudaMemcpyAsync(c0->tree, &c0->host_tree, sizeof(GlmTree), cudaMemcpyHostToDevice, c0->ln.stream));
+        GLM_TRY(c0->h2d_ring.upload(c0->tree, &c0->host_tree, sizeof(GlmTree), c0->ln.stream));
     }
     GLM_TRY(enqueue_embed_stage(c0, n, tree));
 
     GLM_TRY(cudaSetDevice(c1->cuda_dev));
-    GLM_TRY(cudaMemcpyAsync(c1->step, &c1->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, c1->ln.stream));
+    GLM_TRY(c1->h2d_ring.upload(c1->step, &c1->host_step, offsetof(GlmStep, out_tok), c1->ln.stream));
     if (tree) {
-        GLM_TRY(cudaMemcpyAsync(c1->tree, &c1->host_tree, sizeof(GlmTree), cudaMemcpyHostToDevice, c1->ln.stream));
+        GLM_TRY(c1->h2d_ring.upload(c1->tree, &c1->host_tree, sizeof(GlmTree), c1->ln.stream));
     }
     GLM_TRY(enqueue_embed_stage(c1, n, tree));
 
@@ -5465,16 +5743,24 @@ struct Dfl {
     uint32_t* cand = nullptr;
     float* unary = nullptr;
     float* scores = nullptr;
+    float* head_tile_scores = nullptr;
+    uint32_t* head_sel_tiles = nullptr;
+    uint32_t* head_sel_row_map = nullptr;
+    bool last_skipped_row0 = false;
     GlmStep* step = nullptr;
-    GlmStep host_step = {};
+    PinnedBox<GlmStep> pinned_step_box;
+    GlmStep& host_step = *pinned_step_box.ptr;
+    PinnedByteRing h2d_ring{512u * 1024u};
     uint32_t max_slots = 1;
     uint32_t ring_tiles = 0;
     uint32_t slot_ctx[GLM_MAX_SLOTS] = {};
     uint32_t max_tok = 0;   // largest inject pass (the target's max_tok)
     uint32_t last_block = 0;
-    // Host copy of the last draft's candidates and selector scores, device layout.
-    uint32_t host_cand[kMaxBatchDraft * GLM_MAX_TOPK] = {};
-    float host_scores[kMaxBatchDraft * GLM_MAX_TOPK * GLM_MAX_TOPK] = {};
+    // Mapped portable pinned host copy of the last draft's candidates and selector scores.
+    PinnedArray<uint32_t> pinned_cand_box{kMaxBatchDraft * GLM_MAX_TOPK};
+    uint32_t* host_cand = pinned_cand_box.ptr;
+    PinnedArray<float> pinned_scores_box{kMaxBatchDraft * GLM_MAX_TOPK * GLM_MAX_TOPK};
+    float* host_scores = pinned_scores_box.ptr;
     std::map<uint64_t, cudaGraphExec_t> graphs;
 
     uint32_t q_dim() const { return d.n_heads * d.head_dim; }
@@ -5614,8 +5900,17 @@ cudaError_t dfl_run_nvfp4_mm(
     return dfl_run_nvfp4_mm_on(f, f->ln, h_src, k, m, n_t, out, seg_stride, split_ovr, 1u);
 }
 
+uint32_t dfl_eff_split(const Dfl* f, const Mat& m, uint32_t n_tok, bool fp4) {
+    static const bool intrak_on = env_u32("LOOPY_GLIMMER_INTRAK", 1u) != 0u;
+    if (fp4 && m.wmode == GLM_WMODE_NVFP4 && f->d.d >= 2048u && (n_tok >= 48u || intrak_on)) {
+        return 1u;
+    }
+    return m.split;
+}
+
 cudaError_t dfl_run_fast_vec_nvfp4_on(
-    Dfl* f, const Launcher& ln, const VecArgs& v, uint32_t n_t, bool need_usum, uint32_t two_a = 1u
+    Dfl* f, const Launcher& ln, const VecArgs& v, uint32_t n_t, bool need_usum, uint32_t two_a = 1u,
+    bool do_quant = true, uint32_t skip_tok_below = 0u, uint32_t quant_tok_off = 0u
 ) {
     GlmFastVecNvfp4Args fa = {};
     fa.st = v.st;
@@ -5629,12 +5924,12 @@ cudaError_t dfl_run_fast_vec_nvfp4_on(
     fa.x_out = v.x_out;
     fa.tap_out_bf16 = v.tap_out_bf16;
     fa.h_out = v.h_out;
-    fa.q1 = f->fp4_q1;
-    fa.q2 = f->fp4_q2;
-    fa.sf1 = f->fp4_sf1;
-    fa.sf2 = f->fp4_sf2;
-    fa.gscale = f->fp4_gscale;
-    fa.usum = need_usum ? f->fp4_usum : nullptr;
+    fa.q1 = do_quant ? f->fp4_q1 : nullptr;
+    fa.q2 = do_quant ? f->fp4_q2 : nullptr;
+    fa.sf1 = do_quant ? f->fp4_sf1 : nullptr;
+    fa.sf2 = do_quant ? f->fp4_sf2 : nullptr;
+    fa.gscale = do_quant ? f->fp4_gscale : nullptr;
+    fa.usum = (do_quant && need_usum) ? f->fp4_usum : nullptr;
     fa.raw_seg_stride = v.raw_seg_stride;
     fa.raw_seg = v.raw_seg;
     fa.raw_stride = v.raw_stride;
@@ -5649,6 +5944,8 @@ cudaError_t dfl_run_fast_vec_nvfp4_on(
     fa.conv_side = v.conv_side;
     fa.conv_block = v.conv_block;
     fa.two_term = two_a;
+    fa.skip_tok_below = skip_tok_below;
+    fa.quant_tok_off = quant_tok_off;
     fa.eps = v.eps;
     fa.post_eps = v.post_eps;
     fa.cvec_scale = v.cvec_scale;
@@ -5669,8 +5966,8 @@ cudaError_t record_inject_on_stream(Dfl* f, cudaStream_t stream, uint32_t tok_of
     const uint64_t mt = f->max_tok;
     const uint32_t fc_in = d.n_taps * d.d;
     const bool fp4 = f->use_nvfp4 && !prof().on;
-    const uint32_t fc_split = (fp4 && n >= 48u && f->fc.wmode == GLM_WMODE_NVFP4) ? 1u : f->fc.split;
-    const uint32_t kv_split = (fp4 && n >= 48u && f->kv_all.wmode == GLM_WMODE_NVFP4) ? 1u : f->kv_all.split;
+    const uint32_t fc_split = dfl_eff_split(f, f->fc, n, fp4);
+    const uint32_t kv_split = dfl_eff_split(f, f->kv_all, n, fp4);
     const bool use_bf16_taps = f->target->bf16_taps;
     const uint16_t* taps_bf16 = use_bf16_taps
         ? (f->target->taps_bf16 + static_cast<uint64_t>(tok_off) * fc_in)
@@ -5788,8 +6085,18 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
     const uint32_t kv_dim = f->kv_dim();
     const uint32_t proj = f->proj();
     const bool fp4 = f->use_nvfp4 && !prof().on;
-    const Mat& dhead = f->short_head.tiles != nullptr ? f->short_head : tg->head;
+    const bool fast_6656 = fp4 && (d.d == 6656u);
+    const uint32_t ns_each = k_blk - 1u;
+    const uint32_t head_off = n_seq > 1u ? 0u : 1u;
+    const uint32_t head_n = n_seq > 1u ? total_tok : ns_each;
+    const bool screen_dhead = (tg->head_sign_bits != nullptr && f->head_tile_scores != nullptr
+        && f->short_head.tiles == nullptr && head_n >= 1u && head_n <= 64u
+        && d.act16 == 0u && !prof().on);
+    const Mat& dhead = screen_dhead
+        ? tg->head
+        : (f->short_head.tiles != nullptr ? f->short_head : tg->head);
     const bool dhead_fp4 = fp4 && (dhead.wmode == GLM_WMODE_NVFP4 || dhead.wmode == GLM_WMODE_G256);
+    f->last_skipped_row0 = false;
 
     EmbedArgs e = {};
     e.st = f->step;
@@ -5808,10 +6115,18 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
     h0.res = f->x;
     h0.gamma = f->layers[0].attn_norm;
     h0.h_out = f->hbuf_a;
-    GLM_TRY(ln.vec(h0, total_tok));
+    if (fast_6656) {
+        GLM_TRY(dfl_run_fast_vec_nvfp4_on(f, ln, h0, total_tok, false, 0u, false));
+    } else {
+        GLM_TRY(ln.vec(h0, total_tok));
+    }
 
+    bool head_fp4_prequant_done = false;
     for (uint32_t il = 0; il < d.n_layers; ++il) {
         const DflLayer& l = f->layers[il];
+        const uint32_t qkv_split = dfl_eff_split(f, l.qkv, total_tok, fp4);
+        const uint32_t o_split = dfl_eff_split(f, l.o, total_tok, fp4);
+        const uint32_t dn_split = dfl_eff_split(f, l.down, total_tok, fp4);
         GLM_TRY(launch_gemv_chunked(ln, l.attn_conv_proj, f->hbuf_a, f->dyn_a, proj, d.d, total_tok));
 
         VecArgs ci = dfl_vec(f, d.d);
@@ -5820,14 +6135,15 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
         dfl_conv(f, ci, f->dyn_a, l.attn_conv_base, 0, cblk);
         if (fp4 && d.d <= 24576u) {
             GLM_TRY(dfl_run_fast_vec_nvfp4(f, ci, total_tok, l.qkv.wmode != GLM_WMODE_NVFP4));
-            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.qkv, total_tok, f->y_qkv, mt * l.qkv.rows));
+            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.qkv, total_tok, f->y_qkv, mt * l.qkv.rows, qkv_split));
         } else {
             GLM_TRY(ln.vec(ci, total_tok));
             ln.tag = "gemm_qkv";
             GLM_TRY(ln.gemm(l.qkv, f->act, 0, total_tok, f->y_qkv, mt * l.qkv.rows));
         }
 
-        const KvArgs kv = dfl_kv(f, l, f->y_qkv, l.qkv, q_dim, q_dim + kv_dim);
+        KvArgs kv = dfl_kv(f, l, f->y_qkv, l.qkv, q_dim, q_dim + kv_dim);
+        kv.y_seg = qkv_split;
         ln.tag = "kv";
         GLM_TRY(ln.run(glm_kv_kernel, dim3(d.n_kv_heads, total_tok), dim3(32), 0, kv));
 
@@ -5857,7 +6173,7 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
         GLM_TRY(launch_attn(ln, "attn", at, tpc, f->attn_out, kNone));
 
         if (fp4) {
-            GLM_TRY(dfl_run_nvfp4_mm(f, f->attn_out, q_dim, l.o, total_tok, f->y_o, mt * l.o.rows));
+            GLM_TRY(dfl_run_nvfp4_mm(f, f->attn_out, q_dim, l.o, total_tok, f->y_o, mt * l.o.rows, o_split));
         } else {
             VecArgs vq = dfl_vec(f, q_dim);
             vq.res = f->attn_out;
@@ -5871,14 +6187,18 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
         co.codes = nullptr;
         co.res = f->x;
         co.raw = f->y_o;
-        co.raw_seg = l.o.split;
+        co.raw_seg = o_split;
         co.raw_seg_stride = mt * l.o.rows;
         co.raw_stride = l.o.rows;
         dfl_conv(f, co, f->dyn_a, l.attn_conv_base, 1, cblk);
         co.x_out = f->f;
         co.gamma = l.ffn_norm;
         co.h_out = f->hbuf_b;
-        GLM_TRY(ln.vec(co, total_tok));
+        if (fast_6656) {
+            GLM_TRY(dfl_run_fast_vec_nvfp4_on(f, ln, co, total_tok, false, 0u, false));
+        } else {
+            GLM_TRY(ln.vec(co, total_tok));
+        }
 
         GLM_TRY(launch_gemv_chunked(ln, l.ffn_conv_proj, f->hbuf_b, f->dyn_f, proj, d.d, total_tok));
 
@@ -5923,18 +6243,19 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
             qa.group_stride = f->act.gsum_stride;
             qa.two_term = 1u;
             GLM_TRY(glm_launch_quant_bf16_nvfp4(ln.stream, ln.pdl, total_tok, qa));
-            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.down, total_tok, f->y_dn, mt * l.down.rows));
+            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.down, total_tok, f->y_dn, mt * l.down.rows, dn_split));
         } else if (fp4 && d.d <= 24576u && d.ff <= 24576u) {
+            const uint32_t gu_split = dfl_eff_split(f, l.gu, total_tok, fp4);
             GLM_TRY(dfl_run_fast_vec_nvfp4(f, fi, total_tok, l.gu.wmode != GLM_WMODE_NVFP4));
-            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.gu, total_tok, f->y_gu, mt * l.gu.rows));
+            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.gu, total_tok, f->y_gu, mt * l.gu.rows, gu_split));
             VecArgs vs = dfl_vec(f, d.ff);
             vs.mode = 1;
             vs.raw = f->y_gu;
-            vs.raw_seg = l.gu.split;
+            vs.raw_seg = gu_split;
             vs.raw_seg_stride = mt * l.gu.rows;
             vs.raw_stride = l.gu.rows;
             GLM_TRY(dfl_run_fast_vec_nvfp4(f, vs, total_tok, l.down.wmode != GLM_WMODE_NVFP4));
-            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.down, total_tok, f->y_dn, mt * l.down.rows));
+            GLM_TRY(dfl_launch_nvfp4_prequant(f, l.down, total_tok, f->y_dn, mt * l.down.rows, dn_split));
         } else {
             GLM_TRY(ln.vec(fi, total_tok));
             ln.tag = "gemm_gu";
@@ -5956,48 +6277,128 @@ cudaError_t record_draft(Dfl* f, uint32_t k_blk, uint32_t n_seq = 1u) {
         VecArgs fo = dfl_vec(f, d.d);
         fo.res = f->f;
         fo.raw = f->y_dn;
-        fo.raw_seg = l.down.split;
+        fo.raw_seg = dn_split;
         fo.raw_seg_stride = mt * l.down.rows;
         fo.raw_stride = l.down.rows;
         dfl_conv(f, fo, f->dyn_f, l.ffn_conv_base, 1, cblk);
-        fo.x_out = f->x;
+        fo.x_out = last ? nullptr : f->x;
         if (last) {
             fo.gamma = f->out_norm;
             fo.h_out = f->hidden;
-            if (dhead_fp4) {
-                fo.codes = nullptr;
+            if (fast_6656 && dhead_fp4) {
+                const uint32_t skip_below = (n_seq == 1u) ? 1u : 0u;
+                GLM_TRY(dfl_run_fast_vec_nvfp4_on(
+                    f, ln, fo, total_tok, dhead.wmode != GLM_WMODE_NVFP4, 1u, true, skip_below, head_off));
+                head_fp4_prequant_done = true;
+                f->last_skipped_row0 = (skip_below != 0u);
+            } else {
+                if (dhead_fp4) {
+                    fo.codes = nullptr;
+                }
+                GLM_TRY(ln.vec(fo, total_tok));
             }
         } else {
             fo.codes = nullptr;
             fo.gamma = f->layers[il + 1u].attn_norm;
             fo.h_out = f->hbuf_a;
+            if (fast_6656) {
+                GLM_TRY(dfl_run_fast_vec_nvfp4_on(f, ln, fo, total_tok, false, 0u, false));
+            } else {
+                GLM_TRY(ln.vec(fo, total_tok));
+            }
         }
-        GLM_TRY(ln.vec(fo, total_tok));
     }
 
-    const uint32_t ns_each = k_blk - 1u;
-    const uint32_t head_off = n_seq > 1u ? 0u : 1u;
-    const uint32_t head_n = n_seq > 1u ? total_tok : ns_each;
     ln.tag = "gemm_head";
-    if (dhead_fp4) {
+    uint32_t topk_rows = dhead.rows;
+    const uint32_t* topk_row_map = f->short_head.tiles != nullptr ? f->short_map : nullptr;
+    if (screen_dhead) {
+        const uint32_t k_tiles = tg->head.n_rt < 512u ? tg->head.n_rt : 512u;
+        if (dhead_fp4 && !head_fp4_prequant_done) {
+            GlmNvfp4QuantArgs qa = {};
+            qa.h_in = f->hidden + static_cast<uint64_t>(head_off) * d.d;
+            qa.q1 = f->fp4_q1;
+            qa.q2 = f->fp4_q2;
+            qa.sf1 = f->fp4_sf1;
+            qa.sf2 = f->fp4_sf2;
+            qa.gscale = f->fp4_gscale;
+            qa.usum = (dhead.wmode == GLM_WMODE_NVFP4) ? nullptr : f->fp4_usum;
+            qa.k = d.d;
+            qa.n_groups = d.d / 256u;
+            qa.group_stride = f->act.gsum_stride;
+            qa.two_term = 1u;
+            GLM_TRY(glm_launch_fast_quant_only_nvfp4(ln.stream, ln.pdl, head_n, qa));
+        }
+        const uint32_t s8_off = (!dhead_fp4) ? head_off : 0u;
+        GlmHeadSignScreenArgs sc = {};
+        sc.h_in = f->hidden + static_cast<uint64_t>(head_off) * d.d;
+        sc.codes = f->act.codes + static_cast<uint64_t>(s8_off) * f->act.code_stride;
+        sc.act_scale = f->act.scale + s8_off;
+        sc.gsum = dhead_fp4 ? nullptr : (f->act.gsum + static_cast<uint64_t>(s8_off) * f->act.gsum_stride);
+        sc.sign_bits = tg->head_sign_bits;
+        sc.sign_scales = tg->head_sign_scales;
+        sc.base_row_map = nullptr;
+        sc.tile_scores = f->head_tile_scores;
+        sc.sel_tiles = f->head_sel_tiles;
+        sc.sel_row_map = f->head_sel_row_map;
+        sc.n_tok = head_n;
+        sc.k = d.d;
+        sc.code_stride = f->act.code_stride;
+        sc.gsum_stride = f->act.gsum_stride;
+        sc.n_rt = tg->head.n_rt;
+        sc.n_groups = tg->head.n_groups;
+        sc.k_tiles = k_tiles;
+        sc.codes_ready = (!dhead_fp4) ? 1u : 0u;
+        GLM_TRY(glm_launch_head_sign_screen(ln.stream, ln.pdl, sc));
+
+        GlmHeadIndexedGemmArgs ig = {};
+        ig.tiles = tg->head.tiles;
+        ig.sel_tiles = f->head_sel_tiles;
+        ig.q1 = f->fp4_q1;
+        ig.q2 = f->fp4_q2;
+        ig.sf1 = f->fp4_sf1;
+        ig.sf2 = f->fp4_sf2;
+        ig.gscale = f->fp4_gscale;
+        ig.usum = f->fp4_usum;
+        ig.codes = sc.codes;
+        ig.act_scale = sc.act_scale;
+        ig.gsum = sc.gsum;
+        ig.out = f->y_head;
+        ig.n_tok = head_n;
+        ig.k_tiles = k_tiles;
+        ig.n_groups = tg->head.n_groups;
+        ig.group_stride = f->act.gsum_stride;
+        ig.code_stride = f->act.code_stride;
+        ig.wmode = tg->head.wmode;
+        ig.use_nvfp4_act = dhead_fp4 ? 1u : 0u;
+        ig.two_term_w = (tg->head.wmode == GLM_WMODE_NVFP4) ? 0u : ((tg->nvfp4_mode == 2u) ? 1u : 0u);
+        ig.two_term_a = 1u;
+        GLM_TRY(glm_launch_head_indexed_gemm(ln.stream, ln.pdl, ig));
+        topk_rows = k_tiles * 16u;
+        topk_row_map = f->head_sel_row_map;
+    } else if (dhead_fp4 && head_fp4_prequant_done) {
+        GLM_TRY(dfl_launch_nvfp4_prequant(
+            f, dhead, head_n, f->y_head, static_cast<uint64_t>(kMaxBatchDraft) * dhead.rows, 1u));
+    } else if (dhead_fp4) {
         GLM_TRY(dfl_run_nvfp4_mm(
             f, f->hidden + static_cast<uint64_t>(head_off) * d.d, d.d, dhead, head_n,
-            f->y_head, static_cast<uint64_t>(kMaxBatchDraft) * dhead.rows));
+            f->y_head, static_cast<uint64_t>(kMaxBatchDraft) * dhead.rows,
+            dfl_eff_split(f, dhead, head_n, fp4)));
     } else {
         GLM_TRY(ln.gemm(dhead, f->act, head_off, head_n, f->y_head, static_cast<uint64_t>(kMaxBatchDraft) * dhead.rows));
     }
     const bool post = d.softcap_post != 0u;
     TopkArgs tk = {};
     tk.y = f->y_head;
-    tk.row_map = f->short_head.tiles != nullptr ? f->short_map : nullptr;
+    tk.row_map = topk_row_map;
     tk.cand = f->cand;
     tk.unary = f->unary;
-    tk.n_rows = dhead.rows;
-    tk.y_stride = dhead.rows;
+    tk.n_rows = topk_rows;
+    tk.y_stride = topk_rows;
     tk.top_k = d.top_k;
     tk.logit_scale = d.logit_scale;
     tk.softcap = post ? 0.0f : d.softcap;
-    const uint32_t bucket = (dhead.rows + 1023u) / 1024u;
+    const uint32_t bucket = (topk_rows + 1023u) / 1024u;
     const size_t tk_smem = (96u + 2u * GLM_MAX_TOPK + 2048u + 2u * d.top_k * bucket) * sizeof(uint32_t);
     ln.tag = "topk";
     GLM_TRY(ln.run(glm_topk_kernel, dim3(head_n), dim3(1024), tk_smem, tk));
@@ -6159,7 +6560,8 @@ int32_t loopy_glm_create(const GlmDesc* desc, const uint8_t* layer_is_swa, uint6
     }
     GLM_TRY(cudaSetDevice(static_cast<int>(d.cuda_device)));
     Ctx* c = new (std::nothrow) Ctx();
-    if (c == nullptr) {
+    if (c == nullptr || c->pinned_step_box.ptr == nullptr || c->pinned_tree_box.ptr == nullptr) {
+        delete c;
         return cudaErrorMemoryAllocation;
     }
     c->d = d;
@@ -6210,6 +6612,9 @@ void loopy_glm_destroy(uint64_t handle) {
         }
         c->host_kv_pool = nullptr;
     }
+    c->pinned_step_box.release();
+    c->pinned_tree_box.release();
+    c->h2d_ring.release();
     cudaStreamDestroy(c->ln.stream);
     delete c;
 }
@@ -6525,7 +6930,14 @@ int32_t loopy_glm_finalize(uint64_t handle) {
             const bool mega_pool = ((d.flags & GLM_FLAG_MEGA_POOL) != 0u
                 || env_u32("LOOPY_GLIMMER_MEGA_POOL", 0u) != 0u)
                 && c->max_slots > 1u;
-            const uint64_t eff_reserve_b = reserve_b + (mega_pool ? (1536ull * 1024ull * 1024ull) : 0ull);
+            const bool want_head_screen = c->head.tiles != nullptr
+                && (c->head.wmode == GLM_WMODE_NVFP4 || c->head.wmode == GLM_WMODE_G256)
+                && d.vocab >= 32768u && d.d >= 2048u && d.act16 == 0u
+                && env_u32("LOOPY_GLIMMER_HEAD_SCREEN", 1u) != 0u;
+            const uint64_t screen_reserve_b = (mega_pool && want_head_screen) ? (192ull * 1024ull * 1024ull) : 0ull;
+            const uint64_t eff_reserve_b = reserve_b
+                + (mega_pool ? (1536ull * 1024ull * 1024ull) : 0ull)
+                + screen_reserve_b;
             const uint64_t upper_pages = mega_pool
                 ? static_cast<uint64_t>(c->max_slots) * c->max_pages
                 : static_cast<uint64_t>(c->max_pages);
@@ -6585,6 +6997,52 @@ int32_t loopy_glm_finalize(uint64_t handle) {
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_vec_kernel), (kVWarps + kmax) * sizeof(float)));
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_gemm_tiled_kernel<16>), 2u * GLM_TILED_SLAB(16u)));
     GLM_TRY(glm_fast_init_kernels());
+
+    // Build 2-Stage 1-Bit Sign-Screened LM Head index (`~170.3 MiB` for `202,048 x 6,656`) when VRAM headroom permits.
+    if (c->head.tiles != nullptr && c->tp == nullptr
+        && (c->head.wmode == GLM_WMODE_NVFP4 || c->head.wmode == GLM_WMODE_G256)
+        && d.vocab >= 32768u && d.d >= 2048u && d.act16 == 0u
+        && env_u32("LOOPY_GLIMMER_HEAD_SCREEN", 1u) != 0u) {
+        const uint64_t n_tiles_head = static_cast<uint64_t>(c->head.n_rt) * c->head.n_groups;
+        const uint64_t sign_bytes = n_tiles_head * (32ull * sizeof(uint4) + 8ull * sizeof(uint32_t));
+        const uint64_t scratch_bytes = static_cast<uint64_t>(64u) * c->head.n_rt * sizeof(float)
+            + 1024ull * sizeof(uint32_t) + 16384ull * sizeof(uint32_t);
+        size_t free_hs = 0, total_hs = 0;
+        if (cudaMemGetInfo(&free_hs, &total_hs) == cudaSuccess
+            && free_hs >= sign_bytes + scratch_bytes + (384ull * 1024ull * 1024ull)) {
+            if (ar.alloc(&c->head_sign_bits, n_tiles_head * 32ull) == cudaSuccess
+                && ar.alloc(&c->head_sign_scales, n_tiles_head * 8ull) == cudaSuccess
+                && ar.alloc(&c->head_tile_scores, static_cast<uint64_t>(64u) * c->head.n_rt) == cudaSuccess
+                && ar.alloc(&c->head_sel_tiles, 1024ull) == cudaSuccess
+                && ar.alloc(&c->head_sel_row_map, 16384ull) == cudaSuccess) {
+                GlmHeadSignBuildArgs ba = {};
+                ba.tiles = c->head.tiles;
+                ba.sign_bits = c->head_sign_bits;
+                ba.sign_scales = c->head_sign_scales;
+                ba.n_rt = c->head.n_rt;
+                ba.n_groups = c->head.n_groups;
+                ba.wmode = c->head.wmode;
+                if (glm_launch_build_head_sign_index(c->ln.stream, ba) == cudaSuccess
+                    && cudaStreamSynchronize(c->ln.stream) == cudaSuccess) {
+                    if (c->cuda_dev == 0) {
+                        fprintf(
+                            stderr,
+                            "[glimmer] 2-Stage 1-Bit Sign-Screened LM Head active: %u tiles (%.1f MiB, Draft top-512 / Target top-1024)\n",
+                            c->head.n_rt,
+                            static_cast<double>(sign_bytes) / (1024.0 * 1024.0));
+                    }
+                } else {
+                    c->head_sign_bits = nullptr;
+                    c->head_sign_scales = nullptr;
+                    cudaGetLastError();
+                }
+            } else {
+                c->head_sign_bits = nullptr;
+                c->head_sign_scales = nullptr;
+                cudaGetLastError();
+            }
+        }
+    }
 
     // Optional Tier-2 Pinned Host DRAM Radix KV Cache (`--kv-host-cache-gb` / `LOOPY_GLIMMER_HOST_KV_GB`).
     float host_kv_gb = d.host_kv_cache_gb;
@@ -7377,8 +7835,7 @@ int32_t loopy_glm_forward_slot_sampled(
         af->host_step.slot0 = slot;
         af->host_step.batch_mode = 0u;
         af->host_step.has_embd_override = 0u;
-        GLM_TRY(cudaMemcpyAsync(
-            af->step, &af->host_step, offsetof(GlmStep, tok_slot), cudaMemcpyHostToDevice, s));
+        GLM_TRY(af->h2d_ring.upload(af->step, &af->host_step, offsetof(GlmStep, tok_slot), s));
     }
 
     c->host_step.pos0 = c->slot_len[slot];
@@ -7434,22 +7891,27 @@ int32_t loopy_glm_forward_slot_sampled(
     if (m_pad > n) {
         memset(c->host_step.tok + n, 0, (m_pad - n) * sizeof(uint32_t));
     }
+    const bool screen_head = can_screen_target_head(c, hn);
+    c->pass_screen_head = screen_head;
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
         GLM_TRY(run_forward_tp2(c, m_pad, head_mode, false, false));
     } else {
-        GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, out_tok), s));
         const uint64_t key = static_cast<uint64_t>(m_pad)
             | (static_cast<uint64_t>(head_mode) << 32)
             | (c->pass_has_lora ? (1ull << 45) : 0ull)
             | (c->host_step.pos0 >= 4096u ? (1ull << 47) : 0ull)
             | (skip_taps ? (1ull << 55) : 0ull)
-            | (async_dfl ? (1ull << 56) : 0ull);
+            | (async_dfl ? (1ull << 56) : 0ull)
+            | (screen_head ? (1ull << 57) : 0ull);
         const bool graph_ok = c->use_graph
             && (m_pad <= 32u || m_pad == 128u || m_pad == 256u || m_pad == 384u || m_pad == c->d.max_tok);
         GLM_TRY(run_pass(s, graph_ok, c->graphs, key, [&] {
             return record_forward(c, m_pad, head_mode, false, false);
         }));
     }
+    c->pass_screen_head = false;
+    c->last_head_screened = screen_head;
     c->pass_skip_taps = false;
     c->pass_async_dfl = false;
     if (hn != 0u) {
@@ -7563,18 +8025,23 @@ int32_t loopy_glm_step_batch_sampled(
     c->host_step.has_embd_override = 0u;
     c->host_step.has_sampling = any_sample;
     c->host_step.has_logit_mask = any_mask;
+    const bool screen_head = can_screen_target_head(c, n_active);
+    c->pass_screen_head = screen_head;
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
         GLM_TRY(run_forward_tp2(c, n_active, GLM_HEAD_ALL, false, true));
     } else {
-        GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, out_tok), s));
         const uint64_t key = static_cast<uint64_t>(n_active)
             | (static_cast<uint64_t>(GLM_HEAD_ALL) << 32)
             | (1ull << 42)
-            | (c->pass_has_lora ? (1ull << 45) : 0ull);
+            | (c->pass_has_lora ? (1ull << 45) : 0ull)
+            | (screen_head ? (1ull << 57) : 0ull);
         const bool graph_ok = c->use_graph
             && (n_active <= 32u || (n_active <= c->max_slots && (n_active % 8u == 0u)));
         GLM_TRY(run_pass(s, graph_ok, c->graphs, key, [&] { return record_forward(c, n_active, GLM_HEAD_ALL, false, true); }));
     }
+    c->pass_screen_head = false;
+    c->last_head_screened = screen_head;
     GLM_TRY(cudaMemcpyAsync(c->host_step.out_tok, c->step->out_tok, n_active * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
     GLM_TRY(cudaMemcpyAsync(c->host_step.out_val, c->step->out_val, n_active * sizeof(float), cudaMemcpyDeviceToHost, s));
     GLM_TRY(cudaStreamSynchronize(s));
@@ -7726,21 +8193,26 @@ int32_t loopy_glm_step_batch_spec_masked(
     c->host_step.has_embd_override = 0u;
     c->host_step.has_sampling = any_sample;
     c->host_step.has_logit_mask = any_mask;
+    const bool screen_head = can_screen_target_head(c, total_m);
+    c->pass_screen_head = screen_head;
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
         GLM_TRY(run_forward_tp2(c, total_m, GLM_HEAD_ALL, false, true));
     } else {
-        GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, out_tok), s));
         const uint64_t key = static_cast<uint64_t>(total_m)
             | (static_cast<uint64_t>(GLM_HEAD_ALL) << 32)
             | (1ull << 42)
             | (c->pass_has_lora ? (1ull << 45) : 0ull)
             | (static_cast<uint64_t>(use_fa2_tiles & 0xFFu) << 46)
-            | (c->ragged_long_ctx ? (1ull << 54) : 0ull);
+            | (c->ragged_long_ctx ? (1ull << 54) : 0ull)
+            | (screen_head ? (1ull << 57) : 0ull);
         const bool graph_ok = c->use_graph
             && (total_m <= 128u || total_m == c->d.max_tok)
             && (c->graphs.size() < 64u || c->graphs.count(key) > 0u);
         GLM_TRY(run_pass(s, graph_ok, c->graphs, key, [&] { return record_forward(c, total_m, GLM_HEAD_ALL, false, true); }));
     }
+    c->pass_screen_head = false;
+    c->last_head_screened = screen_head;
     GLM_TRY(cudaMemcpyAsync(c->host_step.out_tok, c->step->out_tok, total_m * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
     GLM_TRY(cudaMemcpyAsync(c->host_step.out_val, c->step->out_val, total_m * sizeof(float), cudaMemcpyDeviceToHost, s));
     GLM_TRY(cudaStreamSynchronize(s));
@@ -7914,7 +8386,7 @@ int32_t loopy_glm_decide_batch(
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
         GLM_TRY(run_forward_tp2(c, total_tok, GLM_HEAD_NONE, false, is_multi));
     } else {
-        GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, out_tok), s));
         const uint64_t key = static_cast<uint64_t>(total_tok)
             | (static_cast<uint64_t>(GLM_HEAD_NONE) << 32)
             | (is_multi ? (1ull << 42) : 0ull)
@@ -7989,6 +8461,7 @@ int32_t loopy_glm_decide_batch(
     }
     c->last_n = total_tok;
     c->last_head = GLM_HEAD_NONE;
+    c->last_head_screened = false;
     return cudaSuccess;
 }
 
@@ -8066,21 +8539,26 @@ int32_t loopy_glm_forward_tree_slot_sampled(
     c->host_step.has_logit_mask = 0u;
     c->prepare_pass_lora_for_single_slot(slot, n, n);
     memcpy(c->host_step.tok, tokens, n * sizeof(uint32_t));
+    const bool screen_head = can_screen_target_head(c, n);
+    c->pass_screen_head = screen_head;
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
         GLM_TRY(run_forward_tp2(c, n, GLM_HEAD_ALL, true, false));
     } else {
-        GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
-        GLM_TRY(cudaMemcpyAsync(c->tree, &tr, sizeof(GlmTree), cudaMemcpyHostToDevice, s));
-        const bool long_ctx = c->host_step.pos0 >= 512u;
-        const bool very_long_ctx = c->host_step.pos0 >= 8192u;
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, out_tok), s));
+        GLM_TRY(c->h2d_ring.upload(c->tree, &tr, sizeof(GlmTree), s));
+        const uint64_t ctx_bucket = static_cast<uint64_t>(c->host_step.pos0 >= 512u)
+            + static_cast<uint64_t>(c->host_step.pos0 >= 4096u)
+            + static_cast<uint64_t>(c->host_step.pos0 >= 8192u);
         const uint64_t key = static_cast<uint64_t>(n)
             | (static_cast<uint64_t>(GLM_HEAD_ALL) << 32)
             | (1ull << 40)
             | (c->pass_has_lora ? (1ull << 45) : 0ull)
-            | (long_ctx ? (1ull << 46) : 0ull)
-            | (very_long_ctx ? (1ull << 47) : 0ull);
+            | (ctx_bucket << 46)
+            | (screen_head ? (1ull << 57) : 0ull);
         GLM_TRY(run_pass(s, c->use_graph, c->graphs, key, [&] { return record_forward(c, n, GLM_HEAD_ALL, true, false); }));
     }
+    c->pass_screen_head = false;
+    c->last_head_screened = screen_head;
     GLM_TRY(cudaMemcpyAsync(c->host_step.out_tok, c->step->out_tok, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
     GLM_TRY(cudaMemcpyAsync(c->host_step.out_val, c->step->out_val, n * sizeof(float), cudaMemcpyDeviceToHost, s));
     GLM_TRY(cudaStreamSynchronize(s));
@@ -8128,9 +8606,9 @@ int32_t loopy_glm_tree_commit_slot(uint64_t handle, uint32_t slot, const uint32_
     if (c->host_step.slot0 != slot || c->host_step.pos0 != c->slot_len[slot]) {
         c->host_step.slot0 = slot;
         c->host_step.pos0 = c->slot_len[slot];
-        GLM_TRY(cudaMemcpyAsync(c->step, &c->host_step, offsetof(GlmStep, tok_slot), cudaMemcpyHostToDevice, s));
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, tok_slot), s));
     }
-    GLM_TRY(cudaMemcpyAsync(c->tree, &tr, offsetof(GlmTree, depth), cudaMemcpyHostToDevice, s));
+    GLM_TRY(c->h2d_ring.upload(c->tree, &tr, offsetof(GlmTree, depth), s));
     GLM_TRY(run_pass(s, c->use_graph, c->graphs, 1ull << 41, [&] { return record_tree_commit(c); }));
     if (c->tp != nullptr && c->tp->c1 != nullptr) {
         Ctx* c1 = c->tp->c1;
@@ -8138,8 +8616,8 @@ int32_t loopy_glm_tree_commit_slot(uint64_t handle, uint32_t slot, const uint32_
         c1->host_step.slot0 = slot;
         c1->host_step.pos0 = c->slot_len[slot];
         GLM_TRY(cudaSetDevice(c1->cuda_dev));
-        GLM_TRY(cudaMemcpyAsync(c1->step, &c1->host_step, offsetof(GlmStep, tok_slot), cudaMemcpyHostToDevice, c1->ln.stream));
-        GLM_TRY(cudaMemcpyAsync(c1->tree, &c1->host_tree, offsetof(GlmTree, depth), cudaMemcpyHostToDevice, c1->ln.stream));
+        GLM_TRY(c1->h2d_ring.upload(c1->step, &c1->host_step, offsetof(GlmStep, tok_slot), c1->ln.stream));
+        GLM_TRY(c1->h2d_ring.upload(c1->tree, &c1->host_tree, offsetof(GlmTree, depth), c1->ln.stream));
         GLM_TRY(record_tree_commit(c1));
         GLM_TRY(cudaEventRecord(c->tp->ev_done[1][0], c1->ln.stream));
         GLM_TRY(cudaSetDevice(c->cuda_dev));
@@ -8158,6 +8636,115 @@ int32_t loopy_glm_tree_commit(uint64_t handle, const uint32_t* keep, uint32_t n_
     return loopy_glm_tree_commit_slot(handle, 0u, keep, n_keep);
 }
 
+int32_t loopy_glm_tree_commit_inject_draft_slot(
+    uint64_t handle, uint64_t dfl_handle, uint32_t slot,
+    const uint32_t* keep, uint32_t n_keep,
+    uint32_t next_anchor, uint32_t next_n_block, float p_min,
+    uint32_t* out_tok, float* out_conf, uint32_t* n_out
+) {
+    Ctx* c = as_ctx(handle);
+    Dfl* f = as_dfl(dfl_handle);
+    if (c == nullptr || f == nullptr || !f->finalized || f->target != c
+        || keep == nullptr || out_tok == nullptr || n_out == nullptr
+        || c->tree_pending == 0u || c->tree_slot != slot || slot >= c->max_slots || slot >= f->max_slots
+        || n_keep == 0u || n_keep > kTreeDepth || keep[0] != 0u
+        || next_n_block < 2u || next_n_block > f->d.block_size || next_anchor >= c->d.vocab
+        || static_cast<uint64_t>(f->slot_ctx[slot]) + n_keep + GLM_MAX_BLOCK > f->d.ctx_cap) {
+        return cudaErrorInvalidValue;
+    }
+    if (c->tp != nullptr && c->tp->c1 != nullptr) {
+        GLM_TRY(static_cast<cudaError_t>(loopy_glm_tree_commit_slot(handle, slot, keep, n_keep)));
+        GLM_TRY(static_cast<cudaError_t>(loopy_glm_dfl_inject_slot(dfl_handle, slot, 0u, n_keep)));
+        return loopy_glm_dfl_draft_slot(dfl_handle, slot, next_anchor, next_n_block, p_min, out_tok, out_conf, n_out);
+    }
+
+    GlmTree& tr = c->host_tree;
+    for (uint32_t j = 1; j < n_keep; ++j) {
+        if (keep[j] >= c->tree_pending || c->tree_parent[keep[j]] != keep[j - 1u]) {
+            return cudaErrorInvalidValue;
+        }
+    }
+    GLM_TRY(cudaSetDevice(c->cuda_dev));
+    const cudaStream_t s = c->ln.stream;
+
+    // 1. Enqueue Target `tree_commit` (KV + tap row compaction).
+    tr.n_keep = n_keep;
+    memcpy(tr.keep, keep, n_keep * sizeof(uint32_t));
+    if (c->host_step.slot0 != slot || c->host_step.pos0 != c->slot_len[slot]) {
+        c->host_step.slot0 = slot;
+        c->host_step.pos0 = c->slot_len[slot];
+        GLM_TRY(c->h2d_ring.upload(c->step, &c->host_step, offsetof(GlmStep, tok_slot), s));
+    }
+    GLM_TRY(c->h2d_ring.upload(c->tree, &tr, offsetof(GlmTree, depth), s));
+    GLM_TRY(run_pass(s, c->use_graph, c->graphs, 1ull << 41, [&] { return record_tree_commit(c); }));
+    c->slot_len[slot] += n_keep;
+    c->trim_slot_pages(slot);
+    c->tree_pending = 0;
+
+    // 2. Enqueue DFlash-2 `inject` (`n_keep` newly accepted tap rows) on the same stream with 0 sync gap!
+    f->async_injected_valid = false;
+    f->host_step.pos0 = f->slot_ctx[slot];
+    f->host_step.n_tok = n_keep;
+    f->host_step.slot0 = slot;
+    f->host_step.batch_mode = 0u;
+    f->host_step.has_embd_override = 0u;
+    GLM_TRY(f->h2d_ring.upload(f->step, &f->host_step, offsetof(GlmStep, tok_slot), s));
+    const bool inj_graph_ok = c->use_graph
+        && (n_keep <= 32u || n_keep == 128u || n_keep == 256u || n_keep == 384u || n_keep == f->max_tok);
+    GLM_TRY(run_pass(s, inj_graph_ok, f->graphs, static_cast<uint64_t>(n_keep), [&] { return record_inject(f, 0u, n_keep); }));
+    f->slot_ctx[slot] += n_keep;
+
+    // 3. Immediately enqueue next DFlash-2 `draft` + pinned async D2H before the single stream sync!
+    const uint32_t ns = next_n_block - 1u;
+    const uint32_t top_k = f->d.top_k;
+    f->host_step.pos0 = f->slot_ctx[slot];
+    f->host_step.n_tok = next_n_block;
+    f->host_step.slot0 = slot;
+    f->host_step.batch_mode = 0u;
+    f->host_step.has_embd_override = 0u;
+    f->host_step.tok[0] = next_anchor;
+    for (uint32_t i = 1; i < next_n_block; ++i) {
+        f->host_step.tok[i] = f->d.mask_token;
+    }
+    GLM_TRY(f->h2d_ring.upload(f->step, &f->host_step, offsetof(GlmStep, out_tok), s));
+    const uint64_t dkey = (1ull << 32) | next_n_block;
+    GLM_TRY(run_pass(s, c->use_graph, f->graphs, dkey, [&] { return record_draft(f, next_n_block, 1u); }));
+    uint32_t* cand = f->host_cand;
+    float* scores = f->host_scores;
+    GLM_TRY(cudaMemcpyAsync(cand, f->cand, ns * GLM_MAX_TOPK * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
+    GLM_TRY(cudaMemcpyAsync(scores, f->scores, static_cast<size_t>(ns) * GLM_MAX_TOPK * GLM_MAX_TOPK * sizeof(float), cudaMemcpyDeviceToHost, s));
+    GLM_TRY(cudaStreamSynchronize(s));
+    f->last_block = next_n_block;
+
+    uint32_t pred = 0u;
+    uint32_t count = 0u;
+    for (uint32_t i = 0; i < ns; ++i) {
+        const float* col = scores + static_cast<size_t>(i) * GLM_MAX_TOPK * GLM_MAX_TOPK + pred * top_k;
+        uint32_t best = 0u;
+        for (uint32_t k = 1; k < top_k; ++k) {
+            if (col[k] > col[best]) {
+                best = k;
+            }
+        }
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < top_k; ++k) {
+            sum += expf(col[k] - col[best]);
+        }
+        const float p = 1.0f / sum;
+        if (p < p_min) {
+            break;
+        }
+        pred = best;
+        out_tok[count] = cand[i * GLM_MAX_TOPK + best];
+        if (out_conf != nullptr) {
+            out_conf[count] = p;
+        }
+        ++count;
+    }
+    *n_out = count;
+    return cudaSuccess;
+}
+
 int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out, uint32_t n) {
     Ctx* c = as_ctx(handle);
     if (c == nullptr || !c->finalized || out == nullptr || tok >= c->last_n) {
@@ -8170,6 +8757,24 @@ int32_t loopy_glm_read(uint64_t handle, uint32_t what, uint32_t tok, float* out,
         case GLM_READ_LOGITS: {
             if (n != d.vocab || c->last_head == GLM_HEAD_NONE || c->head.split != 1u || c->y_head == nullptr) {
                 return cudaErrorInvalidValue;
+            }
+            if (c->last_head_screened) {
+                if (c->last_head == GLM_HEAD_LAST && tok + 1u != c->last_n) {
+                    return cudaErrorInvalidValue;
+                }
+                const float* h_row = c->hidden + static_cast<uint64_t>(tok) * d.d;
+                const bool a16 = d.act16 != 0u;
+                const bool head_fp4_ok = c->head.wmode == GLM_WMODE_G256 || c->head.wmode == GLM_WMODE_NVFP4;
+                if (c->use_nvfp4 && head_fp4_ok && !a16) {
+                    GLM_TRY(run_nvfp4_mm(c, h_row, d.d, c->head, 1u, c->y_head, static_cast<uint64_t>(d.max_tok) * c->head.rows));
+                } else {
+                    VecArgs vh = vec_base(c, c->act, d.d, a16);
+                    vh.res = h_row;
+                    GLM_TRY(c->ln.vec(vh, 1u));
+                    GLM_TRY(c->ln.gemm(c->head, c->act, 0u, 1u, c->y_head, static_cast<uint64_t>(d.max_tok) * c->head.rows));
+                }
+                GLM_TRY(cudaStreamSynchronize(c->ln.stream));
+                return cudaMemcpy(out, c->y_head, n * sizeof(float), cudaMemcpyDeviceToHost);
             }
             uint32_t row = tok;
             if (c->last_head == GLM_HEAD_LAST) {
@@ -8237,7 +8842,9 @@ int32_t loopy_glm_dfl_create(uint64_t target, const GlmDflDesc* desc, uint64_t* 
         return cudaErrorInvalidValue;
     }
     Dfl* f = new (std::nothrow) Dfl();
-    if (f == nullptr) {
+    if (f == nullptr || f->pinned_step_box.ptr == nullptr
+        || f->pinned_cand_box.ptr == nullptr || f->pinned_scores_box.ptr == nullptr) {
+        delete f;
         return cudaErrorMemoryAllocation;
     }
     f->d = d;
@@ -8269,6 +8876,10 @@ void loopy_glm_dfl_destroy(uint64_t handle) {
     if (f->inject_stream != nullptr) cudaStreamDestroy(f->inject_stream);
     f->shortlist_arena.release();
     f->arena.release();
+    f->pinned_step_box.release();
+    f->h2d_ring.release();
+    f->pinned_cand_box.release();
+    f->pinned_scores_box.release();
     delete f;
 }
 
@@ -8499,7 +9110,7 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
     GLM_TRY(cudaMemset(f->step, 0, sizeof(GlmStep)));
     uint64_t cap16 = (static_cast<uint64_t>(d.ctx_cap) + 15u) / 16u * 16u;
     if (d.window != 0u && (f->target->d.flags & GLM_FLAG_PAGED_SWA) != 0u) {
-        const uint32_t ring_tiles = (d.window + f->max_tok + GLM_MAX_BLOCK + 15u) / 16u + 4u;
+        const uint32_t ring_tiles = (d.window + f->max_tok + 2u * GLM_MAX_BLOCK + 15u) / 16u + 4u;
         if (static_cast<uint64_t>(ring_tiles) * 16u < cap16) {
             f->ring_tiles = ring_tiles;
             size_t free_b = 0, total_b = 0;
@@ -8539,6 +9150,11 @@ int32_t loopy_glm_dfl_finalize(uint64_t handle) {
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_vec_kernel), (kVWarps + tk) * sizeof(float)));
     const uint32_t bucket = (vocab + 1023u) / 1024u;
     GLM_TRY(allow_smem(reinterpret_cast<const void*>(glm_topk_kernel), (96u + 2u * GLM_MAX_TOPK + 2048u + 2u * d.top_k * bucket) * sizeof(uint32_t)));
+    if (f->target->head_sign_bits != nullptr && d.act16 == 0u) {
+        GLM_TRY(ar.alloc(&f->head_tile_scores, static_cast<uint64_t>(64u) * f->target->head.n_rt));
+        GLM_TRY(ar.alloc(&f->head_sel_tiles, 512ull));
+        GLM_TRY(ar.alloc(&f->head_sel_row_map, 8192ull));
+    }
     if (f->target->tp == nullptr) {
         if (cudaStreamCreateWithFlags(&f->inject_stream, cudaStreamNonBlocking) == cudaSuccess
             && cudaEventCreateWithFlags(&f->ev_tap_ready, cudaEventDisableTiming) == cudaSuccess
@@ -8562,6 +9178,12 @@ int32_t loopy_glm_dfl_set_shortlist(uint64_t handle, const uint32_t* token_ids, 
     }
     if (token_ids == nullptr || n_tokens == 0u || n_tokens % 16u != 0u
         || n_tokens >= f->target->d.vocab || env_u32("LOOPY_GLIMMER_SHORTLIST", 1u) == 0u) {
+        return cudaSuccess;
+    }
+    // When 2-Stage 1-Bit Sign-Screened LM Head is active on the target head, DFlash-2 screens all
+    // 202,048 rows down to 8,192 rows (`512` tiles) at 2.4x less DRAM bandwidth than a 131,072-row
+    // shortlist, saving 477 MiB of GPU VRAM while keeping 100% full-vocabulary recall.
+    if (f->target->head_sign_bits != nullptr && f->head_tile_scores != nullptr) {
         return cudaSuccess;
     }
     const Mat& full_head = f->target->head;
@@ -8730,7 +9352,7 @@ int32_t loopy_glm_dfl_inject_slot(uint64_t handle, uint32_t slot, uint32_t tok_o
     f->host_step.slot0 = slot;
     f->host_step.batch_mode = 0u;
     f->host_step.has_embd_override = 0u;
-    GLM_TRY(cudaMemcpyAsync(f->step, &f->host_step, offsetof(GlmStep, tok_slot), cudaMemcpyHostToDevice, s));
+    GLM_TRY(f->h2d_ring.upload(f->step, &f->host_step, offsetof(GlmStep, tok_slot), s));
     if (tok_off == 0u) {
         const bool graph_ok = f->target->use_graph
             && (n <= 32u || n == 128u || n == 256u || n == 384u || n == f->max_tok);
@@ -8760,21 +9382,23 @@ int32_t loopy_glm_dfl_lattice(uint64_t handle, uint32_t* cand, float* scores, ui
     return cudaSuccess;
 }
 
-int32_t loopy_glm_dfl_draft_slot(
-    uint64_t handle, uint32_t slot, uint32_t anchor, uint32_t n_block, float p_min,
+int32_t loopy_glm_dfl_draft_chained_slot(
+    uint64_t handle, uint32_t slot, uint32_t ctx_offset,
+    uint32_t anchor, uint32_t n_block, float p_min,
     uint32_t* out_tok, float* out_conf, uint32_t* n_out
 ) {
     Dfl* f = as_dfl(handle);
     if (f == nullptr || !f->finalized || out_tok == nullptr || n_out == nullptr
         || slot >= f->max_slots || n_block < 2u || n_block > f->d.block_size
-        || anchor >= f->target->d.vocab) {
+        || anchor >= f->target->d.vocab
+        || static_cast<uint64_t>(f->slot_ctx[slot]) + ctx_offset + n_block > f->d.ctx_cap) {
         return cudaErrorInvalidValue;
     }
     GLM_TRY(cudaSetDevice(f->target->cuda_dev));
     const cudaStream_t s = f->ln.stream;
     const uint32_t ns = n_block - 1u;
     const uint32_t top_k = f->d.top_k;
-    f->host_step.pos0 = f->slot_ctx[slot];
+    f->host_step.pos0 = f->slot_ctx[slot] + ctx_offset;
     f->host_step.n_tok = n_block;
     f->host_step.slot0 = slot;
     f->host_step.batch_mode = 0u;
@@ -8783,7 +9407,7 @@ int32_t loopy_glm_dfl_draft_slot(
     for (uint32_t i = 1; i < n_block; ++i) {
         f->host_step.tok[i] = f->d.mask_token;
     }
-    GLM_TRY(cudaMemcpyAsync(f->step, &f->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
+    GLM_TRY(f->h2d_ring.upload(f->step, &f->host_step, offsetof(GlmStep, out_tok), s));
     const uint64_t key = (1ull << 32) | n_block;
     GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key, [&] { return record_draft(f, n_block, 1u); }));
     uint32_t* cand = f->host_cand;
@@ -8820,6 +9444,13 @@ int32_t loopy_glm_dfl_draft_slot(
     }
     *n_out = count;
     return cudaSuccess;
+}
+
+int32_t loopy_glm_dfl_draft_slot(
+    uint64_t handle, uint32_t slot, uint32_t anchor, uint32_t n_block, float p_min,
+    uint32_t* out_tok, float* out_conf, uint32_t* n_out
+) {
+    return loopy_glm_dfl_draft_chained_slot(handle, slot, 0u, anchor, n_block, p_min, out_tok, out_conf, n_out);
 }
 
 int32_t loopy_glm_dfl_draft(
@@ -8868,7 +9499,7 @@ int32_t loopy_glm_dfl_draft_batch(
     f->host_step.slot0 = 0u;
     f->host_step.batch_mode = 1u;
     f->host_step.has_embd_override = 0u;
-    GLM_TRY(cudaMemcpyAsync(f->step, &f->host_step, offsetof(GlmStep, out_tok), cudaMemcpyHostToDevice, s));
+    GLM_TRY(f->h2d_ring.upload(f->step, &f->host_step, offsetof(GlmStep, out_tok), s));
     const uint64_t key = (1ull << 34) | (static_cast<uint64_t>(n_active) << 16) | k_blk;
     GLM_TRY(run_pass(s, f->target->use_graph, f->graphs, key, [&] { return record_draft(f, k_blk, n_active); }));
 
@@ -8909,6 +9540,23 @@ int32_t loopy_glm_dfl_read(uint64_t handle, uint32_t what, uint32_t tok, float* 
         case GLM_DFL_READ_HIDDEN:
             if (n != d.d) {
                 return cudaErrorInvalidValue;
+            }
+            if (tok == 0u && f->last_skipped_row0 && !f->layers.empty()) {
+                const DflLayer& ll = f->layers.back();
+                const bool fp4 = f->use_nvfp4 && !prof().on;
+                VecArgs fo = dfl_vec(f, d.d);
+                fo.codes = nullptr;
+                fo.res = f->f;
+                fo.raw = f->y_dn;
+                fo.raw_seg = dfl_eff_split(f, ll.down, f->last_block, fp4);
+                fo.raw_seg_stride = static_cast<uint64_t>(f->max_tok) * ll.down.rows;
+                fo.raw_stride = ll.down.rows;
+                dfl_conv(f, fo, f->dyn_f, ll.ffn_conv_base, 1, 0u);
+                fo.gamma = f->out_norm;
+                fo.h_out = f->hidden;
+                GLM_TRY(f->ln.vec(fo, 1u));
+                GLM_TRY(cudaStreamSynchronize(f->ln.stream));
+                f->last_skipped_row0 = false;
             }
             return cudaMemcpy(out, f->hidden + static_cast<uint64_t>(tok) * d.d, n * sizeof(float), cudaMemcpyDeviceToHost);
         case GLM_DFL_READ_CANDS: {

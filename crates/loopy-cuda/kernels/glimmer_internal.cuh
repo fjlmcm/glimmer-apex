@@ -384,6 +384,8 @@ struct GlmFastVecNvfp4Args {
     uint32_t conv_side;
     uint32_t conv_block;
     uint32_t two_term;
+    uint32_t skip_tok_below; // skip all work for blockIdx.x < skip_tok_below (e.g. dead row 0 on final DFlash-2 layer)
+    uint32_t quant_tok_off;  // write quantized q1/sf1/gscale at (t - quant_tok_off) when t >= quant_tok_off
     float eps;
     float post_eps;
     float cvec_scale;
@@ -428,8 +430,68 @@ struct GlmNvfp4QuantBf16Args {
     uint32_t two_term;
 };
 
+// 2-Stage 1-Bit Sign-Screened LM Head arguments (glimmer_fast.cu).
+struct GlmHeadSignBuildArgs {
+    const uint8_t* tiles;
+    uint4* sign_bits;       // [n_rt * n_groups][32] (512 B/tile, 1 uint4 per lane)
+    uint32_t* sign_scales;  // [n_rt * n_groups][8]  (32 B/tile, __half2 L1 sum(|W|) per (row_grp, row_grp8))
+    uint32_t n_rt;
+    uint32_t n_groups;
+    uint32_t wmode;         // GLM_WMODE_NVFP4 or GLM_WMODE_G256
+};
+
+struct GlmHeadSignScreenArgs {
+    const float* h_in;            // [n_tok][k] FP32 normalized hidden states (when codes_ready == 0)
+    int8_t* codes;                // [n_tok][code_stride] INT8 fragment codes scratch
+    float* act_scale;             // [n_tok] INT8 scale scratch
+    int32_t* gsum;                // optional [n_tok][gsum_stride] INT8 group code sums (for G256 Stage 2)
+    const uint4* sign_bits;       // [n_rt * n_groups][32]
+    const uint32_t* sign_scales;  // [n_rt * n_groups][8]
+    const uint32_t* base_row_map; // optional base shortlist map (null = identity 0..16*n_rt-1)
+    float* tile_scores;           // [n_tok][n_rt] L2-resident Stage-1 max-per-tile scores
+    uint32_t* sel_tiles;          // [k_tiles] sorted winning tile indices
+    uint32_t* sel_row_map;        // [k_tiles * 16] winning full-vocab row IDs
+    uint32_t n_tok;
+    uint32_t k;
+    uint32_t code_stride;
+    uint32_t gsum_stride;
+    uint32_t n_rt;
+    uint32_t n_groups;
+    uint32_t k_tiles;             // 512 (drafter) or 1024 (target)
+    uint32_t codes_ready;         // 1 = `codes` already quantized by caller, 0 = quantize `h_in`
+};
+
+struct GlmHeadIndexedGemmArgs {
+    const uint8_t* tiles;         // full LM head tiles (NVFP4 or G256)
+    const uint32_t* sel_tiles;    // [k_tiles] tile indices selected by Stage 1
+    // NVFP4 activation inputs (used when use_nvfp4_act != 0):
+    const uint2* q1;
+    const uint2* q2;
+    const uint32_t* sf1;
+    const uint32_t* sf2;
+    const float* gscale;
+    const float* usum;
+    // INT8 activation inputs (used when use_nvfp4_act == 0):
+    const int8_t* codes;
+    const float* act_scale;
+    const int32_t* gsum;
+    float* out;                   // [n_tok][k_tiles * 16] compact L2-resident logits
+    uint32_t n_tok;
+    uint32_t k_tiles;
+    uint32_t n_groups;
+    uint32_t group_stride;
+    uint32_t code_stride;
+    uint32_t wmode;               // GLM_WMODE_NVFP4 or GLM_WMODE_G256
+    uint32_t use_nvfp4_act;       // 1 = mxf4nvf4 Tensor Core, 0 = INT8 s8 Tensor Core
+    uint32_t two_term_w;
+    uint32_t two_term_a;
+};
+
 bool glm_fast_sm120a_available();
 cudaError_t glm_fast_init_kernels();
+cudaError_t glm_launch_build_head_sign_index(cudaStream_t stream, const GlmHeadSignBuildArgs& a);
+cudaError_t glm_launch_head_sign_screen(cudaStream_t stream, bool pdl, const GlmHeadSignScreenArgs& a);
+cudaError_t glm_launch_head_indexed_gemm(cudaStream_t stream, bool pdl, const GlmHeadIndexedGemmArgs& a);
 cudaError_t glm_launch_fast_prefill_attn(cudaStream_t stream, bool pdl, const GlmFastPrefillAttnArgs& a);
 cudaError_t glm_launch_fast_tree_attn(cudaStream_t stream, bool pdl, const GlmFastTreeAttnArgs& a);
 cudaError_t glm_launch_fast_tiled_gemm(cudaStream_t stream, bool pdl, const GlmFastGemmArgs& a);
